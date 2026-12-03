@@ -21,7 +21,7 @@ async def systemd_state(unit: str) -> str:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
             output, _ = await asyncio.wait_for(proc.communicate(), 5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             proc.kill()
             await proc.wait()
             return '检查超时'
@@ -73,17 +73,6 @@ async def diagnose(gateway) -> tuple[str, bool]:
         item('Telegram Bot API', '正常', network['network'] + ' / getMe 成功；文件上传需实际发送验证')
     except Exception as exc:
         item('Telegram Bot API', '异常', g.sanitize(str(exc)) or type(exc).__name__)
-    if g.config.telegram_proxy_kind == 'subscription':
-        proxy = await systemd_state('codex-tg-proxy.service')
-        refresh = await systemd_state('codex-tg-proxy-refresh.timer')
-        network = await g.telegram.network_status()
-        item('Mihomo/订阅', '正常' if proxy == 'active' and refresh == 'active' and network['state'] == '正常' else '异常',
-             f"服务 {proxy} / 刷新 {refresh} / {network['state']}")
-        repairable |= proxy != 'active' or refresh != 'active'
-    else:
-        item('Mihomo', '未配置' if g.config.telegram_proxy_kind == 'none' else '使用自定义代理', g.config.telegram_network)
-    item('Tavily', '未配置' if not g.tavily.api_key else '已配置（本次未请求搜索）',
-         f"{'开启' if settings.tavily_enabled else '关闭'} / 最近状态 {g.tavily_state(settings.tavily_enabled)}；不可用时原生搜索回退")
     item('SQLite', '正常' if g.store.healthy() else '异常', 'quick_check；任务和文件记录已持久化')
     for engine in ('codex', 'claude'):
         session = g.store.engine_session(g.config.allowed_chat_id, engine)

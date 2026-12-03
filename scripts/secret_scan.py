@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Scan staged files (or tracked working-tree files in CI) without printing matches."""
 from __future__ import annotations
+
 import pathlib
 import re
 import subprocess

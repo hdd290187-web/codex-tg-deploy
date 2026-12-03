@@ -20,8 +20,8 @@ MAGIC = b'CTGCFG1\0'
 
 
 class Backups:
-    def __init__(self, data: Path, environment: Path = Path('/etc/codex-tg.env'), proxy: Path = Path('/etc/codex-tg-proxy')):
-        self.data, self.environment, self.proxy = data, environment, proxy
+    def __init__(self, data: Path, environment: Path = Path('/etc/codex-tg.env')):
+        self.data, self.environment = data, environment
         self.directory = data / 'backups'
         self.key_file = data / 'backup.key'
 
@@ -58,8 +58,6 @@ class Backups:
         files = {}
         paths = {'credentials': self.data / 'credentials.json', 'inbox-key': self.data / 'inbox.key', 'codex-config': Path(os.getenv('CODEX_HOME', '/root/.codex')) / 'config.toml', 'claude-settings': self.data / 'claude/settings.json', 'config-state': self.data / 'config-template-state/state.json', 'prompt': self.data / 'codex-pre-instructions.txt',
                  'environment': self.environment}
-        for name in ('config.yaml', 'subscription-url', 'providers/subscription.yaml', 'source.json'):
-            paths['proxy/' + name] = self.proxy / name
         for name, path in paths.items():
             if path.is_file() and not path.is_symlink():
                 raw = path.read_bytes()
@@ -113,8 +111,6 @@ class Backups:
     def _restore(self, saved: dict) -> None:
         paths = {'credentials': self.data / 'credentials.json', 'inbox-key': self.data / 'inbox.key', 'codex-config': Path(os.getenv('CODEX_HOME', '/root/.codex')) / 'config.toml', 'claude-settings': self.data / 'claude/settings.json', 'config-state': self.data / 'config-template-state/state.json', 'prompt': self.data / 'codex-pre-instructions.txt',
                  'environment': self.environment}
-        for name in ('config.yaml', 'subscription-url', 'providers/subscription.yaml', 'source.json'):
-            paths['proxy/' + name] = self.proxy / name
         for name, encoded in saved['files'].items():
             if name not in paths:
                 raise ValueError('备份包含未知配置项')

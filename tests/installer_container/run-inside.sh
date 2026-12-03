@@ -17,20 +17,6 @@ install -m 0755 /work/fake-sleep /mockbin/sleep
 install -m 0755 /work/fake-ss /mockbin/ss
 export PATH="/mockbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-if [ "$MODE" = proxy ]; then
-    export FAKE_PROXY_MODE=subscription
-    export REQUIRE_CODEX_PROXY=1
-    export EXPECTED_INSTALL_PROXY=http://127.0.0.1:7890
-elif [ "$MODE" = custom-socks ]; then
-    export FAKE_PROXY_MODE=custom
-    export REQUIRE_CODEX_PROXY=1
-    export EXPECTED_INSTALL_PROXY=socks5://proxy.example:1080
-elif [ "$MODE" = invalid-subscription ]; then
-    export FAKE_PROXY_MODE=invalid
-else
-    export REQUIRE_CODEX_DIRECT=1
-fi
-
 mkdir -p /root/.codex/sessions
 printf 'keep-session\n' >/root/.codex/sessions/existing.json
 printf '{"existing":true}\n' >/root/.codex/auth.json
@@ -84,21 +70,6 @@ CHECKPROMPT
     exit 0
 fi
 
-if [ "$MODE" = invalid-subscription ]; then
-    export EXPECTED_FAILURE=1
-    set +e
-    bash /fixtures/install.sh >/tmp/installer-output 2>&1
-    status=$?
-    set -e
-    [ "$status" -ne 0 ]
-    grep -q 'unsupported subscription format' /tmp/installer-output
-    ! grep -q 'container-proxy-secret' /tmp/installer-output
-    [ ! -e /etc/codex-tg.env ]
-    printf '%s: unsupported subscription rejected without secret disclosure\n' "$MODE"
-    unset EXPECTED_FAILURE
-    exit 0
-fi
-
 if [ "$MODE" = codex-failure ]; then
     export EXPECTED_FAILURE=1
     export CODEX_INSTALL_FAILURE=1
@@ -111,10 +82,8 @@ if [ "$MODE" = codex-failure ]; then
     grep -q 'Bundled Codex runtime verification failed' /opt/codex-tg/logs/codex-cli-install.log
     ! grep -q 'container-api-secret' /tmp/installer-output
     ! grep -q 'container-telegram-secret' /tmp/installer-output
-    ! grep -q 'container-proxy-secret' /tmp/installer-output
     ! grep -q 'container-api-secret' /opt/codex-tg/logs/codex-cli-install.log
     ! grep -q 'container-telegram-secret' /opt/codex-tg/logs/codex-cli-install.log
-    ! grep -q 'container-proxy-secret' /opt/codex-tg/logs/codex-cli-install.log
     [ "$(stat -c %a /opt/codex-tg/logs/codex-cli-install.log)" = 600 ]
     grep -q 'old-model' /etc/existing-codex.toml
     [ ! -e /etc/codex-tg.env ]
@@ -147,7 +116,6 @@ fi
 grep -q 'Codex TG 部署成功' /tmp/installer-output
 ! grep -q 'container-api-secret' /tmp/installer-output
 ! grep -q 'container-telegram-secret' /tmp/installer-output
-! grep -q 'container-proxy-secret' /tmp/installer-output
 if [ "${PARTIAL_CONFIG:-codex}" = codex ]; then
 grep -q 'model = "gpt-5.6-sol"' "$(readlink -f /root/.codex/config.toml)"
 grep -q 'approval_policy = "never"' "$(readlink -f /root/.codex/config.toml)"
@@ -155,12 +123,10 @@ grep -q 'sandbox_mode = "danger-full-access"' "$(readlink -f /root/.codex/config
 fi
 grep -q '^UNRELATED=value$' /root/.codex/.env 2>/dev/null || \
     [ "$MODE" = fresh ] || [ "$MODE" = fresh-py310 ] || \
-    [ "$MODE" = proxy ] || [ "$MODE" = custom-socks ] || [ -n "${PARTIAL_CONFIG:-}" ] || [[ "$MODE" = prompt-* ]]
+    [ -n "${PARTIAL_CONFIG:-}" ] || [[ "$MODE" = prompt-* ]]
 test -f /root/.codex/auth.json
 test -f /root/.codex/sessions/existing.json
 test -L /opt/codex-tg/current
-test -x /opt/codex-tg/claude/current
-/opt/codex-tg/claude/current --version | grep -q 2.1.283
 test -f /opt/codex-tg/data/codex-pre-instructions.txt
 if [ -n "${PROMPT_OMITTED:-}" ]; then
     test ! -s /opt/codex-tg/data/codex-pre-instructions.txt
@@ -174,36 +140,12 @@ if [ -n "${PROMPT_OMITTED:-}${PROMPT_DISABLED:-}" ]; then
 else
     grep -q '^CODEX_TG_CODEX_PROMPT_ENABLED="1"$' /etc/codex-tg.env
 fi
-grep -q '^CODEX_TG_ADAPTER_PORT=0$' /etc/codex-tg.env
 ! grep -q 'container-claude-secret' /tmp/installer-output
-! grep -q 'container-tavily-secret' /tmp/installer-output
 test -f /etc/systemd/system/codex-tg.service
-test -f /etc/codex-tg-config.pub
 test -x /usr/local/bin/codex-tg-updater
 test "$(stat -c %a /etc/codex-tg.env)" = 600
-! grep -Eq '^(HTTP_PROXY|HTTPS_PROXY|ALL_PROXY)=' /etc/codex-tg.env
-if [ "$MODE" = proxy ]; then
-    grep -q '^CODEX_TG_TELEGRAM_NETWORK="PROXY"$' /etc/codex-tg.env
-    grep -q '^CODEX_TG_TELEGRAM_PROXY_KIND="subscription"$' /etc/codex-tg.env
-    grep -q '^CODEX_TG_TELEGRAM_PROXY_URL="socks5://127.0.0.1:7890"$' /etc/codex-tg.env
-    test -f /etc/systemd/system/codex-tg-proxy.service
-    test -x /opt/codex-tg-proxy/mihomo
-    grep -q '^Requires=codex-tg-proxy.service$' /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf
-    test "$(stat -c %a /etc/codex-tg-proxy/config.yaml)" = 600
-    test "$(stat -c %a /etc/codex-tg-proxy/providers/subscription.yaml)" = 600
-elif [ "$MODE" = custom-socks ]; then
-    grep -q '^CODEX_TG_TELEGRAM_NETWORK="PROXY"$' /etc/codex-tg.env
-    grep -q '^CODEX_TG_TELEGRAM_PROXY_KIND="custom"$' /etc/codex-tg.env
-    grep -q '^CODEX_TG_TELEGRAM_PROXY_URL="socks5://proxy.example:1080"$' /etc/codex-tg.env
-    [ ! -e /opt/codex-tg-proxy/mihomo ]
-else
-    grep -q '^CODEX_TG_TELEGRAM_NETWORK="DIRECT"$' /etc/codex-tg.env
-    [ ! -e /opt/codex-tg-proxy/mihomo ]
-    [ ! -e /etc/systemd/system/codex-tg-proxy.service ]
-fi
+! grep -Eq '^(HTTP_PROXY|HTTPS_PROXY)=' /etc/codex-tg.env
 
-# Simulate /codexprompt off, then reinstall with an omitted optional prompt.
-# The file and the persisted OFF state must both survive.
 cp /opt/codex-tg/data/codex-pre-instructions.txt /tmp/prompt-before-repeat
 python3 - <<'OFFPROMPT'
 import sqlite3

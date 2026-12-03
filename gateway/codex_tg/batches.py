@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 
@@ -171,7 +172,5 @@ class Batches:
                 with self.g.store.connect() as conn:
                     conn.execute("UPDATE upload_batches SET state='SUBMIT' WHERE state='SUBMITTING'")
             self.event.clear()
-            try:
+            with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(self.event.wait(), .5)
-            except asyncio.TimeoutError:
-                pass

@@ -4,9 +4,9 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import shlex
 import sys
 import time
-import shlex
 from pathlib import Path
 
 from .artifacts import Artifacts
@@ -53,7 +53,7 @@ def call_tool(data: Path, database: Path, token: str, engine: str, chat_id: int,
         for line in env_path.read_text().splitlines():
             if '=' in line:
                 key, value = line.split('=', 1)
-                if any(n in key for n in ('TOKEN', 'KEY', 'PROXY_URL')):
+                if any(n in key for n in ('TOKEN', 'KEY')):
                     protected.extend(shlex.split(value))
     artifacts = Artifacts(data, store, lambda: protected)
     files = []

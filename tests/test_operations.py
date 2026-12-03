@@ -9,17 +9,17 @@ from pathlib import Path
 
 import httpx
 import pytest
+from test_dual_engine import configure, gateway, message
+from test_provider_models_history import callback
 
 from codex_tg.activity import acquire_activity
 from codex_tg.artifacts import ArtifactError
 from codex_tg.backups import Backups
-from codex_tg.diagnostics import diagnose
-from codex_tg.delivery import call_tool
-from codex_tg.runtime import RunResult
 from codex_tg.claude_runtime import ClaudeRunResult
+from codex_tg.delivery import call_tool
+from codex_tg.diagnostics import diagnose
+from codex_tg.runtime import RunResult
 from codex_tg.telegram import Telegram, TelegramDeliveryUncertain, TelegramError
-from test_dual_engine import gateway, configure, message
-from test_provider_models_history import callback
 
 
 @pytest.mark.asyncio
@@ -274,7 +274,9 @@ def test_encrypted_backup_roundtrip_preserves_tasks_files_and_no_plaintext_keys(
     raw = bytearray(backup.read_bytes())
     raw[-1] ^= 1
     backup.write_bytes(raw)
-    with pytest.raises(Exception):
+    from cryptography.exceptions import InvalidTag
+
+    with pytest.raises((InvalidTag, ValueError)):
         backups.read(backup.name)
 
 

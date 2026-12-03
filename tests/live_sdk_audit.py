@@ -19,7 +19,6 @@ from openai_codex.generated.v2_all import (
     TurnCompletedNotification,
 )
 
-
 ARTIFACT = Path("/opt/codex-deploy/tests/artifacts/live-sdk-audit.json")
 IMAGE = Path("/opt/codex-deploy/tests/artifacts/center-mobile.png")
 CONFIG_PATH = Path("/root/.codex/config.toml")
@@ -38,9 +37,10 @@ async def collect(handle: Any, command_started: asyncio.Event | None = None) -> 
                 command_started.set()
         elif isinstance(payload, ItemCompletedNotification):
             item = payload.item.root if hasattr(payload.item, "root") else payload.item
-            if isinstance(item, AgentMessageThreadItem):
-                if item.phase == MessagePhase.final_answer or item.phase is None:
-                    final = item.text
+            if isinstance(item, AgentMessageThreadItem) and (
+                item.phase == MessagePhase.final_answer or item.phase is None
+            ):
+                final = item.text
         elif isinstance(payload, TurnCompletedNotification):
             status = payload.turn.status.value
     return {

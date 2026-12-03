@@ -13,9 +13,10 @@ from pathlib import Path
 import httpx
 import tomlkit
 from cryptography.hazmat.primitives import serialization
+
+from .activity import acquire_activity
 from .config_audit import validate_claude_document
 from .config_files import atomic_write, config_target, redact_config
-from .activity import acquire_activity
 
 
 class ConfigSyncError(RuntimeError):

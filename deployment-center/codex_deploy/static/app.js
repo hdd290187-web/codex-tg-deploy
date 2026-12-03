@@ -26,51 +26,6 @@
     box.textContent = text;
   }
 
-  function networkMode() {
-    return document.querySelector('input[name="telegram-network"]:checked').value;
-  }
-
-  function updateNetworkFields() {
-    const mode = networkMode();
-    byId("subscription-fields").classList.toggle("hidden", !["auto", "subscription"].includes(mode));
-    byId("custom-proxy-fields").classList.toggle("hidden", mode !== "custom");
-    byId("subscription-url").required = mode === "subscription";
-    byId("custom-proxy-url").required = mode === "custom";
-    if (!["auto", "subscription"].includes(mode)) byId("subscription-status").classList.add("hidden");
-  }
-
-  document.querySelectorAll('input[name="telegram-network"]').forEach((input) => {
-    input.addEventListener("change", updateNetworkFields);
-  });
-  updateNetworkFields();
-
-  byId("test-subscription").addEventListener("click", async () => {
-    const value = byId("subscription-url").value.trim();
-    const box = byId("subscription-status");
-    if (!value) {
-      box.className = "status-box failed";
-      box.textContent = "请填写代理订阅 URL";
-      return;
-    }
-    const button = byId("test-subscription");
-    button.disabled = true;
-    box.className = "status-box waiting";
-    box.textContent = "正在读取并识别订阅…";
-    try {
-      const data = await api("/api/proxy/subscription/test", {
-        method: "POST",
-        body: JSON.stringify({ subscription_url: value }),
-      });
-      box.className = "status-box";
-      box.textContent = `✓ 订阅可读取\n✓ 格式支持  ${data.format}\n✓ 已识别节点  ${data.node_count}`;
-    } catch (exc) {
-      box.className = "status-box failed";
-      box.textContent = exc.message;
-    } finally {
-      button.disabled = false;
-    }
-  });
-
   async function pollBinding() {
     try {
       const data = await api("/api/telegram/bind");
@@ -121,10 +76,6 @@
       byId("generate").disabled = true;
       if (state.verifiedToken) botStatus("Bot Token 已改变，请重新验证。", "waiting");
     }
-  });
-
-  byId("tavily-api-key").addEventListener("input", (event) => {
-    if (event.target.value.trim()) byId("tavily-enabled").checked = true;
   });
 
   let uploadedPrompt = null;
@@ -195,24 +146,16 @@
           claude_api_key: byId("claude-api-key").value,
           claude_model: byId("claude-model").value || "sonnet",
           claude_effort: byId("claude-effort").value,
-          tavily_api_key: byId("tavily-api-key").value,
-          tavily_enabled: byId("tavily-api-key").value.trim() ? byId("tavily-enabled").checked : false,
-          telegram_network_mode: networkMode(),
-          proxy_subscription_url: byId("subscription-url").value || null,
-          custom_proxy_url: byId("custom-proxy-url").value || null,
         }),
       });
       byId("api-key").value = "";
       byId("claude-api-key").value = "";
-      byId("tavily-api-key").value = "";
       byId("codex-pre-instructions").value = "";
       uploadedPrompt = null;
       byId("codex-prompt-file").value = "";
       updateCodexPromptCount();
       byId("bot-token").value = "";
       state.verifiedToken = "";
-      byId("subscription-url").value = "";
-      byId("custom-proxy-url").value = "";
       state.deploymentId = data.id;
       byId("deployment-id").textContent = `#${data.id}`;
       byId("command").textContent = data.command;
@@ -230,8 +173,8 @@
 
   const stageNames = {
     CLAIMED: "已领取配置", SYSTEM: "系统检测", DEPENDENCIES: "系统依赖", CODEX_BACKUP: "备份旧 Codex",
-    CLAUDE_CLI: "安装 Claude Code CLI", CLAUDE: "Claude 自检", TAVILY: "Tavily 自检", CODEX_PROMPT: "Codex Instructions", CODEX_CLI: "安装 Codex CLI", RELEASE: "验证 Gateway Release", CONFIG: "写入配置",
-    GATEWAY: "安装 Gateway", PROXY: "Telegram 网络", SYSTEMD: "启动 systemd", TELEGRAM: "Telegram 检查",
+    CLAUDE_CLI: "安装 Claude Code CLI", CLAUDE: "Claude 自检", CODEX_PROMPT: "Codex Instructions", CODEX_CLI: "安装 Codex CLI", RELEASE: "验证 Gateway Release", CONFIG: "写入配置",
+    GATEWAY: "安装 Gateway", SYSTEMD: "启动 systemd", TELEGRAM: "Telegram 检查",
     CODEX: "Codex 自检", SUCCESS: "部署完成", FAILED: "部署失败"
   };
 

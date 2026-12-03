@@ -7,7 +7,6 @@ from pathlib import Path
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = ROOT / "keys/release-private.pem"
 PUBLIC = ROOT / "keys/release-public.pem"

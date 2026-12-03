@@ -8,14 +8,14 @@ import mimetypes
 import os
 import shutil
 import signal
-import uuid
 import tempfile
+import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, Callable
 
+from .config_files import atomic_write, claude_snapshot
 from .credentials import clean_environment
-from .config_files import claude_snapshot, atomic_write
 from .runtime import HistoryPage, HistoryThread
 
 ProgressCallback = Callable[[str], Awaitable[None]]
@@ -138,7 +138,7 @@ class ClaudeRuntime:
                 output, _ = await asyncio.wait_for(p.communicate(), 10)
                 self.version = output.decode().strip()
                 self.ready = p.returncode == 0
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 p.kill()
                 await p.wait()
                 self.ready = False
@@ -153,10 +153,8 @@ class ClaudeRuntime:
             return
         with contextlib.suppress(ProcessLookupError):
             os.killpg(p.pid, signal.SIGTERM)
-        try:
+        with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(p.wait(), 3)
-        except asyncio.TimeoutError:
-            pass
         # Kill descendants still holding pipes even if the CLI already exited.
         with contextlib.suppress(ProcessLookupError):
             os.killpg(p.pid, signal.SIGKILL)
@@ -189,7 +187,7 @@ class ClaudeRuntime:
 
     async def run(self, session_id: str, text: str, attachments: list[dict[str, str]],
                   progress: ProgressCallback, model: str, effort: str, endpoint: dict,
-                  search: dict | None = None, *, probe: bool = False) -> ClaudeRunResult:
+                  *, probe: bool = False) -> ClaudeRunResult:
         if not self.ready:
             raise RuntimeError('Claude Code CLI 未安装或不可执行')
         if not effort or any(c.isspace() for c in effort) or effort.startswith('-'):
@@ -206,15 +204,10 @@ class ClaudeRuntime:
                 content.append({'type': 'image', 'source': {'type': 'base64', 'media_type': media, 'data': base64.b64encode(path.read_bytes()).decode()}})
             else:
                 content.append({'type': 'text', 'text': f'Telegram 上传的文件：{path}'})
-        # The Gateway is an explicitly unattended root service.  Keep Claude's
-        # settings, hooks, and plugin policy from changing that contract, and
-        # use the official non-interactive full-access mode.  `dontAsk` denies
-        # tools that ask for permission, including Bash, writes, WebSearch, and
-        # MCP tools whenever Claude asks for authorization.
         command = [self.command, '-p', '--output-format', 'stream-json', '--verbose',
                    '--input-format', 'stream-json', '--permission-mode', 'bypassPermissions',
                    '--dangerously-skip-permissions', '--permission-prompts', 'none',
-                   '--setting-sources', '', '--strict-mcp-config', '--allowedTools', '*',
+                   '--strict-mcp-config', '--allowedTools', '*',
                    '--model', model, '--effort', effort]
         if self.session_path(session_id):
             command += ['--resume', str(self.session_path(session_id))]
@@ -225,10 +218,6 @@ class ClaudeRuntime:
         settings, servers = claude_snapshot(self.data_dir / 'settings.json')
         if probe:
             settings, servers = {}, {}
-        if search:
-            servers['tavily'] = search
-        else:
-            servers.pop('tavily', None)
         settings_dir = tempfile.TemporaryDirectory(prefix='.turn-settings-', dir=self.data_dir)
         settings_path = Path(settings_dir.name) / 'settings.json'
         atomic_write(settings_path, json.dumps(settings).encode())

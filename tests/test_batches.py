@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-
 from test_dual_engine import configure, gateway, message
 
 

@@ -1,0 +1,79 @@
+[project]
+name = "codex-tg-deploy"
+version = "3.0.0-dev"
+description = "Dual-engine Codex & Claude Code Telegram Gateway and Deployment Center"
+requires-python = ">=3.10"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+extend-exclude = [".venv", ".git", "docs"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]
+ignore = [
+    "E501",  # line length handled progressively; avoid noise in prompts/templates
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["codex_tg", "codex_deploy"]
+extra-standard-library = ["tomllib"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.params.Depends",
+    "fastapi.Header",
+    "fastapi.Query",
+    "fastapi.Body",
+    "fastapi.Form",
+    "fastapi.File",
+    "fastapi.Cookie",
+]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = ["gateway", "deployment-center", "release-tools"]
+explicit_package_bases = true
+namespace_packages = true
+warn_unused_configs = false
+exclude = ["^\\.venv/", "^docs/"]
+
+[[tool.mypy.overrides]]
+module = [
+    "codex_tg.config_defaults",
+    "codex_tg.config_audit",
+    "codex_tg.engine.*",
+    "codex_tg.storage.*",
+    "codex_deploy.security",
+    "codex_deploy.config",
+    "codex_deploy.services.*",
+]
+strict = true
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = ["codex_cli_bin", "codex_cli_bin.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["gateway", "deployment-center", "release-tools"]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+
+[tool.coverage.run]
+branch = true
+source = ["gateway/codex_tg", "deployment-center/codex_deploy"]
+omit = ["*/__pycache__/*", "tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "if __name__ == .__main__.:",
+    "@abstractmethod",
+]

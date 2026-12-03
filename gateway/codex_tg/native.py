@@ -6,9 +6,9 @@ import json
 import os
 import platform
 import re
-from subprocess import run
 import urllib.request
 from pathlib import Path
+from subprocess import run
 
 OFFICIAL = 'https://downloads.claude.ai/claude-code-releases'
 
@@ -99,10 +99,3 @@ def activate(target: Path, root: Path) -> None:
     link.unlink(missing_ok=True)
     link.symlink_to(target.resolve())
     link.replace(root / 'current')
-
-
-def install_bundled(release: Path, base_url: str, root: Path) -> Path:
-    metadata = json.loads((release / 'CLAUDE.json').read_text())
-    target = prepare(metadata, base_url, root)
-    activate(target, root)
-    return target

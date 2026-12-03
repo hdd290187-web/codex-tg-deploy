@@ -1,5 +1,6 @@
 """Atomic local config files and conservative, credential-free exports."""
 from __future__ import annotations
+
 import copy
 import os
 import re
@@ -87,7 +88,7 @@ def claude_snapshot(path: Path) -> tuple[dict, dict]:
             item.pop('maxEffortLevel', None)
     env = settings.get('env', {})
     if isinstance(env, dict):
-        settings['env'] = {k: v for k, v in env.items() if not k.startswith(('ANTHROPIC_', 'CODEX_', 'TELEGRAM_', 'TAVILY_', 'CLAUDE_CODE_EFFORT', 'CLAUDE_CONFIG_DIR')) and k.lower() not in {'http_proxy','https_proxy','all_proxy'}}
+        settings['env'] = {k: v for k, v in env.items() if not k.startswith(('ANTHROPIC_', 'CODEX_', 'TELEGRAM_', 'CLAUDE_CODE_EFFORT', 'CLAUDE_CONFIG_DIR')) and k.lower() not in {'http_proxy', 'https_proxy'}}
     servers = settings.pop('mcpServers', {})
     if not isinstance(servers, dict):
         raise ValueError('mcpServers 必须是对象')

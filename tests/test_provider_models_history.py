@@ -6,11 +6,11 @@ import uuid
 
 import httpx
 import pytest
+from test_dual_engine import configure, gateway, message
+from test_gateway import SettingsRuntime
 
 from codex_tg.claude_runtime import ClaudeRuntime
 from codex_tg.models import ModelCatalog, ModelDiscoveryError
-from test_dual_engine import configure, gateway, message
-from test_gateway import SettingsRuntime
 
 
 def callback(data, user=7):

@@ -1,0 +1,507 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import pytest
+from codex_cli_bin import bundled_codex_path
+
+from codex_deploy.app import ConfigTemplateBody, default_config_template
+from codex_tg.config_audit import (
+    _classify_codex_stderr,
+    audit_claude,
+    audit_codex,
+    validate_claude_document,
+    validate_codex_document,
+)
+from codex_tg.config_defaults import (
+    CLAUDE_BASELINE_VERSION,
+    CLAUDE_EFFORT_LEVELS,
+    CODEX_BASELINE_VERSION,
+    CODEX_STABLE_FEATURES,
+    ClaudeTemplateOptions,
+    CodexTemplateOptions,
+    build_claude_settings,
+    build_codex_config,
+    render_claude_settings,
+    render_codex_config,
+    render_default_template,
+    validate_claude_settings,
+    validate_codex_config,
+    validate_template_text,
+)
+
+
+def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path) -> None:
+    assert CODEX_BASELINE_VERSION == "0.173.0"
+    rendered = render_default_template("codex")
+    report = validate_template_text("codex", rendered)
+    assert report.valid, report.errors
+    assert report.baseline_version == "0.173.0"
+
+    doc = tomllib.loads(rendered)
+    assert doc["model_provider"] == "codex_tg"
+    assert doc["model"] == "gpt-5.6-sol"
+    assert doc["model_reasoning_effort"] == "xhigh"
+    assert doc["plan_mode_reasoning_effort"] == "xhigh"
+    assert doc["model_reasoning_summary"] == "detailed"
+    assert doc["model_verbosity"] == "high"
+    assert doc["model_context_window"] == 1_050_000
+    assert doc["model_auto_compact_token_limit"] == 850_000
+    assert doc["approval_policy"] == "never"
+    assert doc["sandbox_mode"] == "danger-full-access"
+    assert doc["web_search"] == "live"
+
+    features = doc["features"]
+    for flag in CODEX_STABLE_FEATURES:
+        assert features[flag] is True
+    assert "multi_agent" not in features
+
+    agents = doc["agents"]
+    assert agents["enabled"] is True
+    assert agents["max_threads"] == 6
+    assert agents["job_max_runtime_seconds"] == 1800
+    assert "max_concurrent_threads_per_session" not in agents
+
+    provider = doc["model_providers"]["codex_tg"]
+    assert provider["name"] == "Codex TG Relay"
+    assert provider["base_url"] == "https://api.openai.com/v1"
+    assert provider["env_key"] == "CODEX_TG_API_KEY"
+    assert provider["wire_api"] == "responses"
+    assert provider["requires_openai_auth"] is False
+    assert provider["supports_websockets"] is True
+    assert provider["websocket_connect_timeout_ms"] == 15_000
+    assert provider["request_max_retries"] == 4
+    assert provider["stream_max_retries"] == 5
+    assert provider["stream_idle_timeout_ms"] == 300_000
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(rendered, encoding="utf-8")
+    result = audit_codex(config_path, str(bundled_codex_path()))
+    assert result.state == "正常", result.detail
+    assert "Responses" in result.detail
+    assert "WebSocket=enabled" in result.detail
+
+
+def test_codex_template_options_and_agent_role_table(tmp_path: Path) -> None:
+    rendered = render_codex_config(
+        CodexTemplateOptions(
+            provider_id="custom_relay",
+            provider_name="Custom Relay",
+            base_url="https://relay.example.invalid/v1",
+            model="gpt-5.6-sol",
+            effort="high",
+            context_window=500_000,
+            auto_compact_token_limit=400_000,
+            agents_max_depth=2,
+        )
+    )
+    doc = tomllib.loads(rendered)
+    assert doc["model_provider"] == "custom_relay"
+    assert doc["model_reasoning_effort"] == "high"
+    assert doc["plan_mode_reasoning_effort"] == "high"
+    assert doc["agents"]["max_depth"] == 2
+    assert doc["model_providers"]["custom_relay"]["base_url"] == "https://relay.example.invalid/v1"
+
+    with_role = rendered + '\n[agents.reviewer]\ndescription = "Code reviewer"\nnickname_candidates = ["rev"]\n'
+    assert validate_template_text("codex", with_role).valid
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(with_role, encoding="utf-8")
+    result = audit_codex(config_path, str(bundled_codex_path()))
+    assert result.state == "正常", result.detail
+
+
+def test_codex_negative_cases_rejected(tmp_path: Path) -> None:
+    base = build_codex_config()
+
+    # 1. supports_websockets = false must be rejected
+    ws_disabled = build_codex_config()
+    ws_disabled["model_providers"]["codex_tg"]["supports_websockets"] = False
+    errors = validate_codex_config(ws_disabled)
+    assert any("supports_websockets" in e for e in errors)
+
+    ws_path = tmp_path / "ws_false.toml"
+    ws_path.write_text(
+        render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+        encoding="utf-8",
+    )
+    ws_audit = audit_codex(ws_path)
+    assert ws_audit.state == "异常"
+    assert "supports_websockets" in ws_audit.detail
+
+    # 1b. Omitting supports_websockets on active provider must be rejected (Codex 0.173.0 defaults to false)
+    ws_omitted = build_codex_config()
+    del ws_omitted["model_providers"]["codex_tg"]["supports_websockets"]
+    omitted_errors = validate_codex_config(ws_omitted)
+    assert any("supports_websockets" in e for e in omitted_errors)
+
+    omitted_text = "\n".join(
+        line for line in render_codex_config().splitlines() if not line.startswith("supports_websockets")
+    ) + "\n"
+    omitted_path = tmp_path / "ws_omitted.toml"
+    omitted_path.write_text(omitted_text, encoding="utf-8")
+    omitted_audit = audit_codex(omitted_path)
+    assert omitted_audit.state == "异常"
+    assert "supports_websockets" in omitted_audit.detail
+
+    gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway")
+    omitted_cli = subprocess.run(
+        [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(omitted_path)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": gateway_dir},
+        check=False,
+    )
+    assert omitted_cli.returncode != 0
+    assert "supports_websockets" in omitted_cli.stderr
+
+    # 1c. Secondary provider with non-bool or false supports_websockets must be rejected
+    secondary_bad = build_codex_config()
+    secondary_bad["model_providers"]["backup"] = {
+        "name": "Backup",
+        "base_url": "https://backup.example.invalid/v1",
+        "supports_websockets": "yes",
+    }
+    assert any("backup" in e and "supports_websockets" in e for e in validate_codex_config(secondary_bad))
+
+    # 2. Deprecated [features].multi_agent must be rejected
+    deprecated = build_codex_config()
+    deprecated["features"]["multi_agent"] = True
+    assert any("multi_agent" in e for e in validate_codex_config(deprecated))
+    assert validate_codex_document(deprecated) is not None
+
+    # 3. Unknown scalar key in [agents] (e.g. max_spawn_depth = 2) must be rejected
+    bad_agents = build_codex_config()
+    bad_agents["agents"]["max_spawn_depth"] = 2
+    assert any("max_spawn_depth" in e for e in validate_codex_config(bad_agents))
+
+    # 4. Duplicate alias max_threads + max_concurrent_threads_per_session must be rejected
+    dup_agents = build_codex_config()
+    dup_agents["agents"]["max_concurrent_threads_per_session"] = 6
+    assert any("max_concurrent_threads_per_session" in e for e in validate_codex_config(dup_agents))
+
+    # 5. Python bool-as-int trap on context_window, compact_limit, retries, agents
+    bool_window = build_codex_config()
+    bool_window["model_context_window"] = True
+    assert any("model_context_window" in e for e in validate_codex_config(bool_window))
+
+    bool_compact = build_codex_config()
+    bool_compact["model_auto_compact_token_limit"] = True
+    assert any("model_auto_compact_token_limit" in e for e in validate_codex_config(bool_compact))
+
+    bool_retries = build_codex_config()
+    bool_retries["model_providers"]["codex_tg"]["request_max_retries"] = True
+    assert any("request_max_retries" in e for e in validate_codex_config(bool_retries))
+
+    # 6. compact >= context must be rejected
+    bad_limits = build_codex_config()
+    bad_limits["model_context_window"] = 500_000
+    bad_limits["model_auto_compact_token_limit"] = 500_000
+    assert any("自动压缩阈值" in e for e in validate_codex_config(bad_limits))
+
+    # 7. Invalid enums (including removed approval_policy = "untrusted") must be rejected
+    bad_enum = build_codex_config()
+    bad_enum["approval_policy"] = "untrusted"
+    bad_enum["sandbox_mode"] = "invalid-mode"
+    bad_enum["web_search"] = "always"
+    bad_enum["model_reasoning_effort"] = "extreme"
+    enum_errors = validate_codex_config(bad_enum)
+    assert len(enum_errors) >= 4
+
+    # Ensure base itself stayed clean
+    assert validate_codex_config(base) == []
+
+
+def test_codex_audit_detects_unknown_top_level_key_and_stderr_patterns(tmp_path: Path) -> None:
+    unknown_key_path = tmp_path / "unknown.toml"
+    unknown_key_path.write_text("newer_cli_only = true\n" + render_codex_config(), encoding="utf-8")
+    result = audit_codex(unknown_key_path, str(bundled_codex_path()))
+    assert result.state == "警告", result.detail
+    assert "忽略配置项" in result.detail
+
+    inv = _classify_codex_stderr(
+        "ERROR codex_app_server: Invalid configuration; using defaults. bad key"
+    )
+    assert inv is not None and inv.state == "异常"
+
+    malformed = _classify_codex_stderr(
+        "ERROR codex_app_server: Ignoring malformed agent role definition: duplicate field"
+    )
+    assert malformed is not None and malformed.state == "异常"
+
+    dep = _classify_codex_stderr(
+        "ERROR codex_app_server: `[features].multi_agent` is deprecated."
+    )
+    assert dep is not None and dep.state == "警告"
+
+    ign = _classify_codex_stderr("user (config.toml): `foo` is ignored.")
+    assert ign is not None and ign.state == "警告"
+
+
+def test_claude_default_template_and_all_five_effort_levels(tmp_path: Path) -> None:
+    assert CLAUDE_BASELINE_VERSION == "2.1.332"
+    assert CLAUDE_EFFORT_LEVELS == ("low", "medium", "high", "xhigh", "max")
+
+    rendered = render_default_template("claude")
+    report = validate_template_text("claude", rendered)
+    assert report.valid, report.errors
+    assert report.baseline_version == "2.1.332"
+
+    doc = json.loads(rendered)
+    assert doc["model"] == "sonnet"
+    assert doc["effortLevel"] == "high"
+    assert doc["language"] == "chinese"
+    assert doc["autoCompactEnabled"] is True
+    assert doc["autoMemoryEnabled"] is True
+    assert doc["fileCheckpointingEnabled"] is True
+    assert doc["showThinkingSummaries"] is True
+    assert doc["permissions"] == {"defaultMode": "bypassPermissions"}
+    assert doc["modelSettings"] == {}
+    assert doc["mcpServers"] == {}
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(rendered, encoding="utf-8")
+    result = audit_claude(settings_path)
+    assert result.state == "正常", result.detail
+    assert "bypassPermissions" in result.detail
+    assert "--autocompact" in result.detail
+    assert "--forward-subagent-text" in result.detail
+
+
+@pytest.mark.parametrize("effort", ("low", "medium", "high", "xhigh", "max"))
+def test_claude_all_five_efforts_accepted_top_level_and_nested(tmp_path: Path, effort: str) -> None:
+    rendered = render_claude_settings(
+        ClaudeTemplateOptions(
+            effort=effort,
+            model_settings={"opus": {"effortLevel": effort}},
+        )
+    )
+    report = validate_template_text("claude", rendered)
+    assert report.valid, report.errors
+
+    path = tmp_path / f"settings-{effort}.json"
+    path.write_text(rendered, encoding="utf-8")
+    result = audit_claude(path)
+    assert result.state == "正常", result.detail
+    assert f"effort={effort}" in result.detail
+
+
+def test_claude_negative_cases_and_help_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bad_effort = build_claude_settings()
+    bad_effort["effortLevel"] = "ultra"
+    assert any("effortLevel" in e for e in validate_claude_settings(bad_effort))
+
+    bad_nested = build_claude_settings()
+    bad_nested["modelSettings"] = {"opus": {"effortLevel": "turbo"}}
+    assert any("modelSettings.opus.effortLevel" in e for e in validate_claude_settings(bad_nested))
+
+    legacy_shape = {"modelSettings": {"effortLevel": "high"}}
+    err = validate_claude_document(legacy_shape)
+    assert err is not None and "modelSettings.effortLevel" in err
+
+    bad_perms = build_claude_settings()
+    bad_perms["permissions"] = {"defaultMode": "bogus", "deny": "not-a-list"}
+    perm_errors = validate_claude_settings(bad_perms)
+    assert len(perm_errors) == 2
+
+    bad_bool = build_claude_settings()
+    bad_bool["autoCompactEnabled"] = "yes"
+    assert any("autoCompactEnabled" in e for e in validate_claude_settings(bad_bool))
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(render_claude_settings(), encoding="utf-8")
+
+    # Mock Claude CLI --help probe with all required v3.0 flags
+    def fake_run_ok(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=args[0],
+            returncode=0,
+            stdout=(
+                "Usage: claude [options]\n"
+                "  --permission-mode <mode>\n"
+                "  --dangerously-skip-permissions\n"
+                "  --effort <level>\n"
+                "  --autocompact\n"
+                "  --forward-subagent-text\n"
+                "  --output-format <format>\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("codex_tg.config_audit.subprocess.run", fake_run_ok)
+    ok_res = audit_claude(settings_path, "claude")
+    assert ok_res.state == "正常", ok_res.detail
+
+    # Mock Claude CLI --help missing --forward-subagent-text
+    def fake_run_missing(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=args[0],
+            returncode=0,
+            stdout="--permission-mode --dangerously-skip-permissions --effort --output-format\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr("codex_tg.config_audit.subprocess.run", fake_run_missing)
+    missing_res = audit_claude(settings_path, "claude")
+    assert missing_res.state == "异常"
+    assert "--autocompact" in missing_res.detail
+    assert "--forward-subagent-text" in missing_res.detail
+
+
+def test_config_defaults_cli_render_and_validate(tmp_path: Path) -> None:
+    gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway")
+    cli_env = {**os.environ, "PYTHONPATH": gateway_dir}
+
+    codex_out = tmp_path / "codex.toml"
+    proc_render = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "codex_tg.config_defaults",
+            "render",
+            "--engine",
+            "codex",
+            "--output",
+            str(codex_out),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_render.returncode == 0, proc_render.stderr
+    meta = json.loads(proc_render.stdout)
+    assert meta["engine"] == "codex"
+    assert meta["baseline_version"] == CODEX_BASELINE_VERSION
+    assert codex_out.read_text(encoding="utf-8") == render_default_template("codex")
+
+    proc_val_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "codex_tg.config_defaults",
+            "validate",
+            "--engine",
+            "codex",
+            str(codex_out),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_val_ok.returncode == 0, proc_val_ok.stderr
+    assert json.loads(proc_val_ok.stdout)["valid"] is True
+
+    # Stdin validation of Claude template with max effort
+    claude_max = render_claude_settings(ClaudeTemplateOptions(effort="max"))
+    proc_stdin = subprocess.run(
+        [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "claude", "-"],
+        input=claude_max,
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_stdin.returncode == 0, proc_stdin.stderr
+
+    # Invalid file exits non-zero with clear error
+    bad_file = tmp_path / "bad.toml"
+    bad_file.write_text(
+        render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+        encoding="utf-8",
+    )
+    proc_bad = subprocess.run(
+        [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(bad_file)],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_bad.returncode != 0
+    assert "supports_websockets" in proc_bad.stderr
+
+
+def test_deployment_center_uses_single_authoritative_template_source() -> None:
+    assert default_config_template("codex") == render_default_template("codex")
+    assert default_config_template("claude") == render_default_template("claude")
+
+    claude_max_body = ConfigTemplateBody(
+        engine="claude",
+        content=render_claude_settings(ClaudeTemplateOptions(effort="max")),
+    )
+    assert claude_max_body.engine == "claude"
+
+    codex_valid = ConfigTemplateBody(engine="codex", content=render_default_template("codex"))
+    assert codex_valid.engine == "codex"
+
+    # Reject omitted supports_websockets with explicit readable Chinese message
+    ws_omitted = "\n".join(
+        line for line in render_codex_config().splitlines() if not line.startswith("supports_websockets")
+    ) + "\n"
+    with pytest.raises(ValueError, match="supports_websockets"):
+        ConfigTemplateBody(engine="codex", content=ws_omitted)
+
+    # Reject supports_websockets = false
+    with pytest.raises(ValueError, match="supports_websockets"):
+        ConfigTemplateBody(
+            engine="codex",
+            content=render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+        )
+
+    # Reject deprecated [features].multi_agent = true
+    with pytest.raises(ValueError, match="multi_agent"):
+        ConfigTemplateBody(
+            engine="codex",
+            content=render_codex_config().replace("multi_agent_v2 = true", "multi_agent = true"),
+        )
+
+    # Reject removed approval_policy = "untrusted"
+    with pytest.raises(ValueError, match="approval_policy"):
+        ConfigTemplateBody(
+            engine="codex",
+            content=render_codex_config().replace('approval_policy = "never"', 'approval_policy = "untrusted"'),
+        )
+
+
+def test_utf8_bom_handled_by_validator_and_cli(tmp_path: Path) -> None:
+    codex_bom = "\ufeff" + render_codex_config()
+    claude_bom = "\ufeff" + render_claude_settings()
+
+    assert validate_template_text("codex", codex_bom).valid
+    assert validate_template_text("claude", claude_bom).valid
+    assert ConfigTemplateBody(engine="codex", content=codex_bom).engine == "codex"
+    assert ConfigTemplateBody(engine="claude", content=claude_bom).engine == "claude"
+
+    bom_file = tmp_path / "codex-bom.toml"
+    bom_file.write_bytes(render_codex_config().encode("utf-8-sig"))
+    assert audit_codex(bom_file).state == "正常"
+
+    gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway")
+    cli_env = {**os.environ, "PYTHONPATH": gateway_dir}
+    proc_file = subprocess.run(
+        [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(bom_file)],
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_file.returncode == 0, proc_file.stderr
+
+    proc_stdin = subprocess.run(
+        [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "claude", "-"],
+        input=claude_bom,
+        capture_output=True,
+        text=True,
+        env=cli_env,
+        check=False,
+    )
+    assert proc_stdin.returncode == 0, proc_stdin.stderr

@@ -1,6 +1,6 @@
 [Unit]
 Description=Codex TG independent updater (%i)
-After=network-online.target codex-tg-proxy.service
+After=network-online.target
 Wants=network-online.target
 
 [Service]

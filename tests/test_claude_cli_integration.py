@@ -1,18 +1,18 @@
 """Actual official CLI against a local Anthropic protocol fixture (no paid API)."""
 from __future__ import annotations
+
 import asyncio
 import json
-import sys
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
-from codex_tg.claude_runtime import ClaudeRuntime
-from codex_tg.credentials import Credentials
 from test_dual_engine import gateway
 from test_provider_models_history import buttons, callback
+
+from codex_tg.claude_runtime import ClaudeRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
 _CLAUDE_ASSETS = sorted(ROOT.glob('releases/claude-*-linux-x64'))
@@ -118,7 +118,6 @@ async def test_official_claude_cli_root_tools_effort_resume_and_images(tmp_path)
         assert bodies[0].get('output_config',{}).get('effort') == 'high'
         assert bodies[-1].get('output_config',{}).get('effort') == 'low'
         assert 'CODEX_ONLY_PROMPT_NEVER_SEND_TO_CLAUDE' not in json.dumps(bodies)
-        assert g.responses_adapter.server is None
         image=ROOT/'tests/artifacts/center-mobile.png'
         if image.exists():
             await asyncio.wait_for(runtime.run(session,'Inspect image',[{'kind':'image','path':str(image),'name':'test.png'}],report,'claude-sonnet-4-6','high',endpoint),60)
@@ -130,7 +129,7 @@ async def test_official_claude_cli_root_tools_effort_resume_and_images(tmp_path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('tool_name', ['Bash', 'Read', 'Write', 'Edit', 'mcp__tavily__tavily_search', 'WebSearch'])
+@pytest.mark.parametrize('tool_name', ['Bash', 'Read', 'Write', 'Edit', 'WebSearch'])
 async def test_official_claude_cli_unattended_tool_permissions(tmp_path, tool_name):
     if not CLI.exists():
         pytest.skip('official CLI asset required')
@@ -141,7 +140,6 @@ async def test_official_claude_cli_unattended_tool_permissions(tmp_path, tool_na
         'Read': {'file_path': str(target)},
         'Write': {'file_path': str(target), 'content': 'written'},
         'Edit': {'file_path': str(target), 'old_string': 'before', 'new_string': 'edited'},
-        'mcp__tavily__tavily_search': {'query': 'Claude Code documentation'},
         'WebSearch': {'query': 'Claude Code documentation'},
     }
     results = []
@@ -200,19 +198,13 @@ async def test_official_claude_cli_unattended_tool_permissions(tmp_path, tool_na
     runtime = ClaudeRuntime(tmp_path / 'state', str(CLI))
     await runtime.start()
     endpoint = {'base_url': f'http://127.0.0.1:{server.server_port}', 'api_key': 'fixture-only-key'}
-    search = None
-    if tool_name.startswith('mcp__'):
-        vault = Credentials(tmp_path / 'credentials.json')
-        search = {'command': sys.executable,
-                  'args': ['-m', 'codex_tg.search', str(vault.path), 'missing-ref'],
-                  'env': {'PYTHONPATH': str(ROOT / 'gateway')}}
 
     async def report(_text):
         pass
 
     try:
         output = await asyncio.wait_for(runtime.run(str(uuid.uuid4()),
-            f'Use the {tool_name} tool as requested.', [], report, 'claude-sonnet-4-6', 'high', endpoint, search), 60)
+            f'Use the {tool_name} tool as requested.', [], report, 'claude-sonnet-4-6', 'high', endpoint), 60)
         assert 'tool verification completed' in output.response
         assert results, f'{tool_name} produced no tool result'
         result_text = json.dumps(results, ensure_ascii=False).lower()
@@ -224,8 +216,6 @@ async def test_official_claude_cli_unattended_tool_permissions(tmp_path, tool_na
             assert target.read_text() == 'written'
         elif tool_name == 'Edit':
             assert target.read_text() == 'edited'
-        elif tool_name.startswith('mcp__'):
-            assert 'native_search_fallback' in result_text
     finally:
         await runtime.close()
         server.shutdown()

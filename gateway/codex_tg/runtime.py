@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import json
+import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Awaitable, Callable
 
 from openai_codex import (
     ApprovalMode,
@@ -28,15 +28,13 @@ from openai_codex.generated.v2_all import (
     SortDirection,
     ThreadSortKey,
     ThreadSourceKind,
+    ThreadTokenUsageUpdatedNotification,
     TurnCompletedNotification,
     TurnStatus,
-    ThreadTokenUsageUpdatedNotification,
 )
 
 from .config import Config
 from .credentials import clean_environment
-from .responses_adapter import ResponsesAdapter
-
 
 ProgressCallback = Callable[[str], Awaitable[None]]
 
@@ -78,9 +76,8 @@ class ValidationResult:
 
 
 class CodexRuntime:
-    def __init__(self, config: Config, adapter: ResponsesAdapter | None = None) -> None:
+    def __init__(self, config: Config) -> None:
         self.config = config
-        self.adapter = adapter
         self.client: AsyncCodex | None = None
         self.threads: dict[str, AsyncThread] = {}
         self.thread_plan_efforts: dict[str, str | None] = {}
@@ -95,27 +92,19 @@ class CodexRuntime:
         self.endpoint_api_key = os.getenv("CODEX_TG_API_KEY", "") or None
 
     async def start(self) -> None:
-        if self.adapter and self.endpoint_base_url and self.endpoint_api_key:
-            await self.adapter.configure({'base_url': self.endpoint_base_url, 'api_key': self.endpoint_api_key})
         environment = clean_environment()
         if self.endpoint_api_key:
-            environment["CODEX_TG_API_KEY"] = self.adapter.token if self.adapter and self.adapter.active else self.endpoint_api_key
-        provider_base_url = self.adapter.base_url if self.adapter and self.adapter.active else self.endpoint_base_url
+            environment["CODEX_TG_API_KEY"] = self.endpoint_api_key
+        provider_base_url = self.endpoint_base_url
         if provider_base_url:
             environment["CODEX_TG_BASE_URL"] = provider_base_url
         overrides = []
         if provider_base_url:
             provider = {'name': 'Codex TG Relay', 'base_url': provider_base_url,
                 'env_key': 'CODEX_TG_API_KEY', 'wire_api': 'responses',
-                'requires_openai_auth': False, 'supports_websockets': False}
+                'requires_openai_auth': False, 'supports_websockets': True}
             for key, value in provider.items():
                 overrides.append(f'model_providers.codex_tg.{key}={json.dumps(value)}')
-        if getattr(self, 'search', None):
-            search = self.search
-            overrides += [f'mcp_servers.tavily.command={json.dumps(search["command"])}',
-                f'mcp_servers.tavily.args={json.dumps(search["args"])}',
-                f'mcp_servers.tavily.env.PYTHONPATH={json.dumps(search["env"]["PYTHONPATH"])}',
-                'mcp_servers.tavily.required=false', 'mcp_servers.tavily.tool_timeout_sec=20']
         if getattr(self, 'delivery', None):
             delivery = self.delivery
             overrides += [f'mcp_servers.telegram.command={json.dumps(delivery["command"])}',
@@ -127,8 +116,8 @@ class CodexRuntime:
         await self.client.__aenter__()
         self.ready = True
 
-    async def configure(self, endpoint: dict, search: dict | None = None) -> None:
-        fingerprint = (endpoint.get('base_url'), endpoint.get('api_key'), json.dumps(search, sort_keys=True))
+    async def configure(self, endpoint: dict) -> None:
+        fingerprint = (endpoint.get('base_url'), endpoint.get('api_key'))
         if getattr(self, '_fingerprint', None) == fingerprint and self.ready:
             return
         await self.close()
@@ -137,19 +126,14 @@ class CodexRuntime:
         self.endpoint_base_url = endpoint.get('base_url')
         self.endpoint_api_key = endpoint.get('api_key')
         self._model_cache = None
-        self.search = search
         self._fingerprint = fingerprint
         await self.start()
 
     async def close(self) -> None:
         self.ready = False
-        try:
-            if self.client is not None:
-                await self.client.close()
-                self.client = None
-        finally:
-            if self.adapter:
-                await self.adapter.close()
+        if self.client is not None:
+            await self.client.close()
+            self.client = None
 
     async def compact_thread(self, thread_id: str, model: str | None = None,
                              plan_reasoning_effort: str | None = None) -> dict:
@@ -177,7 +161,7 @@ class CodexRuntime:
         while asyncio.get_running_loop().time() < deadline:
             try:
                 stored = await asyncio.wait_for(thread.read(include_turns=True), 8)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
             if compactions(stored) - old_compactions:
                 confirmed = True
@@ -220,12 +204,11 @@ class CodexRuntime:
         *,
         apply_settings: bool = False,
     ) -> AsyncThread:
-        if thread_id and thread_id in self.threads:
-            if (
-                not apply_settings
-                or self.thread_plan_efforts.get(thread_id) == plan_reasoning_effort
-            ):
-                return self.threads[thread_id]
+        if thread_id and thread_id in self.threads and (
+            not apply_settings
+            or self.thread_plan_efforts.get(thread_id) == plan_reasoning_effort
+        ):
+            return self.threads[thread_id]
         if not self.client:
             raise RuntimeError("Codex runtime is not initialized")
         if thread_id:
@@ -311,17 +294,13 @@ class CodexRuntime:
 
     async def validate_model(
         self, model: str, reasoning_effort: str | None = None, *, endpoint: dict | None = None,
-        pre_instructions: str | None = None
     ) -> ValidationResult:
         if endpoint is not None:
-            adapter = ResponsesAdapter(self.adapter.prompt_store) if self.adapter else None
-            candidate = CodexRuntime(self.config, adapter)
+            candidate = CodexRuntime(self.config)
             candidate.endpoint_base_url = endpoint.get('base_url')
             candidate.endpoint_api_key = endpoint.get('api_key')
             try:
                 await candidate.start()
-                if adapter:
-                    adapter.set_snapshot(pre_instructions if pre_instructions is not None else self.adapter.snapshot)
                 return await candidate.validate_model(model, reasoning_effort)
             finally:
                 await candidate.close()

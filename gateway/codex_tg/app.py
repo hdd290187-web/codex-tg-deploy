@@ -15,23 +15,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .config import Config
-from .claude_runtime import ClaudeRuntime
-from .credentials import Credentials, atomic_json, validate_key, validate_url
-from .models import ModelCatalog, ModelDiscoveryError
-from .search import TavilyClient
-from .runtime import CodexRuntime
-from .pre_instructions import MAX_BYTES, PromptState, PromptStore, PromptValidationError, validate_prompt
-from .responses_adapter import ResponsesAdapter
-from .store import ChatSettings, Store
-from .telegram import Telegram, TelegramError, clean_filename, safe_error
 from .activity import acquire_activity
 from .artifacts import validate_directory
-from .operations import Operations
 from .batches import Batches
-from .inbox import Inbox
+from .claude_runtime import ClaudeRuntime
+from .config import Config
 from .configuration_flow import ConfigurationFlow
-
+from .credentials import Credentials, atomic_json, validate_key, validate_url
+from .inbox import Inbox
+from .models import ModelCatalog, ModelDiscoveryError
+from .operations import Operations
+from .pre_instructions import MAX_BYTES, PromptState, PromptStore, PromptValidationError, validate_prompt
+from .runtime import CodexRuntime
+from .store import ChatSettings, Store
+from .telegram import Telegram, TelegramError, clean_filename, safe_error
 
 LOG = logging.getLogger("codex_tg")
 MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
@@ -53,7 +50,6 @@ HELP = """Codex TG 命令
 /model  模型设置
 /reasoning  Reasoning / Effort 设置
 /endpoint  中转站设置
-/tavily  搜索设置
 /codexprompt  Codex 前置 Instructions
 
 会话与任务：
@@ -78,9 +74,7 @@ HELP = """Codex TG 命令
 /diagnose  一键诊断
 /backup  创建加密配置备份
 /restore  恢复配置备份
-/help  显示此菜单
-
-兼容命令：/planreasoning、/tavilykey、/updatecodex、/updateclaude、/resume"""
+/help  显示此菜单"""
 
 
 class ProgressMessage:
@@ -125,19 +119,15 @@ class ProgressMessage:
     async def close(self) -> None:
         if self.pending and not self.pending.done():
             self.pending.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self.pending
-            except asyncio.CancelledError:
-                pass
         await self.flush()
 
     async def finish(self, label: str) -> None:
         if self.pending and not self.pending.done():
             self.pending.cancel()
-            try:
+            with contextlib.suppress(asyncio.CancelledError):
                 await self.pending
-            except asyncio.CancelledError:
-                pass
         history = "\n".join(f"✓ {line}" for line in self.lines[-7:])
         text = label if not history else f"{label}\n\n{history}"
         await self.telegram.edit(self.chat_id, self.message_id, text)
@@ -148,16 +138,10 @@ class Gateway(Operations, ConfigurationFlow):
         self.config = config
         self.store = Store(config.database_path)
         self.prompt_store = PromptStore(config.database_path.parent / "codex-pre-instructions.txt")
-        self.responses_adapter = ResponsesAdapter(self.prompt_store, config.adapter_port)
         self.codex_prompt_state()
-        self.telegram = Telegram(
-            config.telegram_token,
-            config.telegram_proxy_url,
-            config.telegram_proxy_kind,
-        )
-        self.runtime = CodexRuntime(config, self.responses_adapter)
+        self.telegram = Telegram(config.telegram_token)
+        self.runtime = CodexRuntime(config)
         self.claude_runtime = ClaudeRuntime(config.database_path.parent / "claude")
-        self.tavily = TavilyClient(config.tavily_api_key)
         self.models = ModelCatalog()
         self.model_menus: dict[str, dict[str, Any]] = {}
         self.engine_endpoints: dict[str, dict[str, str | None]] = {
@@ -183,9 +167,6 @@ class Gateway(Operations, ConfigurationFlow):
                     'bearer' if engine == 'claude' and os.getenv('ANTHROPIC_AUTH_TOKEN') else 'api_key')
             if self.credentials.current_ref(engine):
                 self.engine_endpoints[engine] = self.credentials.get(engine)
-        if not self.credentials.current_ref('tavily') and config.tavily_api_key:
-            self.credentials.save('tavily', '', config.tavily_api_key)
-        self.tavily.api_key = self.credentials.get('tavily').get('api_key', '')
         try:
             restored_pending = json.loads(self.store.get_meta("pending_input", "null"))
         except ValueError:
@@ -277,7 +258,6 @@ class Gateway(Operations, ConfigurationFlow):
                 self.config.claude_model,
                 self.config.claude_effort,
                 bool(self.config.claude_api_key),
-                self.config.tavily_enabled,
             ),
         )
         if self.config_sync.public_key.exists() and not any(self.config_sync.status(engine).get('template_version') for engine in ('codex', 'claude')):
@@ -286,14 +266,11 @@ class Gateway(Operations, ConfigurationFlow):
                 self.store.add_event('CONFIG_SYNC', 'Initial signed Agent config template synchronized')
             except Exception as exc:
                 LOG.info('Initial Agent config template sync skipped: %s', type(exc).__name__)
-        current_settings = self.store.chat_settings(self.config.allowed_chat_id)
         if not self.backups.list():
             try:
                 await asyncio.to_thread(self.backups.create, 'initial-configuration')
             except Exception as exc:
                 self.store.add_event('BACKUP_ERROR', self.sanitize(str(exc))[:300])
-        if not self.tavily.api_key and current_settings.tavily_enabled:
-            self.store.update_chat_settings(self.config.allowed_chat_id, tavily_enabled=False)
         interrupted = self.store.recover_interrupted()
         endpoint = self.credentials.get('codex')
         if endpoint and hasattr(self.runtime, 'configure'):
@@ -304,7 +281,6 @@ class Gateway(Operations, ConfigurationFlow):
         for engine in ('codex', 'claude'):
             if not self.store.get_meta('endpoint_state:' + engine):
                 self.store.set_meta('endpoint_state:' + engine, self.engine_status(engine)[0])
-        self.store.set_meta('tavily_state', self.tavily_state(self.store.chat_settings(self.config.allowed_chat_id).tavily_enabled))
         self.health_server = await asyncio.start_server(
             self.health_request, "127.0.0.1", self.config.health_port
         )
@@ -322,14 +298,11 @@ class Gateway(Operations, ConfigurationFlow):
 
     def sanitize(self, text: str) -> str:
         result = safe_error(text, self.config.telegram_token)
-        if self.config.telegram_proxy_url:
-            result = result.replace(self.config.telegram_proxy_url, "[REDACTED]")
         api_key = os.getenv("CODEX_TG_API_KEY", "")
         if api_key:
             result = result.replace(api_key, "[REDACTED]")
         for secret in self.credentials.secrets():
             result = result.replace(secret, "[REDACTED]")
-        result = result.replace(self.responses_adapter.token, '[REDACTED]')
         if getattr(self, 'delivery_token', None):
             result = result.replace(self.delivery_token, '[REDACTED]')
         return result
@@ -352,11 +325,9 @@ class Gateway(Operations, ConfigurationFlow):
 
     def redact_codex_prompt(self, text: str) -> str:
         # Relay errors can echo a request body; keep prompt contents out of logs.
-        values = {self.responses_adapter.snapshot}
-        try:
+        values: set[str] = set()
+        with contextlib.suppress(PromptValidationError):
             values.add(self.prompt_store.read())
-        except PromptValidationError:
-            pass
         for value in values - {''}:
             for representation in (value, json.dumps(value, ensure_ascii=False)[1:-1], json.dumps(value)[1:-1]):
                 text = text.replace(representation, '[INSTRUCTIONS_REDACTED]')
@@ -473,12 +444,9 @@ class Gateway(Operations, ConfigurationFlow):
         base_url, api_key = validate_url(base_url), validate_key(api_key)
         settings = self.store.chat_settings(self.config.allowed_chat_id)
         if engine == 'codex':
-            adapter = ResponsesAdapter(self.prompt_store)
-            candidate = CodexRuntime(self.config, adapter)
+            candidate = CodexRuntime(self.config)
             candidate.endpoint_base_url, candidate.endpoint_api_key = base_url, api_key
             try:
-                revision = self.codex_prompt_revision()
-                adapter.set_snapshot(self.prompt_store.load_revision(revision) if revision else "")
                 await candidate.start()
                 result = await asyncio.wait_for(candidate.validate_model(settings.model, settings.reasoning_effort), 60)
                 if result.accepted and result.verified:
@@ -488,6 +456,7 @@ class Gateway(Operations, ConfigurationFlow):
             finally:
                 await candidate.close()
         import tempfile
+
         from .claude_runtime import ClaudeRuntime
         for auth in ('api_key', 'bearer'):
             with tempfile.TemporaryDirectory(prefix='claude-endpoint-') as directory:
@@ -553,26 +522,6 @@ class Gateway(Operations, ConfigurationFlow):
             state = 'ERROR'
         return state, endpoint.get('base_url'), endpoint.get('api_key')
 
-    def search_config(self, ref: str) -> dict | None:
-        if not ref:
-            return None
-        import sys
-        return {'command': sys.executable, 'args': ['-m', 'codex_tg.search', str(self.credentials.path), ref],
-                'env': {'PYTHONPATH': str(Path(__file__).resolve().parents[1])}}
-
-    def tavily_state(self, enabled: bool) -> str:
-        if not enabled:
-            return 'DISABLED'
-        if not self.tavily.api_key:
-            return 'UNCONFIGURED'
-        try:
-            state = json.loads((self.credentials.path.parent / 'search-status.json').read_text())
-            if state['revision'] == self.credentials.current_ref('tavily'):
-                return state['state']
-        except (OSError, ValueError, KeyError):
-            pass
-        return 'READY'
-
     def cleanup_uploads(self, now: float | None = None) -> int:
         cutoff = (now or time.time()) - self.config.upload_retention_days * 86400
         removed = 0
@@ -599,28 +548,11 @@ class Gateway(Operations, ConfigurationFlow):
             self.store.add_event("CLEANUP", f"Removed {removed} expired upload(s)")
         return removed
 
-    async def provision_claude(self) -> None:
-        if self.claude_runtime.ready:
-            return
-        release = Path(__file__).resolve().parents[1]
-        if not (release / 'CLAUDE.json').exists():
-            return
-        try:
-            from .native import install_bundled
-            self.store.add_event('CLAUDE_INSTALL', 'Installing verified Claude CLI for Gateway migration')
-            await asyncio.to_thread(install_bundled, release, self.config.release_base_url,
-                                    self.config.database_path.parent.parent / 'claude')
-            await self.claude_runtime.start()
-            await self.telegram.send(self.config.allowed_chat_id, 'Claude Code CLI 已安装；/endpoint claude 可配置。')
-        except Exception as exc:
-            self.store.add_event('CLAUDE_INSTALL_ERROR', self.sanitize(str(exc))[:300])
-            await self.telegram.send(self.config.allowed_chat_id, 'Claude CLI 安装失败；可使用 /updateclaude 重试。')
-
     async def maintenance(self) -> None:
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=6 * 60 * 60)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self.cleanup_uploads()
                 result = self.store.prune_history()
                 if result.get('events') or result.get('tasks') or result.get('inbound'):
@@ -647,17 +579,14 @@ class Gateway(Operations, ConfigurationFlow):
                             self.sanitize(str(status.get("detail") or "更新任务已结束"))[:1500],
                         )
                     self.store.set_meta("announced_update_id", update_id)
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.stop_event.wait(), timeout=3)
-            except asyncio.TimeoutError:
-                pass
 
     async def close(self) -> None:
         if self.health_server:
             self.health_server.close()
             await self.health_server.wait_closed()
         await self.runtime.close()
-        await self.responses_adapter.close()
         await self.claude_runtime.close()
         await self.telegram.close()
 
@@ -670,11 +599,9 @@ class Gateway(Operations, ConfigurationFlow):
                     "gateway": "ok" if self.runtime.ready and self.store.healthy() else "error",
                     "db": self.store.healthy(),
                     "codex_runtime": self.runtime.ready,
-                    "codex_adapter": self.responses_adapter.active,
                     "queue": self.store.queue_count(),
                     "version": self.config.version,
                     "telegram_network": telegram_network["network"],
-                    "telegram_proxy": telegram_network["proxy"],
                 },
                 separators=(",", ":"),
             ).encode("utf-8")
@@ -743,7 +670,6 @@ class Gateway(Operations, ConfigurationFlow):
         task_id, _, _ = self.store.enqueue(self.config.allowed_user_id, chat_id, thread_id, text, attachments, settings,
             engine=engine, session_id=thread_id if engine == 'claude' else self.store.engine_session(chat_id, engine),
             endpoint_ref=self.credentials.current_ref(engine),
-            search_ref=self.credentials.current_ref('tavily') if settings.tavily_enabled else '',
             codex_prompt_ref=self.codex_prompt_revision() if engine == 'codex' else '', cwd=cwd, kind='batch', batch_id=batch_id, source_ref=f'batch:{batch_id}' if batch_id else None)
         self.store.add_event('BATCH_QUEUED', 'Multi-file batch queued', task_id)
         return task_id
@@ -866,30 +792,6 @@ class Gateway(Operations, ConfigurationFlow):
             ok, detail = await self.save_endpoint(engine, url, text.strip())
             await self.telegram.send(chat_id, ("✓ " if ok else "✗ ") + detail)
             return True
-        if pending["kind"] == "tavily_key":
-            if message_id:
-                self.mark_secret_message(message_id)
-                await self.telegram.delete_message(chat_id, message_id)
-            self.pending_input = None
-            candidate = text.strip()
-            if not candidate:
-                await self.telegram.send(chat_id, "Tavily Key 为空，未修改。")
-                return True
-            try:
-                candidate = validate_key(candidate)
-            except ValueError:
-                await self.telegram.send(chat_id, 'Tavily Key 格式无效。')
-                return True
-            tester = TavilyClient(candidate)
-            result = await tester.search("Tavily API connectivity test")
-            if result.get('native_search_fallback'):
-                await self.telegram.send(chat_id, "✗ Tavily 测试失败，Key 未修改。")
-                return True
-            self.tavily.api_key = candidate
-            self.credentials.save('tavily', '', candidate)
-            self.store.update_chat_settings(chat_id, tavily_enabled=True)
-            await self.telegram.send(chat_id, f"✓ Tavily 已保存，Key：{self.mask_secret(candidate)}")
-            return True
         return False
 
     async def handle_message(self, message: dict[str, Any]) -> None:
@@ -909,7 +811,7 @@ class Gateway(Operations, ConfigurationFlow):
         if PROBABLE_SECRET_RE.fullmatch(text):
             self.mark_secret_message(message_id)
             await self.telegram.delete_message(chat_id, message_id)
-            await self.telegram.send(chat_id, '已阻止将其发送给 Agent；请通过 /endpoint 或 /tavilykey 配置。')
+            await self.telegram.send(chat_id, '已阻止将其发送给 Agent；请通过 /endpoint 配置。')
             return
         if await self.batches.handle(message):
             return
@@ -942,7 +844,7 @@ class Gateway(Operations, ConfigurationFlow):
                 await self.telegram.delete_message(chat_id, message_id)
             await self.telegram.send(
                 chat_id,
-                "检测到疑似 API Key，已阻止将其发送给 Agent。请使用 /tavilykey 或 /endpoint 配置；消息已尝试删除。",
+                "检测到疑似 API Key，已阻止将其发送给 Agent。请使用 /endpoint 配置；消息已尝试删除。",
             )
             return
         settings = self.store.chat_settings(chat_id)
@@ -977,7 +879,6 @@ class Gateway(Operations, ConfigurationFlow):
             engine=engine,
             session_id=thread_id if engine == 'claude' else self.store.engine_session(chat_id, engine),
             endpoint_ref=self.credentials.current_ref(engine),
-            search_ref=self.credentials.current_ref('tavily') if settings.tavily_enabled else '',
             codex_prompt_ref=self.codex_prompt_revision() if engine == 'codex' else '',
             cwd=cwd,
             source_ref=f"telegram:{chat_id}:{message.get('_inbox_update_id')}" if message.get('_inbox_update_id') else None,
@@ -1064,11 +965,10 @@ class Gateway(Operations, ConfigurationFlow):
              {"text": "模型", "callback_data": "menu:model"}],
             [{"text": "Reasoning / Effort", "callback_data": "menu:reasoning"},
              {"text": "中转站", "callback_data": "menu:endpoint"}],
-            [{"text": "Tavily 搜索", "callback_data": "menu:tavily"},
-             {"text": "Codex Instructions", "callback_data": "menu:codexprompt"}],
+            [{"text": "Codex Instructions", "callback_data": "menu:codexprompt"},
+             {"text": "更新组件", "callback_data": "menu:update"}],
             [{"text": "历史会话", "callback_data": "menu:sessions"},
              {"text": "新建当前会话", "callback_data": "menu:new"}],
-            [{"text": "更新组件", "callback_data": "menu:update"}],
         ]
 
     async def show_endpoint_selector(self, chat_id: int) -> None:
@@ -1091,20 +991,6 @@ class Gateway(Operations, ConfigurationFlow):
                 {"text": "配置 URL + Key", "callback_data": f"endpoint:configure:{engine}"},
                 {"text": "修改 Key", "callback_data": f"endpoint:key:{engine}"},
             ], [{"text": "测试连接", "callback_data": f"endpoint:test:{engine}"}]],
-        )
-
-    async def show_tavily_menu(self, chat_id: int) -> None:
-        settings = self.store.chat_settings(chat_id)
-        state = self.tavily_state(settings.tavily_enabled)
-        await self.telegram.send_keyboard(
-            chat_id,
-            f"Tavily：{'ON' if settings.tavily_enabled else 'OFF'} / {state}\n"
-            f"Key：{self.mask_secret(self.tavily.api_key)}\n"
-            "策略：Tavily First → Native Search Fallback",
-            [[
-                {"text": "开启", "callback_data": "tavily:on"},
-                {"text": "关闭", "callback_data": "tavily:off"},
-            ], [{"text": "设置 Key", "callback_data": "tavily:key"}]],
         )
 
     async def show_update_menu(self, chat_id: int) -> None:
@@ -1411,7 +1297,6 @@ class Gateway(Operations, ConfigurationFlow):
         verification = "已验证" if settings.model_verified else "尚未验证"
         codex_status, codex_url, codex_key = self.engine_status("codex")
         claude_status, claude_url, claude_key = self.engine_status("claude")
-        tavily_status = self.tavily_state(settings.tavily_enabled)
         prompt_state = self.codex_prompt_state()
         await self.telegram.send_keyboard(
             chat_id,
@@ -1424,14 +1309,11 @@ class Gateway(Operations, ConfigurationFlow):
             f"Claude：{claude_status}\n模型：{settings.claude_model}\nEffort：{settings.claude_effort}\n"
             f"Endpoint：{claude_url or '未配置'}\nKey：{self.mask_secret(claude_key)}\n"
             f"Session：{self.short_thread(self.store.engine_session(chat_id, 'claude'))}\n\n"
-            f"Tavily：{'ON' if settings.tavily_enabled else 'OFF'} / {tavily_status}\n"
             f"Codex Instructions：{'ON' if prompt_state.enabled else 'OFF'} / "
-            f"{'已配置' if prompt_state.configured else '未配置'} / {prompt_state.length} 字符\n"
-            "搜索策略：Tavily First → Native Search Fallback\n\n"
+            f"{'已配置' if prompt_state.configured else '未配置'} / {prompt_state.length} 字符\n\n"
             f"Gateway：{self.config.version}\n"
             f"Codex CLI：{cli_version}\nCodex SDK：{sdk_version}\nClaude CLI：{self.claude_runtime.version}\n"
             f"Telegram 网络：{telegram_network['network']}\n"
-            f"代理：{telegram_network['proxy']}\n"
             f"工作目录：/\n权限：{'root / full access' if os.geteuid() == 0 else f'uid={os.geteuid()} / full access'}\n"
             f"Thread：{self.short_thread(self.store.thread_id(chat_id))}\n"
             f"当前状态：{status}\n当前任务：{task}{task_settings}",
@@ -1489,7 +1371,7 @@ class Gateway(Operations, ConfigurationFlow):
             await self.telegram.answer_callback(callback_id)
             await self.show_engine_selector(chat_id, message_id)
             return
-        if data in {"menu:model", "menu:reasoning", "menu:endpoint", "menu:tavily", "menu:codexprompt", "menu:sessions", "menu:new", "menu:update"} or data.startswith("menu:endpoint:"):
+        if data in {"menu:model", "menu:reasoning", "menu:endpoint", "menu:codexprompt", "menu:sessions", "menu:new", "menu:update"} or data.startswith("menu:endpoint:"):
             await self.telegram.answer_callback(callback_id)
             if data == "menu:model":
                 await self.show_model_selector(chat_id)
@@ -1499,8 +1381,6 @@ class Gateway(Operations, ConfigurationFlow):
                 await self.show_endpoint_selector(chat_id)
             elif data.startswith("menu:endpoint:"):
                 await self.show_endpoint_actions(chat_id, data.rsplit(":", 1)[1])
-            elif data == "menu:tavily":
-                await self.show_tavily_menu(chat_id)
             elif data == "menu:codexprompt":
                 await self.show_codex_prompt(chat_id, message_id)
             elif data == "menu:sessions":
@@ -1527,14 +1407,6 @@ class Gateway(Operations, ConfigurationFlow):
         if data == "queue:clear":
             await self.telegram.answer_callback(callback_id, "等待队列已清空")
             await self.handle_command("/clearqueue", "/clearqueue", chat_id, message_id)
-            return
-        if data.startswith("tavily:"):
-            action = data.split(":", 1)[1]
-            await self.telegram.answer_callback(callback_id)
-            if action == "key":
-                await self.handle_command("/tavilykey", "/tavilykey", chat_id, message_id)
-            else:
-                await self.handle_command("/tavily", f"/tavily {action}", chat_id, message_id)
             return
         if data.startswith("codexprompt:"):
             parts = data.split(":")
@@ -1753,21 +1625,6 @@ class Gateway(Operations, ConfigurationFlow):
                     f"{engine.title()} Endpoint：{current.get('base_url') or '未配置'}\nKey：{self.mask_secret(current.get('api_key'))}\n"
                     f"请发送新的 Base URL 开始配置；也可 /endpoint {engine} key 修改 Key，或 /endpoint {engine} test 测试。",
                 )
-        elif command == "/tavily":
-            settings = self.store.chat_settings(chat_id)
-            if not argument:
-                await self.show_tavily_menu(chat_id)
-                return
-            if argument in {"on", "off"}:
-                enabled = argument == "on"
-                if enabled and not self.tavily.api_key:
-                    self.pending_input = {"kind": "tavily_key"}
-                    await self.telegram.send(chat_id, "Tavily 还没有 Key。请先发送 Key，验证成功后会自动开启。")
-                    return
-                settings = self.store.update_chat_settings(chat_id, tavily_enabled=enabled)
-
-            state = self.tavily_state(settings.tavily_enabled)
-            await self.telegram.send(chat_id, f"Tavily：{'ON' if settings.tavily_enabled else 'OFF'} / {state}\nKey：{self.mask_secret(self.tavily.api_key)}\n搜索策略：Tavily First → Native Search Fallback")
         elif command == "/codexprompt":
             if not argument:
                 await self.show_codex_prompt(chat_id)
@@ -1787,12 +1644,6 @@ class Gateway(Operations, ConfigurationFlow):
                 await self.confirm_clear_codex_prompt(chat_id)
             else:
                 await self.telegram.send(chat_id, "用法：/codexprompt [show|edit|on|off|clear]")
-        elif command == "/tavilykey":
-            self.pending_input = {"kind": "tavily_key"}
-            if argument:
-                await self.handle_pending_input({'message_id': message_id}, argument, chat_id)
-            else:
-                await self.telegram.send(chat_id, "请发送 Tavily API Key（消息将立即尝试删除，测试成功后保存）。")
         elif command == "/status":
             settings = self.store.chat_settings(chat_id)
             prompt_state = self.codex_prompt_state()
@@ -1816,7 +1667,6 @@ class Gateway(Operations, ConfigurationFlow):
             root_status = "root" if os.geteuid() == 0 else f"非 root (uid={os.geteuid()})"
             codex_status, codex_url, _ = self.engine_status("codex")
             claude_status, claude_url, _ = self.engine_status("claude")
-            tavily_status = self.tavily_state(settings.tavily_enabled)
             await self.telegram.send(
                 chat_id,
                 f"Gateway：正常\n当前引擎：{settings.active_engine.title()}\nCodex：{codex_status}\n"
@@ -1827,10 +1677,8 @@ class Gateway(Operations, ConfigurationFlow):
                 f"Claude：{claude_status}\n模型：{settings.claude_model}\nEffort：{settings.claude_effort}\n"
                 f"Endpoint：{claude_url or '未配置'}\n"
                 f"Session：{self.short_thread(self.store.engine_session(chat_id, 'claude'))}\n"
-                f"Tavily：{'ON' if settings.tavily_enabled else 'OFF'} / {tavily_status}\n"
                 f"Codex Instructions：{'ON' if prompt_state.enabled else 'OFF'} / {prompt_state.length} 字符\n"
                 f"Telegram 网络：{telegram_network['network']}\n"
-                f"代理：{telegram_network['proxy']}\n"
                 f"权限：{root_status} / full access\n"
                 f"工作目录：{self.store.workdir(chat_id, settings.active_engine)}\nThread：{self.short_thread(thread_id)}\n"
                 f"上下文：{self.context_status(settings.active_engine)}\n状态：{status}\n"
@@ -1993,10 +1841,8 @@ class Gateway(Operations, ConfigurationFlow):
                 if activity:
                     activity.close()
                 self.worker_event.clear()
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.worker_event.wait(), timeout=2)
-                except asyncio.TimeoutError:
-                    pass
                 continue
             task_id = int(task["id"])
             chat_id = int(task["chat_id"])
@@ -2019,27 +1865,20 @@ class Gateway(Operations, ConfigurationFlow):
                     'expires_at': int(time.time()) + 86400})
                 model = task.get('model') or self.config.model
                 endpoint = self.credentials.get(engine, task.get('endpoint_ref'))
-                search_ref = task.get('search_ref')
-                search = self.search_config(search_ref) if search_ref else None
                 if engine == 'claude':
                     self.claude_runtime.delivery = self.delivery_config('claude')
                     self.claude_runtime.workdir = cwd
                     result = await self.claude_runtime.run(
                         task['session_id'] or task['thread_id'], task_text, task['attachments'],
-                        progress.update, model, task.get('effort') or 'high', endpoint, search)
+                        progress.update, model, task.get('effort') or 'high', endpoint)
                     if result.session_id:
                         # Switching engines never overwrites the other session.
                         self.store.set_engine_session(chat_id, 'claude', result.session_id)
                 else:
                     self.runtime.delivery = self.delivery_config('codex')
                     self.runtime.workdir = cwd
-                    prompt_snapshot = (
-                        self.prompt_store.load_revision(task.get("codex_prompt_ref"))
-                        if task.get("codex_prompt_ref") else ""
-                    )
                     if endpoint and hasattr(self.runtime, 'configure'):
-                        await self.runtime.configure(endpoint, search)
-                    self.responses_adapter.set_snapshot(prompt_snapshot)
+                        await self.runtime.configure(endpoint)
                     thread_id = task.get("thread_id") or self.store.thread_id(chat_id)
                     reasoning_effort = task.get("reasoning_effort") or self.config.reasoning_effort
                     plan_reasoning_effort = (
@@ -2111,8 +1950,6 @@ class Gateway(Operations, ConfigurationFlow):
                 self.delivery_context.unlink(missing_ok=True)
                 activity.close()
                 if engine == "codex":
-                    await self.responses_adapter.cancel_requests()
-                    self.responses_adapter.clear_snapshot()
                     self.prompt_store.prune(self.store.codex_prompt_references() | {self.codex_prompt_state().revision})
             self.worker_event.set()
 
@@ -2124,7 +1961,6 @@ class Gateway(Operations, ConfigurationFlow):
         settings = self.store.chat_settings(self.config.allowed_chat_id)
         telegram_network = await self.telegram.network_status()
         self.worker_event.set()
-        provision_task = asyncio.create_task(self.provision_claude(), name="claude-provision")
         poll_task = asyncio.create_task(self.poll(), name="telegram-poll")
         self.background(self.inbox.dispatch())
         worker_task = asyncio.create_task(self.worker(), name="task-worker")
@@ -2140,17 +1976,15 @@ class Gateway(Operations, ConfigurationFlow):
             f"系统：{platform.system()} {platform.release()}\nGateway：{self.config.version}\n"
             f"当前引擎：{settings.active_engine.title()}\n"
             f"Codex：{self.engine_status('codex')[0]}\nClaude：{self.engine_status('claude')[0]}\n"
-            f"Tavily：{'ON' if settings.tavily_enabled else 'OFF'} / {self.tavily_state(settings.tavily_enabled)}\n"
             f"模型：{settings.model}\nReasoning：{settings.reasoning_effort}\n"
             f"Plan Reasoning：{settings.plan_reasoning_effort}\n"
             f"Telegram 网络：{telegram_network['network']}\n"
-            f"代理：{telegram_network['proxy']}\n"
             f"权限：root / full access\n状态：正常",
         )
         try:
             await self.stop_event.wait()
         finally:
-            for task in (poll_task, worker_task, delivery_task, batch_task, maintenance_task, update_status_task, provision_task, *self.background_operations):
+            for task in (poll_task, worker_task, delivery_task, batch_task, maintenance_task, update_status_task, *self.background_operations):
                 task.cancel()
             await asyncio.gather(
                 poll_task,
@@ -2159,7 +1993,6 @@ class Gateway(Operations, ConfigurationFlow):
                 batch_task,
                 maintenance_task,
                 update_status_task,
-                provision_task,
                 *self.background_operations,
                 return_exceptions=True,
             )
@@ -2179,10 +2012,8 @@ async def async_main() -> None:
 
 
 def main() -> None:
-    try:
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(async_main())
-    except KeyboardInterrupt:
-        pass
 
 
 if __name__ == "__main__":

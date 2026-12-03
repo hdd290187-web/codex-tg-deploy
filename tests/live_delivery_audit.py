@@ -13,9 +13,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'gateway'))
 
-from codex_tg.app import Gateway  # noqa: E402
-from test_gateway import make_config, FakeTelegram  # noqa: E402
 from test_dual_engine import message  # noqa: E402
+from test_gateway import FakeTelegram, make_config  # noqa: E402
+
+from codex_tg.app import Gateway  # noqa: E402
 
 
 async def main():

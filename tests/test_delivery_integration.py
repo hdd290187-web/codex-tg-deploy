@@ -14,10 +14,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
+from test_dual_engine import gateway, message
 
 from codex_tg.claude_runtime import ClaudeRuntime
 from codex_tg.telegram import Telegram
-from test_dual_engine import gateway, message
 
 ROOT = Path(__file__).resolve().parents[1]
 _CLAUDE_ASSETS = sorted(ROOT.glob('releases/claude-*-linux-x64'))

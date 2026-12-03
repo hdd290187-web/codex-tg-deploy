@@ -18,14 +18,8 @@ docker run --rm -e FIXTURES=/fixtures -v "$ROOT:/work:ro" -v "$FIXTURES:/fixture
     ubuntu:24.04 bash /work/run-inside.sh codex-failure
 docker run --rm -e FIXTURES=/fixtures -v "$ROOT:/work:ro" -v "$FIXTURES:/fixtures:ro" \
     ubuntu:24.04 bash /work/run-inside.sh health-failure
-docker run --rm -e FIXTURES=/fixtures -v "$ROOT:/work:ro" -v "$FIXTURES:/fixtures:ro" \
-    debian:12 bash /work/run-inside.sh proxy
-docker run --rm -e FIXTURES=/fixtures -v "$ROOT:/work:ro" -v "$FIXTURES:/fixtures:ro" \
-    ubuntu:24.04 bash /work/run-inside.sh invalid-subscription
-docker run --rm -e FIXTURES=/fixtures -v "$ROOT:/work:ro" -v "$FIXTURES:/fixtures:ro" \
-    debian:12 bash /work/run-inside.sh custom-socks
 
-for mode in partial-none partial-codex partial-claude partial-tavily prompt-disabled prompt-omitted; do
+for mode in partial-none partial-codex partial-claude prompt-disabled prompt-omitted; do
     docker run --rm -e FIXTURES=/fixtures -v "$ROOT:/work:ro" -v "$FIXTURES:/fixtures:ro" \
         ubuntu:22.04 bash /work/run-inside.sh "$mode"
 done

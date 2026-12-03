@@ -15,7 +15,6 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-
 PROJECT = Path(__file__).resolve().parents[1]
 
 
@@ -42,22 +41,6 @@ def make_release(directory: Path, version: str) -> tuple[Path, Path, Path, Path]
     (source / "bin/codex-tg-updater").write_text("#!/bin/sh\n# new updater\n", "ascii")
     (source / "systemd/codex-tg.service").write_text("# new service\n", "ascii")
     (source / "systemd/codex-tg-update@.service").write_text("# new update service\n", "ascii")
-    wheelhouse = directory / f"wheelhouse-{version}.tar.gz"
-    with tarfile.open(wheelhouse, "w:gz"):
-        pass
-    cli_wheel = directory / "openai_codex_cli_bin-test-py3-none-manylinux_2_17_x86_64.whl"
-    cli_wheel.write_bytes(b"test-cli-wheel")
-    wheelhouse_entry = {
-        "archive": wheelhouse.name,
-        "sha256": hashlib.sha256(wheelhouse.read_bytes()).hexdigest(),
-        "cli": {
-            "file": cli_wheel.name,
-            "sha256": hashlib.sha256(cli_wheel.read_bytes()).hexdigest(),
-        },
-    }
-    (source / "WHEELHOUSE.json").write_text(
-        json.dumps({"cp312-x86_64": wheelhouse_entry}), "utf-8"
-    )
     archive = directory / f"codex-tg-{version}.tar.gz"
     with tarfile.open(archive, "w:gz") as bundle:
         for item in sorted(source.rglob("*")):
@@ -66,7 +49,6 @@ def make_release(directory: Path, version: str) -> tuple[Path, Path, Path, Path]
         "version": version,
         "archive": archive.name,
         "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-        "wheelhouses": {"cp312-x86_64": wheelhouse_entry},
     }
     manifest_path = directory / "latest.json"
     manifest_bytes = (json.dumps(manifest, sort_keys=True) + "\n").encode()
@@ -112,10 +94,6 @@ def configure_updater(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, version: 
         "latest.json": manifest,
         "latest.json.sig": signature,
         archive.name: archive,
-        f"wheelhouse-{version}.tar.gz": fixtures / f"wheelhouse-{version}.tar.gz",
-        "openai_codex_cli_bin-test-py3-none-manylinux_2_17_x86_64.whl": (
-            fixtures / "openai_codex_cli_bin-test-py3-none-manylinux_2_17_x86_64.whl"
-        ),
     }
 
     def download(url: str, target: Path, _max_bytes: int = 0) -> None:
@@ -230,48 +208,18 @@ def test_safe_extract_rejects_fifo(tmp_path: Path) -> None:
         updater.safe_extract(archive, tmp_path / "out")
 
 
-def test_codex_update_uses_scoped_proxy_files_without_global_proxy_environment(
+def test_codex_update_strips_global_proxy_environment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     updater = load_updater()
     root = tmp_path / "codex-tg"
     (root / "data").mkdir(parents=True)
     monkeypatch.setattr(updater, "ROOT", root)
-    monkeypatch.setattr(updater.shutil, "which", lambda _name: "/usr/bin/curl")
-    monkeypatch.setenv(
-        "CODEX_TG_TELEGRAM_PROXY_URL",
-        "socks5://proxy-user:proxy-password@127.0.0.1:7890",
-    )
     monkeypatch.setenv("HTTPS_PROXY", "http://global-proxy.invalid:8080")
     with updater.scoped_install_network() as (environment, network_root):
         assert "HTTPS_PROXY" not in environment
-        assert environment["PATH"].startswith(str(network_root / "bin"))
         assert environment["PIP_CONFIG_FILE"] == str(network_root / "pip.conf")
-        assert "proxy-user:proxy-password" in (network_root / "curl.conf").read_text("utf-8")
-        assert "proxy-user:proxy-password" in (network_root / "pip.conf").read_text("utf-8")
-        wrapper = (network_root / "bin/curl").read_text("utf-8")
-        assert "proxy-user" not in wrapper
-        assert "--config" in wrapper
-        assert (network_root / "curl.conf").stat().st_mode & 0o777 == 0o600
-
-
-def test_subscription_proxy_uses_mixed_port_http_for_pip_bootstrap(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    updater = load_updater()
-    root = tmp_path / "codex-tg"
-    (root / "data").mkdir(parents=True)
-    monkeypatch.setattr(updater, "ROOT", root)
-    monkeypatch.setattr(updater.shutil, "which", lambda _name: "/usr/bin/curl")
-    monkeypatch.setenv("CODEX_TG_TELEGRAM_PROXY_KIND", "subscription")
-    monkeypatch.setenv("CODEX_TG_TELEGRAM_PROXY_URL", "socks5://127.0.0.1:7890")
-    with updater.scoped_install_network() as (_environment, network_root):
-        assert 'proxy = "http://127.0.0.1:7890"' in (
-            network_root / "curl.conf"
-        ).read_text("utf-8")
-        assert "proxy = http://127.0.0.1:7890" in (
-            network_root / "pip.conf"
-        ).read_text("utf-8")
+        assert (network_root / "pip.conf").stat().st_mode & 0o777 == 0o600
 
 
 def test_runtime_venv_activation_repairs_missing_environment(tmp_path: Path) -> None:
@@ -313,7 +261,6 @@ def test_codex_update_does_not_stop_gateway_before_candidate_is_ready(
     updater = load_updater()
     release = tmp_path / "release"
     (release / "bin").mkdir(parents=True)
-    (release / "WHEELHOUSE.json").write_text("{}", "utf-8")
     monkeypatch.setattr(updater, "CURRENT", release)
     monkeypatch.setattr(updater, "notify", lambda _text: None)
 
@@ -322,11 +269,11 @@ def test_codex_update_does_not_stop_gateway_before_candidate_is_ready(
         yield {}, tmp_path
 
     monkeypatch.setattr(updater, "scoped_install_network", network)
-    monkeypatch.setattr(updater, 'latest_codex', lambda *_args: ('0.162.1', '0.162.1'))
+    monkeypatch.setattr(updater, 'latest_codex', lambda *_args: ('0.173.0', '0.173.0'))
     monkeypatch.setattr(
         updater.subprocess,
         "check_output",
-        lambda *_args, **_kwargs: "codex-cli 0.154.0\n",
+        lambda *_args, **_kwargs: "codex-cli 0.169.0\n",
     )
     commands: list[list[str]] = []
 
@@ -335,7 +282,6 @@ def test_codex_update_does_not_stop_gateway_before_candidate_is_ready(
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(updater.subprocess, "run", run)
-    monkeypatch.setattr(updater, "prepare_wheelhouse", lambda *_args: tmp_path)
     monkeypatch.setattr(
         updater,
         "build_runtime_venv",
@@ -375,12 +321,12 @@ def test_candidate_selftest_error_is_detailed_and_redacted(
 ) -> None:
     updater = load_updater()
     token = "123456:" + "A" * 30
-    proxy = "socks5://user:password@127.0.0.1:7890"
+    api_key = "sk-test-secret-1234567890"
     result = subprocess.CompletedProcess(
         ["python", "selftest"],
         1,
         stdout="",
-        stderr=f"SELFTEST_FAILED: Telegram {token} via {proxy} timed out\n",
+        stderr=f"SELFTEST_FAILED: Telegram {token} with {api_key} timed out\n",
     )
     monkeypatch.setattr(updater.subprocess, "run", lambda *_args, **_kwargs: result)
     with pytest.raises(RuntimeError) as raised:
@@ -389,14 +335,14 @@ def test_candidate_selftest_error_is_detailed_and_redacted(
             tmp_path / "selftest",
             {
                 "TELEGRAM_BOT_TOKEN": token,
-                "CODEX_TG_TELEGRAM_PROXY_URL": proxy,
+                "CODEX_TG_API_KEY": api_key,
             },
         )
     message = str(raised.value)
     assert "candidate selftest failed" in message
     assert "timed out" in message
     assert token not in message
-    assert proxy not in message
+    assert api_key not in message
 
 
 @pytest.mark.parametrize('fail', [False, True])

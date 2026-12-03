@@ -5,7 +5,6 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-
 PREFIX = "/codex-deploy"
 MODEL_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 PLAN_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
@@ -29,7 +28,7 @@ class Settings:
     config_public_key_path: Path = Path('/opt/codex-deploy/keys/config-template-public.pem')
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         required = {
             "CODEX_DEPLOY_PASSWORD_HASH": os.getenv("CODEX_DEPLOY_PASSWORD_HASH", ""),
             "CODEX_DEPLOY_MASTER_KEY": os.getenv("CODEX_DEPLOY_MASTER_KEY", ""),

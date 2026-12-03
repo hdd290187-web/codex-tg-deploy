@@ -3,17 +3,15 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-from pathlib import Path
-
 import tomllib
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def installer_config_python() -> str:
     source = (ROOT / 'installer/install.sh').read_text(encoding='utf-8')
-    marker = "PROXY_RESULT=\"$TMP_DIR/proxy-result.json\" \"$FINAL_RELEASE/.venv/bin/python\" - 2>\"$TMP_DIR/config-install.log\" <<'PY'\n"
+    marker = "\"$FINAL_RELEASE/.venv/bin/python\" - 2>\"$TMP_DIR/config-install.log\" <<'PY'\n"
     start = source.index(marker) + len(marker)
     end = source.index('\nPY\n', start)
     return source[start:end]
@@ -23,7 +21,6 @@ def test_installer_merges_deployment_values_into_both_templates(tmp_path: Path) 
     home = tmp_path / 'codex-home'
     target_env = tmp_path / 'codex-tg.env'
     claim_path = tmp_path / 'claim.json'
-    proxy_path = tmp_path / 'proxy.json'
     claude_path = tmp_path / 'claude-settings.json'
     claim_path.write_text(json.dumps({
         'telegram_bot_token': '123456:A' * 5,
@@ -44,11 +41,9 @@ def test_installer_merges_deployment_values_into_both_templates(tmp_path: Path) 
             'mcpServers': {},
         }),
     }), encoding='utf-8')
-    proxy_path.write_text(json.dumps({'network': 'DIRECT', 'kind': 'none', 'proxy_url': ''}), encoding='utf-8')
     env = {
         **os.environ,
         'CLAIM_FILE': str(claim_path),
-        'PROXY_RESULT': str(proxy_path),
         'CODEX_HOME_DIR': str(home),
         'TARGET_ENV': str(target_env),
         'RELEASE_PUBLIC_KEY': str(tmp_path / 'release.pub'),

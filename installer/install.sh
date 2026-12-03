@@ -18,9 +18,6 @@ FINAL_RELEASE=''
 CONFIG_WRITTEN=0
 INSTALL_FILES_WRITTEN=0
 SWITCHED_CURRENT=0
-PROXY_FILES_WRITTEN=0
-OLD_PROXY_ACTIVE=0
-OLD_PROXY_TIMER_ACTIVE=0
 SUCCESS=0
 OLD_CLAUDE_CURRENT=''
 CLAUDE_SWITCHED=0
@@ -79,8 +76,7 @@ import json, os, re
 raw = open(os.environ["RAW_LOG"], encoding="utf-8", errors="replace").read()
 claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
 for key in (
-    "api_key", "claude_api_key", "tavily_api_key", "telegram_bot_token", "installation_token",
-    "proxy_subscription_url", "custom_proxy_url",
+    "api_key", "claude_api_key", "telegram_bot_token", "installation_token",
 ):
     secret = str(claim.get(key, ""))
     if len(secret) >= 6:
@@ -100,23 +96,17 @@ PY
 }
 
 sanitize_gateway_install_log() {
-    CLAIM_FILE="$TMP_DIR/claim.json" PROXY_RESULT="$TMP_DIR/proxy-result.json" \
+    CLAIM_FILE="$TMP_DIR/claim.json" \
     RAW_LOG="$TMP_DIR/gateway-pip.log" SAFE_LOG="$INSTALL_ROOT/logs/gateway-pip-install.log" \
     python3 - <<'PY'
 import json, os, re
 
 raw = open(os.environ["RAW_LOG"], encoding="utf-8", errors="replace").read()
 claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
-proxy = json.load(open(os.environ["PROXY_RESULT"], encoding="utf-8"))
 for secret in (
     claim.get("api_key", ""),
     claim.get("claude_api_key", ""),
-    claim.get("tavily_api_key", ""),
     claim.get("telegram_bot_token", ""),
-    claim.get("proxy_subscription_url", ""),
-    claim.get("custom_proxy_url", ""),
-    proxy.get("proxy_url", ""),
-    proxy.get("install_proxy_url", ""),
 ):
     if isinstance(secret, str) and len(secret) >= 6:
         raw = raw.replace(secret, "[REDACTED]")
@@ -132,22 +122,17 @@ PY
 }
 
 sanitize_config_install_log() {
-    CLAIM_FILE="$TMP_DIR/claim.json" PROXY_RESULT="$TMP_DIR/proxy-result.json" \
+    CLAIM_FILE="$TMP_DIR/claim.json" \
     RAW_LOG="$TMP_DIR/config-install.log" SAFE_LOG="$INSTALL_ROOT/logs/config-install.log" \
     python3 - <<'PY'
 import json, os, re
 
 raw = open(os.environ["RAW_LOG"], encoding="utf-8", errors="replace").read()
 claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
-proxy = json.load(open(os.environ["PROXY_RESULT"], encoding="utf-8"))
 for secret in (
     claim.get("api_key", ""),
     claim.get("claude_api_key", ""),
-    claim.get("tavily_api_key", ""),
     claim.get("telegram_bot_token", ""),
-    claim.get("proxy_subscription_url", ""),
-    claim.get("custom_proxy_url", ""),
-    proxy.get("proxy_url", ""),
 ):
     if isinstance(secret, str) and len(secret) >= 6:
         raw = raw.replace(secret, "[REDACTED]")
@@ -192,9 +177,6 @@ rollback() {
     if [ "$SWITCHED_CURRENT" -eq 1 ]; then
         systemctl stop codex-tg.service >/dev/null 2>&1 || true
     fi
-    if [ "$PROXY_FILES_WRITTEN" -eq 1 ]; then
-        systemctl stop codex-tg-proxy.service >/dev/null 2>&1 || true
-    fi
     if [ -n "${STAGING_RELEASE:-}" ] && [ -d "$STAGING_RELEASE" ]; then
         rm -rf -- "$STAGING_RELEASE"
     fi
@@ -228,20 +210,6 @@ RESTOREPROMPT
         restore_managed_file /etc/systemd/system/codex-tg-update@.service update-unit
         restore_managed_file /usr/local/bin/codex-tg-updater updater-bin
     fi
-    if [ "$PROXY_FILES_WRITTEN" -eq 1 ] && [ -n "$BACKUP_DIR" ]; then
-        restore_managed_file /etc/systemd/system/codex-tg-proxy.service proxy-unit
-        restore_managed_file /etc/systemd/system/codex-tg-proxy-refresh.service proxy-refresh-unit
-        restore_managed_file /etc/systemd/system/codex-tg-proxy-refresh.timer proxy-refresh-timer
-        restore_managed_file /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf proxy-dropin
-        rm -rf -- /etc/codex-tg-proxy
-        rm -rf -- /opt/codex-tg-proxy
-        if [ -d "$BACKUP_DIR/proxy-config" ]; then
-            cp -a -- "$BACKUP_DIR/proxy-config" /etc/codex-tg-proxy
-        fi
-        if [ -d "$BACKUP_DIR/proxy-install" ]; then
-            cp -a -- "$BACKUP_DIR/proxy-install" /opt/codex-tg-proxy
-        fi
-    fi
     if [ -n "$DISPLACED_RELEASE" ] && [ -d "$DISPLACED_RELEASE" ] && [ -n "$FINAL_RELEASE" ]; then
         [ -d "$FINAL_RELEASE" ] && mv -- "$FINAL_RELEASE" "${FINAL_RELEASE}.failed.$(date +%s)"
         mv -- "$DISPLACED_RELEASE" "$FINAL_RELEASE"
@@ -253,12 +221,6 @@ RESTOREPROMPT
         unlink "$INSTALL_ROOT/current" 2>/dev/null || true
     fi
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if [ "$OLD_PROXY_ACTIVE" -eq 1 ]; then
-        systemctl restart codex-tg-proxy.service >/dev/null 2>&1 || true
-    fi
-    if [ "$OLD_PROXY_TIMER_ACTIVE" -eq 1 ]; then
-        systemctl start codex-tg-proxy-refresh.timer >/dev/null 2>&1 || true
-    fi
     if [ "$OLD_SERVICE_ACTIVE" -eq 1 ]; then
         systemctl restart codex-tg.service >/dev/null 2>&1 || true
     fi
@@ -396,103 +358,16 @@ backup_managed_file /etc/codex-tg-config.pub config-template-public-key "$BACKUP
 backup_managed_file /etc/systemd/system/codex-tg.service service-unit "$BACKUP_DIR"
 backup_managed_file /etc/systemd/system/codex-tg-update@.service update-unit "$BACKUP_DIR"
 backup_managed_file /usr/local/bin/codex-tg-updater updater-bin "$BACKUP_DIR"
-backup_managed_file /etc/systemd/system/codex-tg-proxy.service proxy-unit "$BACKUP_DIR"
-backup_managed_file /etc/systemd/system/codex-tg-proxy-refresh.service proxy-refresh-unit "$BACKUP_DIR"
-backup_managed_file /etc/systemd/system/codex-tg-proxy-refresh.timer proxy-refresh-timer "$BACKUP_DIR"
-backup_managed_file /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf proxy-dropin "$BACKUP_DIR"
-if [ -d /etc/codex-tg-proxy ]; then
-    cp -a -- /etc/codex-tg-proxy "$BACKUP_DIR/proxy-config"
-fi
-if [ -d /opt/codex-tg-proxy ]; then
-    cp -a -- /opt/codex-tg-proxy "$BACKUP_DIR/proxy-install"
-fi
 cp -a -- "$CODEX_BACKUP_DIR/config."* "$BACKUP_DIR/" 2>/dev/null || true
 cp -a -- "$CODEX_BACKUP_DIR/dot-env."* "$BACKUP_DIR/" 2>/dev/null || true
 [ -L "$INSTALL_ROOT/current" ] && OLD_CURRENT=$(readlink -f -- "$INSTALL_ROOT/current" || true)
 systemctl is-active --quiet codex-tg.service 2>/dev/null && OLD_SERVICE_ACTIVE=1 || true
-systemctl is-active --quiet codex-tg-proxy.service 2>/dev/null && OLD_PROXY_ACTIVE=1 || true
-systemctl is-active --quiet codex-tg-proxy-refresh.timer 2>/dev/null && OLD_PROXY_TIMER_ACTIVE=1 || true
 systemctl stop codex-tg.service 2>/dev/null || true
-systemctl stop codex-tg-proxy-refresh.timer 2>/dev/null || true
-systemctl stop codex-tg-proxy.service 2>/dev/null || true
 report CODEX_BACKUP "existing configuration backed up"
 
-# HTTPS installer bootstrap is self-contained so subscription setup happens
-# before the large signed Release/wheelhouse/Claude downloads.
-printf '%s' '__PROXY_BOOTSTRAP_B64__' | base64 -d >"$TMP_DIR/proxy-bootstrap"
-printf '%s' '__PROXY_UNIT_B64__' | base64 -d >"$TMP_DIR/proxy-bootstrap.service"
-chmod 700 "$TMP_DIR/proxy-bootstrap"
-say "[6/12] 检测并配置 Telegram 网络"
-PROXY_FILES_WRITTEN=1
-if ! "$TMP_DIR/proxy-bootstrap" \
-    --claim "$TMP_DIR/claim.json" \
-    --output "$TMP_DIR/proxy-result.json" \
-    >"$TMP_DIR/proxy-setup.log" 2>&1; then
-    PROXY_ERROR=$(tail -n 1 "$TMP_DIR/proxy-setup.log" | sed 's/^PROXY_SETUP_FAILED: //' | cut -c1-180)
-    FAILURE_DETAIL="Telegram 网络配置失败：${PROXY_ERROR:-请检查直连、订阅格式或自定义代理}"
-    say "$FAILURE_DETAIL" >&2
-    false
-fi
-chmod 600 "$TMP_DIR/proxy-result.json"
-eval "$(PROXY_RESULT="$TMP_DIR/proxy-result.json" python3 - <<'PY'
-import json, os, shlex
-data = json.load(open(os.environ["PROXY_RESULT"], encoding="utf-8"))
-for key in ("network", "kind", "proxy_url", "install_proxy_url"):
-    value = data.get(key, "")
-    if not isinstance(value, str):
-        raise SystemExit(f"invalid proxy result: {key}")
-    print("TELEGRAM_" + key.upper() + "=" + shlex.quote(value))
-PY
-)"
-report PROXY "$TELEGRAM_NETWORK ($TELEGRAM_KIND)"
+release_curl() { "$SYSTEM_CURL" --noproxy '*' "$@"; }
 
-if [ "$TELEGRAM_KIND" = subscription ]; then
-    install -o root -g root -m 0644 "$TMP_DIR/proxy-bootstrap.service" /etc/systemd/system/codex-tg-proxy.service
-    systemctl daemon-reload
-    systemctl start codex-tg-proxy.service
-    for _ in $(seq 1 30); do
-        if systemctl is-active --quiet codex-tg-proxy.service && \
-           ss -ltnH 'sport = :7890' | grep -q '127\.0\.0\.1:7890'; then
-            break
-        fi
-        sleep 1
-    done
-    systemctl is-active --quiet codex-tg-proxy.service || die "Codex 安装前无法启动本地代理"
-fi
-
-NETWORK_RESULT="$TMP_DIR/proxy-result.json" CURL_CONFIG="$TMP_DIR/codex-install.curl" \
-PIP_CONFIG="$TMP_DIR/pip.conf" python3 - <<'PY'
-import json, os
-
-network = json.load(open(os.environ["NETWORK_RESULT"], encoding="utf-8"))
-proxy = network.get("install_proxy_url") or network["proxy_url"]
-
-def curl_quote(value):
-    if any(ch in value for ch in "\r\n\x00"):
-        raise SystemExit("invalid proxy URL")
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-with open(os.environ["CURL_CONFIG"], "w", encoding="utf-8") as output:
-    if proxy:
-        output.write(f'proxy = "{curl_quote(proxy)}"\n')
-    else:
-        output.write('noproxy = "*"\n')
-with open(os.environ["PIP_CONFIG"], "w", encoding="utf-8") as output:
-    output.write("[global]\ndisable-pip-version-check = true\n")
-    if proxy:
-        output.write("proxy = " + proxy.replace("%", "%%") + "\n")
-PY
-chmod 600 "$TMP_DIR/codex-install.curl" "$TMP_DIR/pip.conf"
-install -d -m 0700 "$TMP_DIR/codex-net-bin"
-cat >"$TMP_DIR/codex-net-bin/curl" <<EOF
-#!/bin/sh
-exec "$SYSTEM_CURL" --disable --config "$TMP_DIR/codex-install.curl" "\$@"
-EOF
-chmod 700 "$TMP_DIR/codex-net-bin/curl"
-
-release_curl() { "$TMP_DIR/codex-net-bin/curl" "$@"; }
-
-say "[4/12] 验证并下载 Gateway Release v$GATEWAY_VERSION"
+say "[4/11] 验证并下载 Gateway Release v$GATEWAY_VERSION"
 printf '%s' "$RELEASE_PUBLIC_KEY_B64" | base64 -d >"$TMP_DIR/release-public.pem"
 openssl pkey -pubin -in "$TMP_DIR/release-public.pem" -noout >/dev/null
 release_curl -fsSL "$RELEASE_MANIFEST_URL" -o "$TMP_DIR/manifest.json"
@@ -500,7 +375,7 @@ release_curl -fsSL "${RELEASE_MANIFEST_URL}.sig" -o "$TMP_DIR/manifest.json.sig"
 openssl pkeyutl -verify -pubin -inkey "$TMP_DIR/release-public.pem" -rawin \
     -in "$TMP_DIR/manifest.json" -sigfile "$TMP_DIR/manifest.json.sig" >/dev/null
 eval "$(MANIFEST_FILE="$TMP_DIR/manifest.json" EXPECTED_VERSION="$GATEWAY_VERSION" \
-MACHINE="$(uname -m)" python3 - <<'PY'
+python3 - <<'PY'
 import json, os, re, shlex
 data = json.load(open(os.environ["MANIFEST_FILE"], encoding="utf-8"))
 version = str(data.get("version", ""))
@@ -512,75 +387,16 @@ if archive != os.path.basename(archive) or not archive.endswith(".tar.gz"):
     raise SystemExit("invalid archive name")
 if not re.fullmatch(r"[0-9a-f]{64}", digest):
     raise SystemExit("invalid release digest")
-architecture = os.environ["MACHINE"].lower()
-if architecture == "arm64":
-    architecture = "aarch64"
-python_key = f"cp{os.sys.version_info.major}{os.sys.version_info.minor}-{architecture}"
-wheelhouse = (data.get("wheelhouses") or {}).get(python_key)
-if not isinstance(wheelhouse, dict):
-    raise SystemExit(f"release does not support Python/architecture {python_key}")
-cli = wheelhouse.get("cli")
-if not isinstance(cli, dict):
-    raise SystemExit("release wheelhouse is missing Codex CLI runtime")
-for label, name in (
-    ("wheelhouse", wheelhouse.get("archive")),
-    ("CLI wheel", cli.get("file")),
-):
-    if not isinstance(name, str) or name != os.path.basename(name):
-        raise SystemExit(f"invalid {label} file name")
-for label, value in (
-    ("wheelhouse", wheelhouse.get("sha256")),
-    ("CLI wheel", cli.get("sha256")),
-):
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
-        raise SystemExit(f"invalid {label} digest")
-claude = data.get('claude', {})
-asset = claude.get('assets', {}).get(architecture, {})
-if not re.fullmatch(r'\d+\.\d+\.\d+', claude.get('version', '')):
-    raise SystemExit('missing Claude version in signed manifest')
-if not asset.get('file') or os.path.basename(asset['file']) != asset['file'] or not re.fullmatch(r'[a-f0-9]{64}', asset.get('sha256', '')):
-    raise SystemExit('invalid signed Claude asset')
-print('CLAUDE_ASSET=' + shlex.quote(asset['file']))
-print('CLAUDE_SHA256=' + shlex.quote(asset['sha256']))
-print('CLAUDE_VERSION=' + shlex.quote(claude['version']))
 print("ARCHIVE_NAME=" + shlex.quote(archive))
 print("ARCHIVE_SHA256=" + shlex.quote(digest))
-print("WHEELHOUSE_ARCHIVE=" + shlex.quote(wheelhouse["archive"]))
-print("WHEELHOUSE_SHA256=" + shlex.quote(wheelhouse["sha256"]))
-print("CLI_WHEEL=" + shlex.quote(cli["file"]))
-print("CLI_WHEEL_SHA256=" + shlex.quote(cli["sha256"]))
 PY
 )"
 RELEASE_BASE_URL=${RELEASE_MANIFEST_URL%/*}
 release_curl -fsSL "$RELEASE_BASE_URL/$ARCHIVE_NAME" -o "$TMP_DIR/$ARCHIVE_NAME"
 printf '%s  %s\n' "$ARCHIVE_SHA256" "$TMP_DIR/$ARCHIVE_NAME" | sha256sum -c - >/dev/null
-release_curl --fail --show-error --location --retry 5 --retry-all-errors \
-    --connect-timeout 15 --max-time 1800 \
-    "$RELEASE_BASE_URL/$WHEELHOUSE_ARCHIVE" -o "$TMP_DIR/$WHEELHOUSE_ARCHIVE"
-release_curl --fail --show-error --location --retry 5 --retry-all-errors \
-    --connect-timeout 15 --max-time 1800 \
-    "$RELEASE_BASE_URL/$CLI_WHEEL" -o "$TMP_DIR/$CLI_WHEEL"
-printf '%s  %s\n' "$WHEELHOUSE_SHA256" "$TMP_DIR/$WHEELHOUSE_ARCHIVE" | sha256sum -c - >/dev/null
-printf '%s  %s\n' "$CLI_WHEEL_SHA256" "$TMP_DIR/$CLI_WHEEL" | sha256sum -c - >/dev/null
-mkdir -p "$TMP_DIR/wheelhouse"
-WHEELHOUSE_ROOT="$TMP_DIR/wheelhouse" WHEELHOUSE_ARCHIVE_PATH="$TMP_DIR/$WHEELHOUSE_ARCHIVE" \
-python3 - <<'PY'
-import os, pathlib, tarfile
-root = pathlib.Path(os.environ["WHEELHOUSE_ROOT"]).resolve()
-with tarfile.open(os.environ["WHEELHOUSE_ARCHIVE_PATH"], "r:gz") as archive:
-    for member in archive.getmembers():
-        target = (root / member.name).resolve()
-        if target.parent != root or not member.isfile() or not member.name.endswith(".whl"):
-            raise SystemExit("unsafe wheelhouse entry")
-    archive.extractall(root)
-PY
-cp -- "$TMP_DIR/$CLI_WHEEL" "$TMP_DIR/wheelhouse/$CLI_WHEEL"
-release_curl --fail --show-error --location --retry 5 --retry-all-errors \
-    --connect-timeout 15 --max-time 1800 "$RELEASE_BASE_URL/$CLAUDE_ASSET" -o "$TMP_DIR/claude"
-printf '%s  %s\n' "$CLAUDE_SHA256" "$TMP_DIR/claude" | sha256sum -c - >/dev/null
 report RELEASE "signature and SHA-256 verified"
 
-say "[5/12] 解压 Gateway Release"
+say "[5/11] 解压 Gateway Release"
 STAGING_RELEASE="$INSTALL_ROOT/releases/.${GATEWAY_VERSION}.$$"
 FINAL_RELEASE="$INSTALL_ROOT/releases/$GATEWAY_VERSION"
 [ ! -e "$STAGING_RELEASE" ] || die "临时 Release 目录冲突"
@@ -599,10 +415,9 @@ with tarfile.open(os.environ["ARCHIVE"], "r:gz") as archive:
 PY
 [ "$(tr -d '\r\n' <"$STAGING_RELEASE/VERSION")" = "$GATEWAY_VERSION" ] || die "Release 内部版本不匹配"
 
-say "[7/12] 安装 Gateway 依赖与官方 Codex CLI"
+say "[6/11] 直连官方源安装 Gateway 依赖与 Codex Runtime"
 python3 -m venv "$STAGING_RELEASE/.venv"
 if "$STAGING_RELEASE/.venv/bin/python" -m pip install -q \
-    --no-index --find-links "$TMP_DIR/wheelhouse" \
     -r "$STAGING_RELEASE/requirements.lock" \
     >"$TMP_DIR/gateway-pip.log" 2>&1; then
     sanitize_gateway_install_log >/dev/null
@@ -612,7 +427,7 @@ else
     say "$FAILURE_DETAIL" >&2
     false
 fi
-if env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+if env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
     PYTHONPATH="$STAGING_RELEASE" "$STAGING_RELEASE/.venv/bin/python" - <<'RUNTIMEPY' >"$TMP_DIR/codex-install.log" 2>&1
 from codex_cli_bin import bundled_codex_path
 import subprocess,sys
@@ -638,16 +453,21 @@ if [ "$CODEX_INSTALL_STATUS" -ne 0 ]; then
 fi
 sanitize_codex_install_log >/dev/null
 report CODEX_CLI "official SDK bundled Codex runtime verified"
-chmod 755 "$TMP_DIR/claude"
-"$TMP_DIR/claude" --version >"$TMP_DIR/claude-version"
-grep -Fq "$CLAUDE_VERSION" "$TMP_DIR/claude-version" || die "Claude CLI 版本验证失败"
-install -d -m 0755 "$INSTALL_ROOT/claude/versions"
-[ ! -L "$INSTALL_ROOT/claude/current" ] || OLD_CLAUDE_CURRENT=$(readlink -f "$INSTALL_ROOT/claude/current")
-install -m 0755 "$TMP_DIR/claude" "$INSTALL_ROOT/claude/versions/$CLAUDE_VERSION"
-ln -sfn "$INSTALL_ROOT/claude/versions/$CLAUDE_VERSION" "$INSTALL_ROOT/claude/.current-new"
-mv -Tf "$INSTALL_ROOT/claude/.current-new" "$INSTALL_ROOT/claude/current"
-CLAUDE_SWITCHED=1
-report CLAUDE_CLI "official Claude Code CLI installed"
+say "[7/11] 安装官方 Claude Code CLI"
+if PYTHONPATH="$STAGING_RELEASE" "$STAGING_RELEASE/.venv/bin/python" - "$INSTALL_ROOT/claude" <<'CLAUDEPY'
+import os, pathlib, sys
+from codex_tg.native import activate, latest_official, prepare
+root = pathlib.Path(sys.argv[1])
+metadata, base = latest_official(os.environ)
+candidate = prepare(metadata, base, root, os.environ)
+activate(candidate, root)
+CLAUDEPY
+then
+    CLAUDE_SWITCHED=1
+    report CLAUDE_CLI "official Claude Code CLI installed"
+else
+    die "官方 Claude Code CLI 安装失败"
+fi
 "$STAGING_RELEASE/.venv/bin/python" -m compileall -q "$STAGING_RELEASE/codex_tg"
 if [ -d "$FINAL_RELEASE" ]; then
     DISPLACED_RELEASE="$INSTALL_ROOT/releases/.${GATEWAY_VERSION}.previous.$STAMP"
@@ -665,15 +485,14 @@ for script in (pathlib.Path(new)/'bin').glob('*'):
 RELOCATEPY
 report GATEWAY "Gateway release installed"
 
-say "[8/12] 原子写入 Codex 与 Gateway 配置"
+say "[8/11] 原子写入 Codex 与 Gateway 配置"
 CONFIG_WRITTEN=1
 if ! CLAIM_FILE="$TMP_DIR/claim.json" CODEX_HOME_DIR="$CODEX_HOME_DIR" \
 TARGET_ENV="/etc/codex-tg.env.new" RELEASE_PUBLIC_KEY="$TMP_DIR/release-public.pem" \
-PROXY_RESULT="$TMP_DIR/proxy-result.json" "$FINAL_RELEASE/.venv/bin/python" - 2>"$TMP_DIR/config-install.log" <<'PY'
+"$FINAL_RELEASE/.venv/bin/python" - 2>"$TMP_DIR/config-install.log" <<'PY'
 import json, os, pathlib, tempfile
 
 claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
-proxy = json.load(open(os.environ["PROXY_RESULT"], encoding="utf-8"))
 home = pathlib.Path(os.environ["CODEX_HOME_DIR"])
 home.mkdir(parents=True, exist_ok=True)
 
@@ -711,16 +530,10 @@ env_lines = [
     "ANTHROPIC_API_KEY=" + quote(claim.get("claude_api_key", "")),
     "CLAUDE_CODE_MODEL=" + quote(claim.get("claude_model", "sonnet")),
     "CLAUDE_CODE_EFFORT=" + quote(claim.get("claude_effort", "high")),
-    "TAVILY_API_KEY=" + quote(claim.get("tavily_api_key", "")),
-    "TAVILY_ENABLED=" + quote('1' if claim.get("tavily_api_key") and claim.get("tavily_enabled", True) else '0'),
     "CODEX_TG_CODEX_PROMPT_ENABLED=" + quote('1' if claim.get("codex_pre_instructions") and claim.get("codex_pre_instructions_enabled", False) else '0'),
-    "CODEX_TG_ADAPTER_PORT=0",
     "CODEX_TG_MODEL=" + quote(claim["model"]),
     "CODEX_TG_REASONING_EFFORT=" + quote(claim["reasoning_effort"]),
     "CODEX_TG_PLAN_REASONING_EFFORT=" + quote(claim["plan_reasoning_effort"]),
-    "CODEX_TG_TELEGRAM_NETWORK=" + quote(proxy["network"]),
-    "CODEX_TG_TELEGRAM_PROXY_KIND=" + quote(proxy["kind"]),
-    "CODEX_TG_TELEGRAM_PROXY_URL=" + quote(proxy["proxy_url"]),
     "CODEX_TG_RELEASE_BASE_URL=" + quote(claim["release_base_url"]),
     "CODEX_TG_RELEASE_PUBLIC_KEY=/etc/codex-tg-release.pub",
     "CODEX_TG_DATABASE=/opt/codex-tg/data/gateway.db",
@@ -754,16 +567,13 @@ requires_openai_auth = false
 request_max_retries = 2
 stream_max_retries = 2
 stream_idle_timeout_ms = 600000
-supports_websockets = false
+supports_websockets = true
 '''
 template = claim.get('codex_config_template') or ''
 if template:
     import tomlkit
     try:
         document = tomlkit.parse(template)
-        # The Gateway always starts Codex with this provider and overlays the
-        # live endpoint through the SDK.  Keep the file-level selector aligned
-        # so a manually launched CLI cannot point at a stale/missing provider.
         document['model_provider'] = 'codex_tg'
         document['model'] = claim['model']
         document['model_reasoning_effort'] = claim['reasoning_effort']
@@ -781,7 +591,7 @@ if template:
         provider['env_key'] = 'CODEX_TG_API_KEY'
         provider['wire_api'] = 'responses'
         provider['requires_openai_auth'] = False
-        provider['supports_websockets'] = False
+        provider['supports_websockets'] = True
         config = tomlkit.dumps(document)
     except Exception as exc:
         raise SystemExit('Codex 配置模板无效：' + type(exc).__name__)
@@ -795,14 +605,9 @@ if claude_template:
         document = _json.loads(claude_template)
         if not isinstance(document, dict):
             raise ValueError('root must be an object')
-        # Keep the deployment form and the file used by a manually launched
-        # Claude CLI consistent.  Gateway tasks still pass --model/--effort,
-        # which intentionally take precedence for the running Turn.
         document['model'] = claim.get('claude_model') or document.get('model', 'sonnet')
-        if claim.get('claude_effort') in {'low', 'medium', 'high', 'xhigh'}:
+        if claim.get('claude_effort') in {'low', 'medium', 'high', 'xhigh', 'max'}:
             document['effortLevel'] = claim['claude_effort']
-        elif document.get('effortLevel') == 'max':
-            document.pop('effortLevel', None)
         permissions = document.get('permissions')
         if permissions is None:
             permissions = {}
@@ -810,9 +615,6 @@ if claude_template:
         if not isinstance(permissions, dict):
             raise ValueError('permissions must be an object')
         permissions.setdefault('defaultMode', 'bypassPermissions')
-        # Older Gateway templates used modelSettings.effortLevel, which is
-        # invalid: modelSettings must map model IDs to objects.  Preserve
-        # valid per-model entries while migrating that legacy shorthand.
         model_settings = document.get('modelSettings')
         if model_settings is None:
             document['modelSettings'] = {}
@@ -820,7 +622,7 @@ if claude_template:
             raise ValueError('modelSettings must be an object')
         elif 'effortLevel' in model_settings:
             legacy_effort = model_settings.pop('effortLevel')
-            if isinstance(legacy_effort, str) and legacy_effort in {'low', 'medium', 'high', 'xhigh'}:
+            if isinstance(legacy_effort, str) and legacy_effort in {'low', 'medium', 'high', 'xhigh', 'max'}:
                 document.setdefault('effortLevel', legacy_effort)
         claude_text = _json.dumps(document, ensure_ascii=False, indent=2) + '\n'
     except Exception as exc:
@@ -872,8 +674,6 @@ vault = Credentials(Path('/opt/codex-tg/data/credentials.json'))
 for engine, prefix in [('codex', ''), ('claude', 'claude_')]:
     if claim.get(prefix + 'api_key') or claim.get(prefix + 'base_url'):
         vault.save(engine, claim.get(prefix + 'base_url', ''), claim.get(prefix + 'api_key', ''))
-if claim.get('tavily_api_key'):
-    vault.save('tavily', '', claim['tavily_api_key'])
 prompt_store = PromptStore(Path('/opt/codex-tg/data/codex-pre-instructions.txt'))
 prompt = claim.get('codex_pre_instructions', '')
 if prompt or not prompt_store.path.exists():
@@ -885,32 +685,10 @@ CONFIGPY
 INSTALL_FILES_WRITTEN=1
 report CONFIG "configuration written atomically"
 
-say "[9/12] 安装 systemd、代理依赖与独立 Updater"
+say "[9/11] 安装 systemd 与独立 Updater"
 install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg.service" /etc/systemd/system/codex-tg.service
 install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg-update@.service" /etc/systemd/system/codex-tg-update@.service
 install -o root -g root -m 0755 "$FINAL_RELEASE/bin/codex-tg-updater" /usr/local/bin/codex-tg-updater
-if [ "$TELEGRAM_KIND" = subscription ]; then
-    install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg-proxy.service" /etc/systemd/system/codex-tg-proxy.service
-    install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg-proxy-refresh.service" /etc/systemd/system/codex-tg-proxy-refresh.service
-    install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg-proxy-refresh.timer" /etc/systemd/system/codex-tg-proxy-refresh.timer
-    install -d -o root -g root -m 0755 /etc/systemd/system/codex-tg.service.d
-    cat >/etc/systemd/system/codex-tg.service.d/telegram-proxy.conf <<'EOF'
-[Unit]
-Requires=codex-tg-proxy.service
-After=codex-tg-proxy.service
-EOF
-    chmod 0644 /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf
-else
-    systemctl disable --now codex-tg-proxy-refresh.timer >/dev/null 2>&1 || true
-    systemctl disable --now codex-tg-proxy.service >/dev/null 2>&1 || true
-    rm -f -- /etc/systemd/system/codex-tg-proxy.service
-    rm -f -- /etc/systemd/system/codex-tg-proxy-refresh.service
-    rm -f -- /etc/systemd/system/codex-tg-proxy-refresh.timer
-    rm -f -- /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf
-    rmdir /etc/systemd/system/codex-tg.service.d 2>/dev/null || true
-    rm -rf -- /etc/codex-tg-proxy
-    rm -rf -- /opt/codex-tg-proxy
-fi
 ln -sfn -- "$FINAL_RELEASE" "$INSTALL_ROOT/.current-new"
 mv -Tf -- "$INSTALL_ROOT/.current-new" "$INSTALL_ROOT/current"
 SWITCHED_CURRENT=1
@@ -926,27 +704,9 @@ install -o root -g root -m 0755 "$TMP_DIR/codex-cli-wrapper" /root/.local/bin/co
 /root/.local/bin/codex --version >/dev/null
 systemctl daemon-reload
 systemctl enable codex-tg.service >/dev/null
-if [ "$TELEGRAM_KIND" = subscription ]; then
-    systemctl enable codex-tg-proxy.service >/dev/null
-    systemctl enable --now codex-tg-proxy-refresh.timer >/dev/null
-    systemctl restart codex-tg-proxy.service
-    for _ in $(seq 1 30); do
-        if systemctl is-active --quiet codex-tg-proxy.service && \
-           ss -ltnH 'sport = :7890' | grep -q '127\.0\.0\.1:7890'; then
-            break
-        fi
-        sleep 1
-    done
-    systemctl is-active --quiet codex-tg-proxy.service || die "codex-tg-proxy.service 未启动"
-    PROXY_LISTENERS=$(ss -ltnH 'sport = :7890')
-    printf '%s\n' "$PROXY_LISTENERS" | grep -q '127\.0\.0\.1:7890' || die "本地代理未监听 127.0.0.1:7890"
-    if printf '%s\n' "$PROXY_LISTENERS" | grep -Eq '0\.0\.0\.0:7890|\[::\]:7890|\*:7890'; then
-        die "本地代理意外暴露到公网监听地址"
-    fi
-fi
 report SYSTEMD "service files installed"
 
-say "[10/12] 执行 Telegram、已配置引擎与 Tavily 自检"
+say "[10/11] 执行 Telegram 与已配置引擎自检"
 python3 - "$FINAL_RELEASE" "$CODEX_HOME_DIR" <<'SELFTESTPY'
 import os, pathlib, shlex, sys
 for line in pathlib.Path('/etc/codex-tg.env').read_text().splitlines():
@@ -962,10 +722,8 @@ SELFTESTPY
 report TELEGRAM "getMe passed"
 report CODEX "installed; configured endpoint tested, otherwise UNCONFIGURED"
 report CLAUDE "installed; configured endpoint tested, otherwise UNCONFIGURED"
-report TAVILY "enabled when a valid Key is configured; native search fallback available"
-report CODEX_PROMPT "configured when supplied; Codex-only Responses instructions adapter"
 
-say "[11/12] 启动 Gateway 并检查健康状态"
+say "[11/11] 启动 Gateway 并检查健康状态"
 systemctl restart codex-tg.service
 for _ in $(seq 1 30); do
     if systemctl is-active --quiet codex-tg.service && \
@@ -980,21 +738,14 @@ report SUCCESS "all checks passed"
 finish_report true
 SUCCESS=1
 
-say "[12/12] 部署完成"
+say "部署完成"
 say ""
 say "========================"
 say "Codex TG 部署成功"
 say "========================"
 say "Gateway：正常"
-say "Telegram：正常"
-say "Telegram 网络：$TELEGRAM_NETWORK"
-if [ "$TELEGRAM_KIND" = subscription ]; then
-    say "代理：Mihomo v1.19.31 / 127.0.0.1:7890"
-elif [ "$TELEGRAM_KIND" = custom ]; then
-    say "代理：自定义代理"
-fi
+say "Telegram：正常（DIRECT）"
 say "Codex / Claude：已安装（未填写 API 的引擎为 UNCONFIGURED）"
-say "Tavily：已集成，失败自动回退原生搜索"
 say "当前引擎：Codex（已有部署保留选择）"
 say "systemd：正常"
 say "当前版本：$GATEWAY_VERSION"

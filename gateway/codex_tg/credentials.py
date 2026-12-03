@@ -38,7 +38,7 @@ def validate_url(value: str) -> str:
         except ValueError:
             raise ValueError('公网 Base URL 必须使用 HTTPS；本地开发可使用 HTTP') from None
     try:
-        p.port
+        _ = p.port
     except ValueError as exc:
         raise ValueError('Base URL 端口无效') from exc
     return urlunsplit((p.scheme, p.netloc, p.path.rstrip('/'), '', ''))
@@ -84,6 +84,6 @@ class Credentials:
 def clean_environment() -> dict[str, str]:
     env = dict(os.environ)
     for key in list(env):
-        if key.lower() in {'http_proxy', 'https_proxy', 'all_proxy'} or key.startswith(('CODEX_TG_', 'ANTHROPIC_', 'TAVILY_', 'TELEGRAM_', 'ALLOWED_', 'CLAUDE_CODE_')) or key == 'OPENAI_API_KEY':
+        if key.lower() in {'http_proxy', 'https_proxy'} or key.startswith(('CODEX_TG_', 'ANTHROPIC_', 'TELEGRAM_', 'ALLOWED_', 'CLAUDE_CODE_')) or key == 'OPENAI_API_KEY':
             env.pop(key, None)
     return env

@@ -13,7 +13,7 @@ from pathlib import Path
 CHUNK_SIZE = 48_000_000  # Below both decimal and binary interpretations of 50 MB.
 MAX_FILE = 2 * 1024 * 1024 * 1024
 MAX_FILES = 40
-EXTENSIONS = set('doc docx odt xls xlsx ods ppt pptx odp pdf txt csv tsv json jsonl xml yaml yml zip gz tar tgz 7z rar png jpg jpeg gif webp svg bmp ico mp4 mov mkv webm avi mp3 wav ogg flac py js jsx ts tsx html css scss sh bash sql md rst c cpp h hpp go rs java kt swift rb php lua toml ini log ipynb'.split())
+EXTENSIONS = set(['doc', 'docx', 'odt', 'xls', 'xlsx', 'ods', 'ppt', 'pptx', 'odp', 'pdf', 'txt', 'csv', 'tsv', 'json', 'jsonl', 'xml', 'yaml', 'yml', 'zip', 'gz', 'tar', 'tgz', '7z', 'rar', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'ico', 'mp4', 'mov', 'mkv', 'webm', 'avi', 'mp3', 'wav', 'ogg', 'flac', 'py', 'js', 'jsx', 'ts', 'tsx', 'html', 'css', 'scss', 'sh', 'bash', 'sql', 'md', 'rst', 'c', 'cpp', 'h', 'hpp', 'go', 'rs', 'java', 'kt', 'swift', 'rb', 'php', 'lua', 'toml', 'ini', 'log', 'ipynb'])
 PRIVATE_NAMES = {'.env', 'credentials.json', 'auth.json', 'gateway.db', 'shadow', 'passwd', 'id_rsa', 'id_ed25519',
                  'config.json', 'backup.key', 'release-private.pem'}
 SECRET_RE = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|\b\d{6,15}:[A-Za-z0-9_-]{20,}\b|\b(?:sk-ant-|sk-|tvly-)[A-Za-z0-9_-]{20,}')

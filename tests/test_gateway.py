@@ -31,16 +31,13 @@ def make_config(tmp_path: Path) -> Config:
         model="gpt-5.6-sol",
         reasoning_effort="xhigh",
         plan_reasoning_effort="xhigh",
-        telegram_network="DIRECT",
-        telegram_proxy_kind="none",
-        telegram_proxy_url=None,
         release_base_url="https://release.example",
         release_public_key_path=tmp_path / "release.pub",
         database_path=tmp_path / "gateway.db",
         upload_dir=tmp_path / "uploads",
         log_dir=tmp_path / "logs",
         health_port=17654,
-        version="1.2.3",
+        version="3.0.0",
         max_upload_bytes=1024 * 1024,
         upload_retention_days=7,
     )
@@ -344,7 +341,7 @@ def test_filename_cleanup_blocks_traversal() -> None:
     assert "/" not in clean_filename("..\\evil name.txt")
 
 
-def test_telegram_client_uses_explicit_proxy_without_environment_proxy(
+def test_telegram_client_uses_direct_without_environment_proxy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, object] = {}
@@ -357,17 +354,13 @@ def test_telegram_client_uses_explicit_proxy_without_environment_proxy(
             return None
 
     monkeypatch.setattr("codex_tg.telegram.httpx.AsyncClient", Client)
-    Telegram(
-        "123456:" + "A" * 30,
-        "socks5://127.0.0.1:7890",
-        "subscription",
-    )
-    assert captured["proxy"] == "socks5://127.0.0.1:7890"
+    Telegram("123456:" + "A" * 30)
+    assert "proxy" not in captured
     assert captured["trust_env"] is False
 
 
 @pytest.mark.asyncio
-async def test_telegram_network_status_distinguishes_direct_and_local_proxy(
+async def test_telegram_network_status_reports_direct(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class Client:
@@ -382,72 +375,8 @@ async def test_telegram_network_status_distinguishes_direct_and_local_proxy(
     direct.last_success = True
     assert await direct.network_status() == {
         "network": "DIRECT",
-        "proxy": "未使用",
         "state": "正常",
     }
-
-    async def unavailable(*_args, **_kwargs):
-        raise OSError("connection refused")
-
-    monkeypatch.setattr("codex_tg.telegram.asyncio.open_connection", unavailable)
-    proxy = Telegram(
-        "123456:" + "A" * 30,
-        "socks5://127.0.0.1:7890",
-        "subscription",
-    )
-    status = await proxy.network_status()
-    assert status["network"] == "PROXY"
-    assert status["proxy"] == "本地代理未运行"
-
-
-@pytest.mark.asyncio
-async def test_telegram_network_status_reports_all_nodes_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    class Response:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"proxies": [{"name": "one", "alive": False}, {"name": "two", "alive": False}]}
-
-    class Client:
-        def __init__(self, **_kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *_args):
-            return None
-
-        async def get(self, _url):
-            return Response()
-
-        async def aclose(self):
-            return None
-
-    class Writer:
-        def close(self):
-            return None
-
-        async def wait_closed(self):
-            return None
-
-    async def available(*_args, **_kwargs):
-        return object(), Writer()
-
-    monkeypatch.setattr("codex_tg.telegram.httpx.AsyncClient", Client)
-    monkeypatch.setattr("codex_tg.telegram.asyncio.open_connection", available)
-    proxy = Telegram(
-        "123456:" + "A" * 30,
-        "socks5://127.0.0.1:7890",
-        "subscription",
-    )
-    proxy.last_success = True
-    proxy.last_error_code = "OK"
-    status = await proxy.network_status()
-    assert status["proxy"] == "所有代理节点不可用"
 
 
 @pytest.mark.parametrize(
@@ -713,36 +642,6 @@ async def test_settings_and_status_report_real_values_without_secrets(
     assert "模型：gpt-5.5" in status_text
     assert "Reasoning Effort：high" in status_text
     assert "Plan Reasoning Effort：xhigh" in status_text
-
-
-@pytest.mark.asyncio
-async def test_status_reports_proxy_health_without_proxy_secret(tmp_path: Path) -> None:
-    gateway = Gateway(
-        replace(
-            make_config(tmp_path),
-            telegram_network="PROXY",
-            telegram_proxy_kind="subscription",
-            telegram_proxy_url="socks5://secret-user:secret-pass@127.0.0.1:7890",
-        )
-    )
-    telegram = FakeTelegram()
-
-    async def proxy_status():
-        return {
-            "network": "PROXY",
-            "proxy": "订阅刷新失败，正在使用最后有效缓存",
-            "state": "订阅刷新失败，正在使用最后有效缓存",
-        }
-
-    telegram.network_status = proxy_status  # type: ignore[method-assign]
-    gateway.telegram = telegram  # type: ignore[assignment]
-    gateway.store.ensure_chat(7, 9, ChatSettings("gpt-5.6-sol", "high", "xhigh", True))
-    await gateway.handle_command("/status", "/status", 9)
-    text = telegram.sent[-1]
-    assert "Telegram 网络：PROXY" in text
-    assert "代理：订阅刷新失败，正在使用最后有效缓存" in text
-    assert "secret-user" not in text
-    assert "secret-pass" not in text
 
 
 @pytest.mark.asyncio
@@ -1349,35 +1248,6 @@ async def test_runtime_reapplies_settings_when_resuming_same_thread(tmp_path: Pa
     assert calls[0][1]["config"] == {"plan_mode_reasoning_effort": "high"}
     assert calls[1][1]["model"] == "gpt-5.5"
     assert calls[1][1]["config"] == {"plan_mode_reasoning_effort": "xhigh"}
-
-
-@pytest.mark.asyncio
-async def test_codex_runtime_does_not_receive_telegram_proxy_secret(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    captured: dict[str, str] = {}
-
-    class Client:
-        def __init__(self, config):
-            captured.update(config.env)
-
-        async def __aenter__(self):
-            return self
-
-        async def close(self):
-            return None
-
-    monkeypatch.setenv(
-        "CODEX_TG_TELEGRAM_PROXY_URL",
-        "socks5://proxy-user:proxy-password@127.0.0.1:7890",
-    )
-    monkeypatch.setattr("codex_tg.runtime.AsyncCodex", Client)
-    runtime = CodexRuntime(make_config(tmp_path))
-    await runtime.start()
-    assert "CODEX_TG_TELEGRAM_PROXY_URL" not in captured
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-        assert captured.get(name) == os.environ.get(name)
-    await runtime.close()
 
 
 def test_gateway_does_not_fall_back_to_codex_exec() -> None:

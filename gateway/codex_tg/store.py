@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
     chat_id INTEGER PRIMARY KEY,
@@ -24,7 +23,6 @@ CREATE TABLE IF NOT EXISTS chats (
     claude_model TEXT,
     claude_effort TEXT,
     claude_verified INTEGER NOT NULL DEFAULT 0,
-    tavily_enabled INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     last_active_at INTEGER NOT NULL
 );
@@ -116,7 +114,6 @@ class ChatSettings:
     claude_model: str = "sonnet"
     claude_effort: str = "high"
     claude_verified: bool = False
-    tavily_enabled: bool = False
 
     def for_engine(self, engine: str) -> tuple[str, str, bool]:
         if engine == "claude":
@@ -156,7 +153,6 @@ class Store:
             ("claude_model", "TEXT"),
             ("claude_effort", "TEXT"),
             ("claude_verified", "INTEGER NOT NULL DEFAULT 0"),
-            ("tavily_enabled", "INTEGER NOT NULL DEFAULT 0"),
             ("codex_cwd", "TEXT NOT NULL DEFAULT '/'"),
             ("claude_cwd", "TEXT NOT NULL DEFAULT '/'"),
         ):
@@ -167,7 +163,6 @@ class Store:
             ("session_id", "TEXT"),
             ("effort", "TEXT"),
             ("endpoint_ref", "TEXT"),
-            ("search_ref", "TEXT"),
             ("codex_prompt_ref", "TEXT"),
             ("cwd", "TEXT NOT NULL DEFAULT '/'"),
             ("output_dir", "TEXT"),
@@ -335,9 +330,9 @@ class Store:
             conn.execute(
                 """INSERT INTO chats(
                     chat_id,user_id,model,reasoning_effort,plan_reasoning_effort,model_verified,
-                    active_engine,claude_model,claude_effort,claude_verified,tavily_enabled,
+                    active_engine,claude_model,claude_effort,claude_verified,
                     created_at,last_active_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(chat_id) DO UPDATE SET
                     user_id=excluded.user_id,
                     model_verified=CASE
@@ -363,7 +358,6 @@ class Store:
                     defaults.claude_model,
                     defaults.claude_effort,
                     int(defaults.claude_verified),
-                    int(defaults.tavily_enabled),
                     now,
                     now,
                 ),
@@ -373,7 +367,7 @@ class Store:
         with self.connect() as conn:
             row = conn.execute(
                 """SELECT model,reasoning_effort,plan_reasoning_effort,model_verified,
-                          active_engine,claude_model,claude_effort,claude_verified,tavily_enabled
+                          active_engine,claude_model,claude_effort,claude_verified
                    FROM chats WHERE chat_id=?""",
                 (chat_id,),
             ).fetchone()
@@ -389,7 +383,6 @@ class Store:
             claude_model=row["claude_model"] or "sonnet",
             claude_effort=row["claude_effort"] or "high",
             claude_verified=bool(row["claude_verified"]),
-            tavily_enabled=bool(row["tavily_enabled"]),
         )
 
     def update_chat_settings(
@@ -404,7 +397,6 @@ class Store:
         claude_model: str | None = None,
         claude_effort: str | None = None,
         claude_verified: bool | None = None,
-        tavily_enabled: bool | None = None,
     ) -> ChatSettings:
         assignments: list[str] = []
         values: list[Any] = []
@@ -425,9 +417,6 @@ class Store:
         if claude_verified is not None:
             assignments.append("claude_verified=?")
             values.append(int(claude_verified))
-        if tavily_enabled is not None:
-            assignments.append("tavily_enabled=?")
-            values.append(int(tavily_enabled))
         if not assignments:
             return self.chat_settings(chat_id)
         assignments.append("last_active_at=?")
@@ -538,7 +527,6 @@ class Store:
         engine: str | None = None,
         session_id: str | None = None,
         endpoint_ref: str | None = None,
-        search_ref: str | None = None,
         codex_prompt_ref: str | None = None,
         cwd: str | None = None,
         kind: str = 'task',
@@ -561,7 +549,7 @@ class Store:
             if settings is None:
                 row = conn.execute(
                     """SELECT model,reasoning_effort,plan_reasoning_effort,model_verified,
-                              active_engine,claude_model,claude_effort,claude_verified,tavily_enabled
+                              active_engine,claude_model,claude_effort,claude_verified
                        FROM chats WHERE chat_id=?""",
                     (chat_id,),
                 ).fetchone()
@@ -578,7 +566,6 @@ class Store:
                     row["claude_model"] or "sonnet",
                     row["claude_effort"] or "high",
                     bool(row["claude_verified"]),
-                    bool(row["tavily_enabled"]),
                 )
             now = int(time.time())
             engine = engine or settings.active_engine
@@ -604,8 +591,8 @@ class Store:
             cursor = conn.execute(
                 """INSERT INTO tasks(
                     chat_id,user_id,thread_id,thread_task_number,model,reasoning_effort,
-                    plan_reasoning_effort,engine,session_id,effort,endpoint_ref,search_ref,codex_prompt_ref,text,attachments_json,status,created_at,cwd,kind,source_ref
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    plan_reasoning_effort,engine,session_id,effort,endpoint_ref,codex_prompt_ref,text,attachments_json,status,created_at,cwd,kind,source_ref
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     chat_id,
                     user_id,
@@ -618,7 +605,6 @@ class Store:
                     session_id,
                     task_effort,
                     endpoint_ref,
-                    search_ref,
                     codex_prompt_ref,
                     text,
                     json.dumps(attachments),

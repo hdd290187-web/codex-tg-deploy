@@ -7,7 +7,6 @@ from pathlib import Path
 
 from argon2 import PasswordHasher
 
-
 TARGET = Path("/etc/codex-deploy.env")
 
 

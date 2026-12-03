@@ -49,29 +49,7 @@
         </div>
       </section>
       <section class="form-section">
-        <div class="section-title"><span>04</span><div><h2>Tavily，可选</h2><p>优先使用 Tavily，未配置或失败时自动回退到当前引擎原生搜索</p></div></div>
-        <div class="fields"><label>API Key<input id="tavily-api-key" type="password" autocomplete="off"></label>
-          <label class="advanced-toggle"><input id="tavily-enabled" type="checkbox"> 有 Tavily Key 时开启</label></div>
-      </section>
-      <section class="form-section">
-        <div class="section-title"><span>05</span><div><h2>Telegram</h2><p>专用 Bot、身份绑定与网络路径</p></div></div>
-        <fieldset class="network-fieldset">
-          <legend>Telegram 网络</legend>
-          <div class="segmented-control" id="network-mode">
-            <label><input type="radio" name="telegram-network" value="auto" checked><span>自动</span></label>
-            <label><input type="radio" name="telegram-network" value="direct"><span>直连</span></label>
-            <label><input type="radio" name="telegram-network" value="subscription"><span>订阅代理</span></label>
-            <label><input type="radio" name="telegram-network" value="custom"><span>SOCKS5 / HTTP</span></label>
-          </div>
-        </fieldset>
-        <div id="subscription-fields" class="fields telegram-fields network-fields">
-          <label>代理订阅 URL<input id="subscription-url" type="password" autocomplete="off" placeholder="自动模式下选填"></label>
-          <button id="test-subscription" class="button-secondary" type="button">测试订阅</button>
-        </div>
-        <div id="subscription-status" class="status-box hidden" aria-live="polite"></div>
-        <div id="custom-proxy-fields" class="fields network-fields hidden">
-          <label>代理 URL<input id="custom-proxy-url" type="password" autocomplete="off" placeholder="socks5://127.0.0.1:1080"></label>
-        </div>
+        <div class="section-title"><span>04</span><div><h2>Telegram</h2><p>专用 Bot 与身份绑定</p></div></div>
         <div class="fields telegram-fields">
           <label>Bot Token<input id="bot-token" type="password" autocomplete="off"><small id="bot-token-hint">验证成功后会保留在此页面，部署成功后清除。</small></label>
           <button id="verify-bot" type="button">验证 Telegram Bot</button>

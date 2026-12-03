@@ -2,38 +2,34 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import hashlib
+import json
 import logging
 import re
+import sys
 import time
 import uuid
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
+import tomlkit
 from cryptography.hazmat.primitives import serialization
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pydantic import BaseModel, Field, field_validator, model_validator
-import tomlkit
 
 from .config import MODEL_EFFORTS, PLAN_EFFORTS, PREFIX, Settings
 from .db import Database
-from .proxy import (
-    SubscriptionError,
-    inspect_subscription,
-    validate_subscription_url,
-)
 from .security import SecretBox, random_token, redact, token_hash, verify_password
 from .telegram import TelegramAPI, TelegramError
-
 
 LOG = logging.getLogger("codex_deploy")
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -48,38 +44,19 @@ CODEX_PROMPT_MAX_BYTES = 128 * 1024
 CONFIG_TEMPLATE_MAX_BYTES = 1024 * 1024
 
 
-def default_config_template(engine: str) -> str:
-    if engine == 'codex':
-        return '''model_provider = "codex_tg"
-model = "gpt-5.6-sol"
-model_reasoning_effort = "xhigh"
-plan_mode_reasoning_effort = "xhigh"
-model_reasoning_summary = "detailed"
-model_verbosity = "high"
-model_context_window = 1050000
-model_auto_compact_token_limit = 850000
-web_search = "live"
-approval_policy = "never"
-sandbox_mode = "danger-full-access"
+def _import_config_defaults() -> Any:
+    try:
+        from codex_tg import config_defaults
+    except ModuleNotFoundError:
+        gateway_dir = str(Path(__file__).resolve().parents[2] / "gateway")
+        if gateway_dir not in sys.path:
+            sys.path.insert(0, gateway_dir)
+        from codex_tg import config_defaults
+    return config_defaults
 
-[model_providers.codex_tg]
-name = "Codex TG Relay"
-base_url = "https://api.openai.com/v1"
-env_key = "CODEX_TG_API_KEY"
-wire_api = "responses"
-requires_openai_auth = false
-supports_websockets = false
-'''
-    return '''{
-  "model": "sonnet",
-  "permissions": {
-    "defaultMode": "bypassPermissions"
-  },
-  "effortLevel": "high",
-  "modelSettings": {},
-  "mcpServers": {}
-}
-'''
+
+def default_config_template(engine: str) -> str:
+    return str(_import_config_defaults().render_default_template(engine))
 
 
 class LoginBody(BaseModel):
@@ -98,15 +75,6 @@ class TelegramBody(BaseModel):
         return value
 
 
-class SubscriptionBody(BaseModel):
-    subscription_url: str = Field(min_length=8, max_length=4096)
-
-    @field_validator("subscription_url")
-    @classmethod
-    def valid_subscription_url(cls, value: str) -> str:
-        return validate_subscription_url(value)
-
-
 class ConfigTemplateBody(BaseModel):
     engine: str
     content: str = Field(max_length=CONFIG_TEMPLATE_MAX_BYTES)
@@ -120,42 +88,38 @@ class ConfigTemplateBody(BaseModel):
 
     @model_validator(mode='after')
     def valid_content(self):
+        defaults = _import_config_defaults()
+        normalized = self.content.lstrip('\ufeff')
         try:
-            if self.engine == 'codex':
-                value = tomlkit.loads(self.content)
-            else:
-                value = json.loads(self.content)
+            value = tomlkit.loads(normalized) if self.engine == 'codex' else json.loads(normalized)
             value = value.unwrap() if hasattr(value, 'unwrap') else value
-            if not isinstance(value, dict):
-                raise ValueError('配置根必须是对象')
-            if self.engine == 'claude':
-                effort = value.get('effortLevel')
-                if effort is not None and effort not in {'low', 'medium', 'high', 'xhigh'}:
-                    raise ValueError('Claude 顶层 effortLevel 只接受 low/medium/high/xhigh')
-                model_settings = value.get('modelSettings', {})
-                if not isinstance(model_settings, dict) or 'effortLevel' in model_settings:
-                    raise ValueError('Claude modelSettings 必须按模型名映射，不能直接放 effortLevel')
-                for model_name, model_value in model_settings.items():
-                    if not isinstance(model_value, dict):
-                        raise ValueError(f'Claude modelSettings.{model_name} 必须是对象')
-                    saved_effort = model_value.get('effortLevel')
-                    if saved_effort is not None and saved_effort not in {'low', 'medium', 'high', 'xhigh'}:
-                        raise ValueError(f'Claude modelSettings.{model_name}.effortLevel 无效')
-            def inspect(node):
-                if isinstance(node, dict):
-                    for key, child in node.items():
-                        lowered = str(key).lower()
-                        if any(marker in lowered for marker in ('api_key', 'bot_token', 'password', 'secret', 'private_key', 'proxy_subscription')):
-                            raise ValueError('模板不能包含 API Key、Token、密码或私钥字段')
-                        inspect(child)
-                elif isinstance(node, list):
-                    for child in node:
-                        inspect(child)
-                elif isinstance(node, str) and any(marker in node.lower() for marker in ('sk-', 'tvly-', '-----begin ')):
-                    raise ValueError('模板疑似包含凭据')
-            inspect(value)
         except Exception as exc:
             raise ValueError(f'配置格式无效：{type(exc).__name__}') from None
+        if not isinstance(value, dict):
+            raise ValueError('配置根必须是对象')
+        if self.engine == 'codex':
+            codex_errors = defaults.validate_codex_config(value)
+            if codex_errors:
+                raise ValueError('；'.join(codex_errors))
+        elif self.engine == 'claude':
+            claude_errors = defaults.validate_claude_settings(value)
+            if claude_errors:
+                raise ValueError('；'.join(claude_errors))
+
+        def inspect(node: Any) -> None:
+            if isinstance(node, dict):
+                for key, child in node.items():
+                    lowered = str(key).lower()
+                    if any(marker in lowered for marker in ('api_key', 'bot_token', 'password', 'secret', 'private_key')):
+                        raise ValueError('模板不能包含 API Key、Token、密码或私钥字段')
+                    inspect(child)
+            elif isinstance(node, list):
+                for child in node:
+                    inspect(child)
+            elif isinstance(node, str) and any(marker in node.lower() for marker in ('sk-', '-----begin ')):
+                raise ValueError('模板疑似包含凭据')
+
+        inspect(value)
         return self
 
 
@@ -171,11 +135,6 @@ class DeploymentBody(BaseModel):
     claude_api_key: str = Field(default='', max_length=4096)
     claude_model: str = Field(default='sonnet', max_length=128)
     claude_effort: str = 'high'
-    tavily_api_key: str = Field(default='', max_length=4096)
-    tavily_enabled: bool | None = None
-    telegram_network_mode: str = "auto"
-    proxy_subscription_url: str | None = Field(default=None, max_length=4096)
-    custom_proxy_url: str | None = Field(default=None, max_length=2048)
 
     @field_validator("base_url", "claude_base_url")
     @classmethod
@@ -198,7 +157,7 @@ class DeploymentBody(BaseModel):
         path = parsed.path.rstrip("/")
         return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
-    @field_validator("api_key", "claude_api_key", "tavily_api_key")
+    @field_validator("api_key", "claude_api_key")
     @classmethod
     def clean_api_key(cls, value: str) -> str:
         value = value.strip()
@@ -244,55 +203,10 @@ class DeploymentBody(BaseModel):
     @field_validator('claude_effort')
     @classmethod
     def valid_claude_effort(cls, value: str) -> str:
-        if value not in {'low', 'medium', 'high', 'xhigh', 'max'}:
-            raise ValueError('Claude effort 可选 low/medium/high/xhigh/max')
+        efforts = _import_config_defaults().CLAUDE_EFFORT_LEVELS
+        if value not in efforts:
+            raise ValueError(f"Claude effort 可选 {'/'.join(efforts)}")
         return value
-
-    @field_validator("telegram_network_mode")
-    @classmethod
-    def valid_network_mode(cls, value: str) -> str:
-        if value not in {"auto", "direct", "subscription", "custom"}:
-            raise ValueError("不支持的 Telegram 网络模式")
-        return value
-
-    @field_validator("proxy_subscription_url")
-    @classmethod
-    def valid_proxy_subscription_url(cls, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
-        return validate_subscription_url(value)
-
-    @field_validator("custom_proxy_url")
-    @classmethod
-    def valid_custom_proxy_url(cls, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
-        value = value.strip()
-        if any(character in value for character in "\r\n\x00"):
-            raise ValueError("自定义代理 URL 包含无效控制字符")
-        parsed = urlsplit(value)
-        if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"}:
-            raise ValueError("自定义代理仅支持 SOCKS5 或 HTTP(S)")
-        if not parsed.hostname or parsed.fragment or parsed.query or parsed.path not in {"", "/"}:
-            raise ValueError("自定义代理 URL 格式无效")
-        try:
-            if not 1 <= (parsed.port or 0) <= 65535:
-                raise ValueError("自定义代理必须包含有效端口")
-        except ValueError as exc:
-            raise ValueError("自定义代理端口无效") from exc
-        return value
-
-    @model_validator(mode="after")
-    def network_fields_match_mode(self) -> "DeploymentBody":
-        if self.telegram_network_mode == "subscription" and not self.proxy_subscription_url:
-            raise ValueError("订阅代理模式必须填写代理订阅 URL")
-        if self.telegram_network_mode == "custom" and not self.custom_proxy_url:
-            raise ValueError("自定义代理模式必须填写代理 URL")
-        if self.telegram_network_mode != "custom":
-            self.custom_proxy_url = None
-        if self.telegram_network_mode not in {"auto", "subscription"}:
-            self.proxy_subscription_url = None
-        return self
 
 
 class ProgressBody(BaseModel):
@@ -360,10 +274,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             cleanup_task.cancel()
             await app.state.http.aclose()
-            try:
+            with suppress(asyncio.CancelledError):
                 await cleanup_task
-            except asyncio.CancelledError:
-                pass
 
     app = FastAPI(title="Codex TG Deployment Center", docs_url=None, redoc_url=None, lifespan=lifespan)
     @app.exception_handler(RequestValidationError)
@@ -635,25 +547,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "chat_id": chat_id,
         }
 
-    @app.post(f"{PREFIX}/api/proxy/subscription/test")
-    async def test_proxy_subscription(
-        request: Request,
-        body: SubscriptionBody,
-        _session: AuthSession = Depends(require_csrf),
-    ) -> dict[str, Any]:
-        try:
-            info = await inspect_subscription(request.app.state.http, body.subscription_url)
-        except SubscriptionError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=redact(str(exc), body.subscription_url),
-            ) from exc
-        return {
-            "ok": True,
-            "format": info.format,
-            "node_count": info.node_count,
-        }
-
     @app.post(f"{PREFIX}/api/deployments")
     async def create_deployment(
         request: Request,
@@ -685,15 +578,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "claude_api_key": body.claude_api_key,
             "claude_model": body.claude_model,
             "claude_effort": body.claude_effort,
-            "tavily_api_key": body.tavily_api_key,
-            "tavily_enabled": bool(body.tavily_api_key)
-            and (body.tavily_enabled if body.tavily_enabled is not None else True),
             "telegram_bot_token": binding_secret["bot_token"],
             "allowed_user_id": int(binding["user_id"]),
             "allowed_chat_id": int(binding["chat_id"]),
-            "telegram_network_mode": body.telegram_network_mode,
-            "proxy_subscription_url": body.proxy_subscription_url or "",
-            "custom_proxy_url": body.custom_proxy_url or "",
             "gateway_version": manifest["version"],
         }
         templates = json.loads(config_payload()[0])
@@ -752,8 +639,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             template.replace("__PUBLIC_BASE_URL__", settings.public_base_url)
             .replace("__CLAIM_TOKEN__", raw_token)
             .replace("__RELEASE_PUBLIC_KEY_B64__", public_key_encoded)
-            .replace('__PROXY_BOOTSTRAP_B64__', base64.b64encode((PACKAGE_DIR.parents[1] / 'gateway/bin/codex-tg-proxy-setup').read_bytes()).decode())
-            .replace('__PROXY_UNIT_B64__', base64.b64encode((PACKAGE_DIR.parents[1] / 'gateway/systemd/codex-tg-proxy.service').read_bytes()).decode())
         )
         return PlainTextResponse(script, media_type="text/x-shellscript")
 
@@ -790,7 +675,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"{settings.public_base_url}/releases/codex-tg-{payload['gateway_version']}.json"
             ),
             **payload,
-            "mihomo_base_url": f"{settings.public_base_url}/releases",
         }
 
     @app.post(f"{PREFIX}/api/install/{{deployment_id}}/progress")
@@ -802,10 +686,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post(f"{PREFIX}/api/install/{{deployment_id}}/finish")
     async def install_finish(request: Request, deployment_id: str, body: FinishBody) -> dict[str, bool]:
         require_install_session(request, deployment_id)
-        if body.error:
-            safe_error = redact(body.error)[:500]
-        else:
-            safe_error = None
+        safe_error = redact(body.error)[:500] if body.error else None
         request.app.state.db.add_progress(
             deployment_id, "SUCCESS" if body.success else "FAILED", safe_error or ""
         )

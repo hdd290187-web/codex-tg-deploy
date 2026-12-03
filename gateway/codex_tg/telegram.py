@@ -1,12 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import mimetypes
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -52,91 +50,24 @@ def clean_filename(filename: str) -> str:
 
 
 class Telegram:
-    def __init__(self, token: str, proxy_url: str | None = None, proxy_kind: str = "none") -> None:
+    def __init__(self, token: str) -> None:
         self.token = token
-        self.proxy_url = proxy_url
-        self.proxy_kind = proxy_kind
         self.base = f"https://api.telegram.org/bot{token}"
         self.file_base = f"https://api.telegram.org/file/bot{token}"
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(40, connect=10),
-            proxy=proxy_url,
             trust_env=False,
         )
         self.last_success = False
         self.last_error_code = "NOT_TESTED"
 
-    def _network_failure(self, exc: Exception) -> str:
-        message = str(exc).lower()
-        if not self.proxy_url:
-            return "DIRECT_FAILED"
-        if self.proxy_kind == "subscription" and any(
-            marker in message for marker in ("connection refused", "connect call failed", "all connection attempts failed")
-        ):
-            return "PROXY_DOWN"
-        return "PROXY_UNAVAILABLE"
+    def _network_failure(self, _exc: Exception) -> str:
+        return "DIRECT_FAILED"
 
     async def network_status(self) -> dict[str, str]:
-        if not self.proxy_url:
-            return {
-                "network": "DIRECT",
-                "proxy": "未使用",
-                "state": "正常" if self.last_success else self.last_error_code,
-            }
-        state = self.last_error_code
-        if self.proxy_kind == "subscription":
-            parsed = urlsplit(self.proxy_url)
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(parsed.hostname or "127.0.0.1", parsed.port or 7890),
-                    timeout=0.4,
-                )
-                del reader
-                writer.close()
-                await writer.wait_closed()
-            except Exception:
-                state = "PROXY_DOWN"
-            if state != "PROXY_DOWN":
-                try:
-                    async with httpx.AsyncClient(timeout=0.5, trust_env=False) as local:
-                        response = await local.get(
-                            "http://127.0.0.1:9090/providers/proxies/subscription"
-                        )
-                        response.raise_for_status()
-                        provider = response.json()
-                    proxies = provider.get("proxies") or []
-                    alive = [item.get("alive") for item in proxies if "alive" in item]
-                    if not proxies:
-                        state = "SUBSCRIPTION_EMPTY"
-                    elif alive and not any(alive):
-                        state = "ALL_NODES_DOWN"
-                except Exception:
-                    if not self.last_success:
-                        state = "PROXY_UNAVAILABLE"
-                try:
-                    refresh = json.loads(
-                        Path("/etc/codex-tg-proxy/refresh-status.json").read_text("utf-8")
-                    )
-                    if refresh.get("ok") is False and self.last_success:
-                        state = "REFRESH_FAILED_CACHED"
-                except (OSError, ValueError):
-                    pass
-        if self.last_success and state in {"OK", "NOT_TESTED"}:
-            state = "正常"
-        labels = {
-            "NOT_TESTED": "尚未测试",
-            "DIRECT_FAILED": "Telegram 直连失败",
-            "PROXY_DOWN": "本地代理未运行",
-            "PROXY_UNAVAILABLE": "代理节点不可用",
-            "TOKEN_ERROR": "Bot Token 错误",
-            "SUBSCRIPTION_EMPTY": "订阅没有可识别节点",
-            "ALL_NODES_DOWN": "所有代理节点不可用",
-            "REFRESH_FAILED_CACHED": "订阅刷新失败，正在使用最后有效缓存",
-        }
         return {
-            "network": "PROXY",
-            "proxy": labels.get(state, state),
-            "state": labels.get(state, state),
+            "network": "DIRECT",
+            "state": "正常" if self.last_success else self.last_error_code,
         }
 
     async def close(self) -> None:
@@ -166,7 +97,6 @@ class Telegram:
                         safe_error(
                             f"Telegram network error ({self.last_error_code}): {exc}",
                             self.token,
-                            self.proxy_url or "",
                         )
                     ) from exc
                 await asyncio.sleep(2**attempt)
@@ -306,6 +236,5 @@ class Telegram:
                 safe_error(
                     f"Telegram file download failed ({self.last_error_code}): {exc}",
                     self.token,
-                    self.proxy_url or "",
                 )
             ) from exc

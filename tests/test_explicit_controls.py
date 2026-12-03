@@ -4,11 +4,11 @@ import json
 from pathlib import Path
 
 import pytest
+from test_dual_engine import configure, gateway, message
 
 from codex_tg.app import Gateway
 from codex_tg.credentials import atomic_json
 from codex_tg.delivery import call_tool
-from test_dual_engine import gateway, configure, message
 
 
 @pytest.mark.asyncio

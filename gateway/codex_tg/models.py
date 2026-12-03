@@ -51,7 +51,7 @@ class ModelCatalog:
         self.cache.pop(identity, None)
         try:
             models = await asyncio.wait_for(self._fetch(engine, endpoint), timeout=20)
-        except (asyncio.TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx.TimeoutException):
             raise ModelDiscoveryError('模型目录请求超时') from None
         except httpx.HTTPError:
             raise ModelDiscoveryError('无法连接模型目录接口') from None

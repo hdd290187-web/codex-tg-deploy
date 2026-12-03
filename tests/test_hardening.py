@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from test_dual_engine import configure, gateway, message
 
-from codex_tg.config_sync import ConfigSync
 from codex_deploy.telegram import TelegramAPI
-from test_dual_engine import gateway, message, configure
+from codex_tg.config_sync import ConfigSync
 
 
 @pytest.mark.asyncio

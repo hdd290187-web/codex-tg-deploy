@@ -13,10 +13,8 @@ from fastapi.testclient import TestClient
 
 from codex_deploy.app import create_app
 from codex_deploy.config import Settings
-from codex_deploy.proxy import SubscriptionInfo, classify_subscription
 from codex_deploy.security import redact, token_hash
 from codex_deploy.telegram import TelegramAPI
-
 
 PASSWORD = "test-only-login-passphrase"
 
@@ -89,7 +87,15 @@ def login(client: TestClient) -> str:
 def test_config_template_versions_signed_and_rollback(client: TestClient, settings: Settings) -> None:
     csrf = login(client)
     headers = {'X-CSRF-Token': csrf}
-    codex = 'model = "fixture"\n\n[model_providers.fixture]\nbase_url = "https://example.invalid/v1"\n'
+    codex = (
+        'model_provider = "fixture"\n'
+        'model = "fixture"\n\n'
+        '[model_providers.fixture]\n'
+        'name = "Fixture"\n'
+        'base_url = "https://example.invalid/v1"\n'
+        'wire_api = "responses"\n'
+        'supports_websockets = true\n'
+    )
     saved = client.post('/codex-deploy/api/config/templates', json={'engine': 'codex', 'content': codex}, headers=headers)
     assert saved.status_code == 200 and saved.json()['version'] == 1
     claude = '{"effortLevel":"high","modelSettings":{},"mcpServers":{}}\n'
@@ -177,7 +183,6 @@ def test_telegram_binding_claim_once_and_secret_destruction(
     bound = client.get("/codex-deploy/api/telegram/bind")
     assert bound.json()["bound"] is True
     api_key = "sk-test-not-logged"
-    subscription_url = "https://subscription.example/api?token=subscription-secret"
     created = client.post(
         "/codex-deploy/api/deployments",
         json={
@@ -186,8 +191,6 @@ def test_telegram_binding_claim_once_and_secret_destruction(
             "model": "gpt-5.6-sol",
             "reasoning_effort": "xhigh",
             "plan_reasoning_effort": None,
-            "telegram_network_mode": "subscription",
-            "proxy_subscription_url": subscription_url,
         },
         headers=headers,
     )
@@ -195,7 +198,6 @@ def test_telegram_binding_claim_once_and_secret_destruction(
     result = created.json()
     assert api_key not in result["command"]
     assert bot_token not in result["command"]
-    assert subscription_url not in result["command"]
     raw_token = result["command"].split("/i/", 1)[1].split()[0]
     installer = client.get(f"/codex-deploy/i/{raw_token}")
     assert installer.status_code == 200
@@ -206,17 +208,12 @@ def test_telegram_binding_claim_once_and_secret_destruction(
     assert claim["api_key"] == api_key
     assert claim["telegram_bot_token"] == bot_token
     assert claim["plan_reasoning_effort"] == "xhigh"
-    assert claim["telegram_network_mode"] == "subscription"
-    assert claim["proxy_subscription_url"] == subscription_url
-    assert claim["custom_proxy_url"] == ""
     assert 'codex_config_template' in claim and 'model_provider = "codex_tg"' in claim['codex_config_template']
     assert 'claude_config_template' in claim and 'modelSettings' in claim['claude_config_template']
-    assert claim["mihomo_base_url"] == "http://testserver/codex-deploy/releases"
     assert claim["release_manifest_url"].endswith("/codex-tg-1.0.0.json")
     assert client.post(f"/codex-deploy/api/install/claim/{raw_token}", json={}).status_code == 410
     row = client.app.state.db.deployment(result["id"])
     assert row["secret_encrypted"] is None
-    assert subscription_url not in json.dumps(dict(row))
     install_headers = {"Authorization": f"Bearer {claim['installation_token']}"}
     progress = client.post(
         f"/codex-deploy/api/install/{result['id']}/progress",
@@ -285,80 +282,6 @@ def test_invalid_effort_and_base_url_are_rejected(client: TestClient) -> None:
             "api_key": "secret-key",
             "model": "good-model",
             "reasoning_effort": "max",
-        },
-        headers={"X-CSRF-Token": csrf},
-    )
-    assert response.status_code == 422
-
-
-def test_subscription_formats_are_classified_without_exposing_nodes() -> None:
-    yaml_result = classify_subscription(
-        b'proxies:\n  - name: "secret-node"\n    type: ss\n    server: 203.0.113.1\n'
-    )
-    assert yaml_result == SubscriptionInfo("Mihomo / Clash YAML", 1)
-    uri = "ss://YWVzLTI1Ni1nY206cGFzc0BleGFtcGxlLmNvbTo0NDM=#node"
-    assert classify_subscription(uri.encode()).format == "URI list"
-    encoded = __import__("base64").b64encode((uri + "\n" + uri).encode())
-    assert classify_subscription(encoded) == SubscriptionInfo("Base64 URI list", 2)
-
-
-def test_subscription_test_returns_only_format_and_count(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def fake_inspect(_client, url):
-        assert "sensitive-token" in url
-        return SubscriptionInfo("Mihomo / Clash YAML", 7)
-
-    monkeypatch.setattr("codex_deploy.app.inspect_subscription", fake_inspect)
-    csrf = login(client)
-    response = client.post(
-        "/codex-deploy/api/proxy/subscription/test",
-        json={"subscription_url": "https://sub.example/list?token=sensitive-token"},
-        headers={"X-CSRF-Token": csrf},
-    )
-    assert response.status_code == 200
-    assert response.json() == {
-        "ok": True,
-        "format": "Mihomo / Clash YAML",
-        "node_count": 7,
-    }
-    assert "sensitive-token" not in response.text
-
-
-def test_subscription_test_blocks_private_network_ssrf(client: TestClient) -> None:
-    csrf = login(client)
-    response = client.post(
-        "/codex-deploy/api/proxy/subscription/test",
-        json={"subscription_url": "http://127.0.0.1:8787/private-subscription"},
-        headers={"X-CSRF-Token": csrf},
-    )
-    assert response.status_code == 400
-    assert "内网或本机" in response.json()["detail"]
-
-
-@pytest.mark.parametrize(
-    ("mode", "subscription", "custom"),
-    [
-        ("subscription", None, None),
-        ("custom", None, None),
-        ("invalid", None, None),
-        ("custom", None, "ftp://proxy.example:21"),
-    ],
-)
-def test_invalid_proxy_mode_configuration_is_rejected(
-    client: TestClient, mode: str, subscription: str | None, custom: str | None
-) -> None:
-    csrf = login(client)
-    response = client.post(
-        "/codex-deploy/api/deployments",
-        json={
-            "base_url": "https://relay.example/v1",
-            "api_key": "secret-key",
-            "model": "gpt-5.6-sol",
-            "reasoning_effort": "high",
-            "telegram_network_mode": mode,
-            "proxy_subscription_url": subscription,
-            "custom_proxy_url": custom,
         },
         headers={"X-CSRF-Token": csrf},
     )
@@ -440,7 +363,7 @@ def test_generic_error_redaction_covers_tokens() -> None:
     assert "sk-" not in result
 
 
-@pytest.mark.parametrize('mask', range(8))
+@pytest.mark.parametrize('mask', range(4))
 def test_partial_configuration_claim_roundtrip(client, monkeypatch, mask):
     async def prepare(_self):
         return {'id': 1234567, 'username': 'fixture_bot', 'first_name': 'fixture'}, 0, False
@@ -457,21 +380,17 @@ def test_partial_configuration_claim_roundtrip(client, monkeypatch, mask):
         body.update(base_url='https://codex.invalid/v1', api_key='codex-private-key')
     if mask & 2:
         body.update(claude_base_url='https://claude.invalid', claude_api_key='claude-private-key')
-    if mask & 4:
-        body.update(tavily_api_key='tavily-private-key')
     result = client.post('/codex-deploy/api/deployments', json=body, headers=headers)
     assert result.status_code == 200
     data = result.json()
     row = dict(client.app.state.db.deployment(data['id']))
-    for key in ('codex-private-key', 'claude-private-key', 'tavily-private-key'):
+    for key in ('codex-private-key', 'claude-private-key'):
         assert key not in json.dumps(row)
         assert key not in result.text
     token = data['command'].split('/i/')[1].split()[0]
     claim = client.post('/codex-deploy/api/install/claim/' + token, json={}).json()
     assert bool(claim['api_key']) == bool(mask & 1)
     assert bool(claim['claude_api_key']) == bool(mask & 2)
-    assert bool(claim['tavily_api_key']) == bool(mask & 4)
-    assert claim['tavily_enabled'] is bool(mask & 4)
     assert client.app.state.db.deployment(data['id'])['secret_encrypted'] is None
 
 

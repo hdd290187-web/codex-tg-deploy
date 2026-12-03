@@ -13,9 +13,9 @@ from pathlib import Path
 from .activity import acquire_activity
 from .artifacts import ArtifactError, Artifacts, validate_directory
 from .backups import Backups
+from .config_sync import ConfigSync
 from .diagnostics import diagnose
 from .telegram import TelegramDeliveryUncertain
-from .config_sync import ConfigSync
 
 FILE_STATES = {'READY': '已生成，等待发送', 'SENDING': '文件发送中', 'DELIVERED': '文件交付成功',
                'FAILED': '文件交付失败', 'UNKNOWN': '发送结果待确认'}
@@ -26,7 +26,7 @@ TASK_STATES = {'QUEUED': '排队中', 'RUNNING': '执行中', 'STOPPING': '正�
 class Operations:
     def initialize_operations(self):
         self.artifacts = Artifacts(self.config.database_path.parent, self.store,
-                                   lambda: self.credentials.secrets() + [self.config.telegram_token, self.config.telegram_proxy_url or ''])
+                                   lambda: self.credentials.secrets() + [self.config.telegram_token])
         self.backups = Backups(self.config.database_path.parent, self.config.environment_file or Path('/etc/codex-tg.env'))
         self.delivery_event = asyncio.Event()
         self.background_operations: set[asyncio.Task] = set()
@@ -105,7 +105,7 @@ class Operations:
             report, repairable = await diagnose(self)
             if len(report) <= 3600:
                 await self.telegram.send_keyboard(chat_id, report,
-                    [[{'text': '尝试修复目录/代理服务', 'callback_data': 'ops:repair'}]] if repairable else [])
+                    [[{'text': '尝试修复目录权限', 'callback_data': 'ops:repair'}]] if repairable else [])
             else:
                 with tempfile.TemporaryDirectory(prefix='diagnose-', dir=self.config.database_path.parent) as folder:
                     path = Path(folder) / 'gateway-diagnose.txt'
@@ -113,7 +113,7 @@ class Operations:
                     path.chmod(0o600)
                     await self.telegram.send_document(chat_id, path, '完整诊断报告；未调用模型')
                 await self.telegram.send_keyboard(chat_id, '诊断已完成，详见报告。',
-                    [[{'text': '尝试修复目录/代理服务', 'callback_data': 'ops:repair'}]] if repairable else [])
+                    [[{'text': '尝试修复目录权限', 'callback_data': 'ops:repair'}]] if repairable else [])
         except Exception as exc:
             with contextlib.suppress(Exception):
                 await self.telegram.send(chat_id, '诊断未完成：' + self.sanitize(str(exc))[:300])
@@ -205,7 +205,7 @@ class Operations:
             elif action == 'restore':
                 await self.operation_command('/restore', '/restore ' + value, chat_id)
             elif action == 'repair':
-                await self.confirm_operation(chat_id, 'repair', '', '尝试修复上传/成品目录权限，并在订阅模式下重新启动 Mihomo 与刷新 timer？')
+                await self.confirm_operation(chat_id, 'repair', '', '尝试修复上传/成品目录权限？')
             elif action == 'cancel':
                 self.store.set_meta('operation_confirmation', '{}')
                 await self.telegram.send(chat_id, '已取消。')
@@ -239,7 +239,6 @@ class Operations:
             session = self.ensure_claude_conversation(chat_id) if engine == 'claude' else await self.ensure_current_thread(chat_id)
             new_id, _, _ = self.store.enqueue(self.config.allowed_user_id, chat_id, session, task['text'], attachments,
                 settings, engine=engine, session_id=session, endpoint_ref=self.credentials.current_ref(engine),
-                search_ref=self.credentials.current_ref('tavily') if settings.tavily_enabled else '',
                 codex_prompt_ref=self.codex_prompt_revision() if engine == 'codex' else '',
                 cwd=validate_directory(self.store.workdir(chat_id, engine)))
             self.worker_event.set()
@@ -261,7 +260,7 @@ class Operations:
                             raise ValueError('目录为符号链接，未自动修改权限')
                         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
                         folder.chmod(0o700)
-                    command = ['systemctl', 'restart', 'codex-tg-proxy.service', 'codex-tg-proxy-refresh.timer'] if self.config.telegram_proxy_kind == 'subscription' else None
+                    command = None
                 if command:
                     proc = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                     if await proc.wait():
@@ -282,8 +281,8 @@ class Operations:
             path = Path(part['path'])
             if path.is_symlink() or not path.resolve().is_relative_to(self.artifacts.vault.resolve()):
                 raise ArtifactError('文件副本路径异常')
-            def check():
-                with path.open('rb') as source:
+            def check(target: Path = path):
+                with target.open('rb') as source:
                     return Artifacts._digest(source)
             if await asyncio.to_thread(check) != part['sha256']:
                 raise ArtifactError('文件分片校验失败')
@@ -303,10 +302,8 @@ class Operations:
                 if lock:
                     lock.close()
                 self.delivery_event.clear()
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self.delivery_event.wait(), 2)
-                except asyncio.TimeoutError:
-                    pass
                 continue
             try:
                 with lock:

@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 
 from codex_cli_bin import bundled_codex_path
+
 from codex_deploy.app import default_config_template
 from codex_tg.config_audit import audit_claude, audit_codex
-
 
 ROOT = Path(__file__).resolve().parents[1]
 CLAUDE = ROOT / 'releases/claude-2.1.283-linux-x64'
@@ -50,7 +50,8 @@ def test_codex_audit_reports_ignored_newer_cli_keys(tmp_path: Path) -> None:
     path = tmp_path / 'config.toml'
     path.write_text(
         'model_provider = "fixture"\nmodel = "fixture"\nnewer_cli_only = true\n\n'
-        '[model_providers.fixture]\nname = "Fixture"\nbase_url = "https://example.invalid/v1"\n',
+        '[model_providers.fixture]\nname = "Fixture"\nbase_url = "https://example.invalid/v1"\n'
+        'wire_api = "responses"\nsupports_websockets = true\n',
         encoding='utf-8',
     )
     result = audit_codex(path, str(bundled_codex_path()))

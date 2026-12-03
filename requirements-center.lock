@@ -1,9 +1,9 @@
-aiosqlite==0.22.1
 argon2-cffi==25.1.0
-cryptography==50.0.1
-fastapi==0.141.1
-httpx==0.28.1
+cryptography==51.0.0
+fastapi==0.165.1
+httpx==0.29.0
 Jinja2==3.1.6
-PyYAML==6.0.3
-uvicorn==0.52.4
-tomlkit==0.13.3
+pydantic==2.14.4
+python-multipart==0.0.34
+tomlkit==0.15.3
+uvicorn==0.55.0

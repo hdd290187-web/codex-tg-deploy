@@ -18,7 +18,7 @@ class ConfigurationFlow:
                 await self.runtime.close()
                 self.runtime.threads.clear()
                 self.runtime.thread_plan_efforts.clear()
-                await self.runtime.configure(self.credentials.get('codex'), self.search_config(self.credentials.current_ref('tavily')) if self.store.chat_settings(chat_id).tavily_enabled else None)
+                await self.runtime.configure(self.credentials.get('codex'))
                 # Claude reads an immutable --settings snapshot at the next turn.
                 from .config_files import claude_snapshot
                 claude_snapshot(self.claude_runtime.data_dir / 'settings.json')

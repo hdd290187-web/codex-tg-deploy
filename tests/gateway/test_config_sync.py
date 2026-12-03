@@ -1,0 +1,1136 @@
+"""Comprehensive tests for config_sync, pre_instructions, config_files, credentials, and activity."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import tomlkit
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from codex_tg.activity import acquire_activity
+from codex_tg.config_defaults import (
+    ClaudeTemplateOptions,
+    CodexTemplateOptions,
+    render_claude_settings,
+    render_codex_config,
+)
+from codex_tg.config_files import atomic_write, claude_snapshot, config_target, redact_config
+from codex_tg.config_sync import ConfigSync, ConfigSyncError, digest, render_toml, set_path, three_way
+from codex_tg.credentials import Credentials, atomic_json, clean_environment, validate_key, validate_url
+from codex_tg.pre_instructions import (
+    AGENTS_MD_END_MARKER,
+    AGENTS_MD_START_MARKER,
+    MAX_BYTES,
+    PromptStore,
+    PromptValidationError,
+    compose_developer_instructions,
+    discover_agents_md,
+    sync_agents_md,
+    validate_prompt,
+)
+
+
+def _generate_ed25519_pair(tmp_path: Path) -> tuple[Ed25519PrivateKey, Path]:
+    private = Ed25519PrivateKey.generate()
+    public_path = tmp_path / "config-template.pub"
+    public_path.write_bytes(
+        private.public_key().public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+    return private, public_path
+
+
+def _make_manifest(
+    codex_text: str,
+    claude_text: str,
+    *,
+    version: str = "1",
+    codex_version: str | None = None,
+    claude_version: str | None = None,
+    fmt: int = 1,
+    codex_sha256: str | None = None,
+    claude_sha256: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "format": fmt,
+        "version": version,
+        "codex": {
+            "version": codex_version or version,
+            "content": codex_text,
+            "sha256": codex_sha256 if codex_sha256 is not None else digest(codex_text),
+        },
+        "claude": {
+            "version": claude_version or version,
+            "content": claude_text,
+            "sha256": claude_sha256 if claude_sha256 is not None else digest(claude_text),
+        },
+    }
+
+
+def _signed_transport(
+    private: Ed25519PrivateKey,
+    payload: dict[str, Any],
+    *,
+    tamper_body: bytes | None = None,
+    tamper_sig: bytes | None = None,
+) -> httpx.MockTransport:
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signature = private.sign(body)
+    served_body = tamper_body if tamper_body is not None else body
+    served_sig = tamper_sig if tamper_sig is not None else signature
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".sig"):
+            return httpx.Response(200, content=served_sig)
+        return httpx.Response(200, content=served_body)
+
+    return httpx.MockTransport(handler)
+
+
+def _write_local_manifest(
+    target_dir: Path,
+    private: Ed25519PrivateKey,
+    payload: dict[str, Any],
+    *,
+    tamper_sig: bytes | None = None,
+) -> Path:
+    manifest_path = target_dir / "latest.json"
+    sig_path = target_dir / "latest.json.sig"
+    body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig = tamper_sig if tamper_sig is not None else private.sign(body)
+    manifest_path.write_bytes(body)
+    sig_path.write_bytes(sig)
+    return manifest_path
+
+
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+
+def _patch_httpx(
+    monkeypatch: pytest.MonkeyPatch,
+    transport: httpx.MockTransport,
+    captured_kwargs: list[dict[str, Any]] | None = None,
+) -> None:
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        if captured_kwargs is not None:
+            captured_kwargs.append(dict(kwargs))
+        return _REAL_ASYNC_CLIENT(transport=transport, **kwargs)
+
+    monkeypatch.setattr("codex_tg.config_sync.httpx.AsyncClient", factory)
+
+
+# ---------------------------------------------------------------------------
+# 1. tomlkit AST three-way merge & comment preservation
+# ---------------------------------------------------------------------------
+
+
+def test_render_toml_preserves_header_section_inline_comments_and_nested_tables() -> None:
+    original = (
+        "# Global Codex configuration header\n"
+        "# Managed with local custom notes\n"
+        'model_provider = "codex_tg" # relay provider\n'
+        'model = "gpt-5.6-sol" # pinned default model\n'
+        'obsolete_key = "remove-me" # will be dropped\n'
+        "\n"
+        "# Feature flags section\n"
+        "[features]\n"
+        "goals = true # keep goals comment\n"
+        "memories = true\n"
+        "\n"
+        "# Relay provider details\n"
+        "[model_providers.codex_tg]\n"
+        'name = "Codex TG Relay" # friendly display name\n'
+        'base_url = "https://api.openai.com/v1"\n'
+        'env_key = "CODEX_TG_API_KEY"\n'
+        'wire_api = "responses"\n'
+        "supports_websockets = true\n"
+        "\n"
+        "# User-only custom table\n"
+        "[custom_tools]\n"
+        'inline_cfg = { retries = 2, enabled = true } # inline table comment\n'
+    )
+
+    desired: dict[str, Any] = {
+        "model_provider": "codex_tg",
+        "model": "gpt-5.7-next",
+        "web_search": "live",
+        "features": {
+            "goals": False,
+            "memories": True,
+            "multi_agent_v2": True,
+            "hooks": True,
+        },
+        "agents": {
+            "enabled": True,
+            "max_threads": 6,
+            "reviewer": {
+                "description": "Code reviewer role",
+            },
+        },
+        "model_providers": {
+            "codex_tg": {
+                "name": "Codex TG Pro",
+                "base_url": "https://api.openai.com/v1",
+                "env_key": "CODEX_TG_API_KEY",
+                "wire_api": "responses",
+                "supports_websockets": True,
+            },
+            "backup": {
+                "name": "Backup Relay",
+                "base_url": "https://backup.example.com/v1",
+                "wire_api": "responses",
+                "supports_websockets": True,
+            },
+        },
+        "custom_tools": {
+            "inline_cfg": {"retries": 5, "enabled": True},
+        },
+    }
+
+    rendered = render_toml(original, desired)
+    assert rendered.endswith("\n")
+    assert "# Global Codex configuration header" in rendered
+    assert "# Managed with local custom notes" in rendered
+    assert "# relay provider" in rendered
+    assert "# pinned default model" in rendered
+    assert "# Feature flags section" in rendered
+    assert "# keep goals comment" in rendered
+    assert "# Relay provider details" in rendered
+    assert "# friendly display name" in rendered
+    assert "# User-only custom table" in rendered
+    assert "# inline table comment" in rendered
+    assert "obsolete_key" not in rendered
+    assert "[agents]" in rendered
+    assert "[agents.reviewer]" in rendered
+    assert "[model_providers.backup]" in rendered
+    assert tomlkit.loads(rendered).unwrap() == desired
+
+
+def test_three_way_handles_add_update_delete_bool_int_and_conflicts() -> None:
+    base: dict[str, Any] = {
+        "same": "v1",
+        "tpl_updated": "old",
+        "tpl_deleted": "gone",
+        "local_only_edit": "base",
+        "both_same": "base",
+        "divergent": "base",
+        "deleted_vs_edited": "base",
+        "flag_or_int": 1,
+        "features": {"goals": True, "hooks": False},
+    }
+    local: dict[str, Any] = {
+        "same": "v1",
+        "tpl_updated": "old",
+        "tpl_deleted": "gone",
+        "local_only_edit": "local-val",
+        "local_added": {"custom": True},
+        "both_same": "agreed",
+        "divergent": "local-branch",
+        "deleted_vs_edited": "local-kept",
+        "flag_or_int": True,  # bool True != int 1
+        "features": {"goals": True, "hooks": True, "custom_flag": True},
+    }
+    template: dict[str, Any] = {
+        "same": "v1",
+        "tpl_updated": "new",
+        "tpl_added": 42,
+        "local_only_edit": "base",
+        "both_same": "agreed",
+        "divergent": "template-branch",
+        "flag_or_int": 2,
+        "features": {"goals": True, "hooks": False, "plugins": True},
+    }
+
+    merged, changes, conflicts = three_way(base, local, template)
+    assert merged["tpl_updated"] == "new"
+    assert merged["tpl_added"] == 42
+    assert "tpl_deleted" not in merged
+    assert merged["local_only_edit"] == "local-val"
+    assert merged["local_added"] == {"custom": True}
+    assert merged["both_same"] == "agreed"
+    assert merged["features"] == {"goals": True, "hooks": True, "custom_flag": True, "plugins": True}
+
+    change_map = {c["path"]: c["action"] for c in changes}
+    assert change_map["tpl_updated"] == "update"
+    assert change_map["tpl_added"] == "add"
+    assert change_map["tpl_deleted"] == "delete"
+    assert change_map["features.plugins"] == "add"
+
+    conflict_map = {c["path"]: c for c in conflicts}
+    assert set(conflict_map) == {"divergent", "deleted_vs_edited", "flag_or_int"}
+    assert conflict_map["divergent"]["local"] == "local-branch"
+    assert conflict_map["divergent"]["template"] == "template-branch"
+    assert conflict_map["divergent"]["base"] == "base"
+    assert conflict_map["divergent"]["deleted"] is False
+    assert conflict_map["deleted_vs_edited"]["deleted"] is True
+    assert conflict_map["deleted_vs_edited"]["local"] == "local-kept"
+    assert conflict_map["deleted_vs_edited"]["template"] is None
+    assert conflict_map["flag_or_int"]["local"] is True
+    assert conflict_map["flag_or_int"]["template"] == 2
+
+    # Verify set_path with delete=True does not create empty intermediate dicts
+    sample: dict[str, Any] = {"a": 1}
+    set_path(sample, ["missing", "nested"], None, delete=True)
+    assert sample == {"a": 1}
+
+
+@pytest.mark.asyncio
+async def test_first_sync_with_empty_base_preserves_comments_and_local_additions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+
+    # Pre-existing local Codex config with custom header comment & custom section (no base snapshot yet)
+    local_codex = codex_home / "config.toml"
+    local_codex.write_text(
+        "# Local operator header\n"
+        'model_provider = "codex_tg" # inline keep\n'
+        'model = "gpt-5.6-sol"\n'
+        "\n"
+        "[local_notes]\n"
+        'owner = "ops-team"\n',
+        encoding="utf-8",
+    )
+
+    tpl_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol", web_search="live"))
+    tpl_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet", effort="high"))
+    payload = _make_manifest(tpl_codex, tpl_claude, version="1")
+    captured: list[dict[str, Any]] = []
+    _patch_httpx(monkeypatch, _signed_transport(private, payload), captured)
+
+    sync = ConfigSync(tmp_path / "data", "https://center.invalid/releases", pub)
+    result = await sync.sync()
+    assert not result["conflicts"]
+    assert captured and captured[0].get("trust_env") is False
+
+    merged_text = local_codex.read_text(encoding="utf-8")
+    assert "# Local operator header" in merged_text
+    assert "# inline keep" in merged_text
+    parsed = tomlkit.loads(merged_text).unwrap()
+    assert parsed["local_notes"] == {"owner": "ops-team"}
+    assert parsed["model_providers"]["codex_tg"]["supports_websockets"] is True
+    assert parsed["features"]["multi_agent_v2"] is True
+    assert parsed["agents"]["enabled"] is True
+
+    claude_path = tmp_path / "data/claude/settings.json"
+    assert json.loads(claude_path.read_text(encoding="utf-8"))["effortLevel"] == "high"
+    assert sync.status("codex")["template_version"] == "1"
+    assert sync.status("codex")["local_modified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 2. Conflict detection, secret-free state.json, fine-grained resolutions, anti-replay
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_conflict_detection_state_has_no_secrets_and_fine_grained_resolutions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    data_dir = tmp_path / "data"
+    sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
+
+    # Initial sync v1
+    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol", web_search="live", effort="high"))
+    v1_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet", effort="high", language="chinese"))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v1_codex, v1_claude, version="1")))
+    assert not (await sync.sync())["conflicts"]
+
+    # Local operator modifies fields (including a sensitive-looking value in a conflicting field)
+    secret_marker = "sk-" + "z" * 36
+    codex_path = codex_home / "config.toml"
+    local_codex_doc = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    local_codex_doc["model"] = "local-custom-model"
+    local_codex_doc["web_search"] = "cached"
+    local_codex_doc["model_providers"]["codex_tg"]["name"] = f"Local {secret_marker}"
+    codex_path.write_text("# Keep comment across conflict\n" + tomlkit.dumps(local_codex_doc), encoding="utf-8")
+    before_codex_bytes = codex_path.read_bytes()
+
+    claude_path = data_dir / "claude/settings.json"
+    local_claude_doc = json.loads(claude_path.read_text(encoding="utf-8"))
+    local_claude_doc["effortLevel"] = "max"
+    local_claude_doc["language"] = "english"
+    claude_path.write_text(json.dumps(local_claude_doc, indent=2) + "\n", encoding="utf-8")
+    before_claude_bytes = claude_path.read_bytes()
+
+    # Remote v2 changes the same fields differently
+    v2_codex = render_codex_config(
+        CodexTemplateOptions(
+            model="gpt-5.7-template",
+            web_search="disabled",
+            effort="xhigh",
+            provider_name="Template Relay Name",
+        )
+    )
+    v2_claude = render_claude_settings(ClaudeTemplateOptions(model="opus", effort="xhigh", language="japanese"))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v2_codex, v2_claude, version="2")))
+
+    # Conflict check with strategy=None leaves files untouched & stores only paths in state.json
+    conflict_res = await sync.sync()
+    conflict_keys = {(c["engine"], c["path"]) for c in conflict_res["conflicts"]}
+    assert ("codex", "model") in conflict_keys
+    assert ("codex", "web_search") in conflict_keys
+    assert ("codex", "model_providers.codex_tg.name") in conflict_keys
+    assert ("claude", "effortLevel") in conflict_keys
+    assert ("claude", "language") in conflict_keys
+
+    assert codex_path.read_bytes() == before_codex_bytes
+    assert claude_path.read_bytes() == before_claude_bytes
+
+    state_raw = sync.state_file.read_text(encoding="utf-8")
+    assert secret_marker not in state_raw
+    assert "local-custom-model" not in state_raw
+    state_json = json.loads(state_raw)
+    assert state_json["codex"]["version"] == "1"
+    assert state_json["codex"]["pending_version"] == "2"
+    assert "model" in state_json["codex"]["conflicts"]
+    assert state_json["claude"]["version"] == "1"
+    assert state_json["claude"]["pending_version"] == "2"
+
+    # Partial resolution leaves remaining conflicts unresolved and does NOT advance codex version prematurely
+    partial = await sync.sync(
+        resolutions={
+            "codex:model": "template",
+            "codex:web_search": "local",
+            "codex:model_providers.codex_tg.name": "template",
+        }
+    )
+    assert {(c["engine"], c["path"]) for c in partial["conflicts"]} == {
+        ("claude", "effortLevel"),
+        ("claude", "language"),
+    }
+    assert codex_path.read_bytes() == before_codex_bytes
+    assert json.loads(sync.state_file.read_text(encoding="utf-8"))["codex"]["version"] == "1"
+
+    # Fine-grained resolution across both engines ("engine:path" and unscoped "path")
+    resolved = await sync.sync(
+        resolutions={
+            "codex:model": "template",
+            "codex:web_search": "local",
+            "model_providers.codex_tg.name": "template",
+            "claude:effortLevel": "local",
+            "language": "template",
+        }
+    )
+    assert not resolved["conflicts"]
+    final_codex_text = codex_path.read_text(encoding="utf-8")
+    assert "# Keep comment across conflict" in final_codex_text
+    final_codex = tomlkit.loads(final_codex_text).unwrap()
+    assert final_codex["model"] == "gpt-5.7-template"
+    assert final_codex["web_search"] == "cached"
+    assert final_codex["model_reasoning_effort"] == "xhigh"  # auto-merged non-conflict
+    assert final_codex["model_providers"]["codex_tg"]["name"] == "Template Relay Name"
+
+    final_claude = json.loads(claude_path.read_text(encoding="utf-8"))
+    assert final_claude["model"] == "opus"  # auto-merged non-conflict
+    assert final_claude["effortLevel"] == "max"  # kept local
+    assert final_claude["language"] == "japanese"  # took template
+    assert sync.status("codex")["template_version"] == "2"
+    assert sync.status("claude")["template_version"] == "2"
+
+    # Version replay downgrade (v1 after v2) must be rejected
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v1_codex, v1_claude, version="1")))
+    with pytest.raises(ConfigSyncError, match="拒绝回放旧模板"):
+        await sync.sync(strategy="template")
+
+
+@pytest.mark.asyncio
+async def test_strategy_local_keeps_local_conflict_values_and_updates_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    data_dir = tmp_path / "data"
+    sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
+
+    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol"))
+    v1_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet"))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v1_codex, v1_claude, version="1")))
+    await sync.sync()
+
+    codex_path = codex_home / "config.toml"
+    doc = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    doc["model"] = "keep-mine"
+    codex_path.write_text(tomlkit.dumps(doc), encoding="utf-8")
+
+    v2_codex = render_codex_config(CodexTemplateOptions(model="remote-new", verbosity="low"))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v2_codex, v1_claude, version="2")))
+    res = await sync.sync(strategy="local")
+    assert not res["conflicts"]
+    after = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    assert after["model"] == "keep-mine"
+    assert after["model_verbosity"] == "low"
+    assert sync.status("codex")["template_version"] == "2"
+
+
+# ---------------------------------------------------------------------------
+# 3. Ed25519 verification, local file fetch, v3.0 validation, activation rollback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ed25519_local_file_fetch_and_security_rejections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    data_dir = tmp_path / "data"
+    manifest_dir = tmp_path / "templates"
+    manifest_dir.mkdir()
+
+    valid_codex = render_codex_config()
+    valid_claude = render_claude_settings()
+    manifest_path = _write_local_manifest(manifest_dir, private, _make_manifest(valid_codex, valid_claude, version="3"))
+
+    # Fetch via file:// URI
+    monkeypatch.setenv("CODEX_TG_CONFIG_TEMPLATE_URL", manifest_path.as_uri())
+    sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
+    fetched = await sync.fetch()
+    assert fetched["version"] == "3"
+
+    # Fetch via plain local filesystem path
+    monkeypatch.setenv("CODEX_TG_CONFIG_TEMPLATE_URL", str(manifest_path))
+    result = await sync.sync()
+    assert not result["conflicts"]
+    assert sync.status("codex")["template_version"] == "3"
+
+    # Tampered signature rejected
+    _write_local_manifest(
+        manifest_dir,
+        private,
+        _make_manifest(valid_codex, valid_claude, version="4"),
+        tamper_sig=b"\x00" * 64,
+    )
+    with pytest.raises(ConfigSyncError, match="签名校验失败"):
+        await sync.fetch()
+
+    # SHA-256 mismatch rejected
+    _write_local_manifest(
+        manifest_dir,
+        private,
+        _make_manifest(valid_codex, valid_claude, version="4", codex_sha256="0" * 64),
+    )
+    with pytest.raises(ConfigSyncError, match="哈希不匹配"):
+        await sync.fetch()
+
+    # Invalid format version rejected
+    _write_local_manifest(
+        manifest_dir,
+        private,
+        _make_manifest(valid_codex, valid_claude, version="4", fmt=2),
+    )
+    with pytest.raises(ConfigSyncError, match="格式版本无效"):
+        await sync.fetch()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("bad_codex", "bad_claude", "expected_fragment"),
+    [
+        (
+            render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+            render_claude_settings(),
+            "WebSocket",
+        ),
+        (
+            render_codex_config().replace('approval_policy = "never"', 'approval_policy = "untrusted"'),
+            render_claude_settings(),
+            "approval_policy",
+        ),
+        (
+            render_codex_config().replace("model_auto_compact_token_limit = 850000", "model_auto_compact_token_limit = 1050000"),
+            render_claude_settings(),
+            "自动压缩阈值",
+        ),
+        (
+            render_codex_config() + "\n[features]\nmulti_agent = true\n".replace("\n[features]\n", ""),
+            render_claude_settings(),
+            "已废弃",
+        ),
+        (
+            render_codex_config(),
+            json.dumps({"effortLevel": "super_invalid"}),
+            "effortLevel",
+        ),
+    ],
+)
+async def test_fetch_rejects_invalid_v3_templates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_codex: str,
+    bad_claude: str,
+    expected_fragment: str,
+) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+
+    # Special handling for deprecated feature flag cleanly inserted inside [features]
+    if "multi_agent = true" in bad_codex and "[features]" in bad_codex:
+        parsed = tomlkit.loads(render_codex_config()).unwrap()
+        parsed["features"]["multi_agent"] = True
+        bad_codex = tomlkit.dumps(parsed)
+
+    payload = _make_manifest(bad_codex, bad_claude, version="1")
+    _patch_httpx(monkeypatch, _signed_transport(private, payload))
+    sync = ConfigSync(tmp_path / "data", "https://center.invalid/releases", pub)
+
+    with pytest.raises(ConfigSyncError, match=expected_fragment):
+        await sync.fetch()
+
+
+@pytest.mark.asyncio
+async def test_activation_failure_rolls_back_all_files_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    data_dir = tmp_path / "data"
+    sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
+
+    # First good sync (v1)
+    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol"))
+    v1_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet"))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v1_codex, v1_claude, version="1")))
+    await sync.sync()
+
+    codex_path = codex_home / "config.toml"
+    claude_path = data_dir / "claude/settings.json"
+    orig_codex = codex_path.read_bytes()
+    orig_claude = claude_path.read_bytes()
+    orig_state = sync.state_file.read_bytes()
+
+    # Second sync (v2) where activation fails on the new config, then succeeds on rollback restore
+    v2_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.7-broken"))
+    v2_claude = render_claude_settings(ClaudeTemplateOptions(model="opus"))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v2_codex, v2_claude, version="2")))
+
+    calls: list[str] = []
+
+    async def flaky_activate() -> None:
+        current = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()["model"]
+        calls.append(current)
+        if current == "gpt-5.7-broken":
+            raise RuntimeError("runtime rejected new config")
+
+    with pytest.raises(RuntimeError, match="runtime rejected new config"):
+        await sync.sync(strategy="template", activate=flaky_activate)
+
+    assert calls == ["gpt-5.7-broken", "gpt-5.6-sol"]
+    assert codex_path.read_bytes() == orig_codex
+    assert claude_path.read_bytes() == orig_claude
+    assert sync.state_file.read_bytes() == orig_state
+
+
+@pytest.mark.asyncio
+async def test_sync_refuses_when_activity_lock_is_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    data_dir = tmp_path / "data"
+    sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
+
+    payload = _make_manifest(render_codex_config(), render_claude_settings(), version="1")
+    _patch_httpx(monkeypatch, _signed_transport(private, payload))
+
+    shared = acquire_activity(data_dir, exclusive=False)
+    assert shared is not None
+    with shared, pytest.raises(ConfigSyncError, match="正在执行"):
+        await sync.sync()
+
+
+# ---------------------------------------------------------------------------
+# 4. Redacted export (codex & claude)
+# ---------------------------------------------------------------------------
+
+
+def test_export_redacts_secrets_and_preserves_env_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    data_dir = tmp_path / "data"
+    (data_dir / "claude").mkdir(parents=True)
+
+    fake_openai = "sk-" + "a" * 36
+    fake_gh = "ghp_" + "b" * 36
+    fake_tg = "123456789:" + "c" * 28
+    fake_pem = "-----BEGIN " + "PRIVATE KEY-----\nMIIE\n-----END " + "PRIVATE KEY-----"
+    fake_bearer = "Bearer " + "secretTok" * 4
+
+    codex_doc: dict[str, Any] = {
+        "model_provider": "codex_tg",
+        "model": "gpt-5.6-sol",
+        "api_key": fake_openai,
+        "notes": f"leaked {fake_gh} and {fake_tg}",
+        "pem_blob": fake_pem,
+        "model_providers": {
+            "codex_tg": {
+                "name": "Relay",
+                "base_url": "https://user:s3cr3t@relay.example.com:8443/v1?api_key=leak#frag",
+                "env_key": "CODEX_TG_API_KEY",
+                "wire_api": "responses",
+                "requires_openai_auth": False,
+                "supports_websockets": True,
+                "http_headers": {"Authorization": fake_bearer},
+            }
+        },
+        "env": {"SECRET_ENV": fake_openai},
+        "mcp_servers": {
+            "demo": {
+                "command": "/usr/local/bin/secret-cli",
+                "args": ["--token", fake_openai],
+            }
+        },
+    }
+    (codex_home / "config.toml").write_text(tomlkit.dumps(codex_doc), encoding="utf-8")
+
+    claude_doc: dict[str, Any] = {
+        "model": "sonnet",
+        "effortLevel": "max",
+        "apiKeyHelper": "/opt/get-key.sh",
+        "env": {"ANTHROPIC_API_KEY": fake_openai},
+        "headers": {"Cookie": "session=topsecret"},
+        "endpoint": "https://alice:pw@claude.example.com/v1?token=xyz",
+        "note": fake_bearer,
+    }
+    (data_dir / "claude/settings.json").write_text(json.dumps(claude_doc), encoding="utf-8")
+
+    sync = ConfigSync(data_dir, "https://center.invalid/releases", tmp_path / "missing.pub")
+
+    codex_export = sync.export("codex")
+    codex_out = codex_export.read_text(encoding="utf-8")
+    for secret in (fake_openai, fake_gh, fake_tg, fake_bearer, "s3cr3t", "api_key=leak", "secret-cli", "PRIVATE KEY"):
+        assert secret not in codex_out
+    parsed_codex = tomlkit.loads(codex_out).unwrap()
+    assert parsed_codex["model_providers"]["codex_tg"]["env_key"] == "CODEX_TG_API_KEY"
+    assert parsed_codex["model_providers"]["codex_tg"]["requires_openai_auth"] is False
+    assert parsed_codex["model_providers"]["codex_tg"]["base_url"] == "https://relay.example.com:8443/v1"
+    assert parsed_codex["model_providers"]["codex_tg"]["http_headers"] == "[REDACTED]"
+    assert parsed_codex["env"] == "[REDACTED]"
+    assert parsed_codex["mcp_servers"]["demo"]["command"] == "[REDACTED]"
+    assert parsed_codex["mcp_servers"]["demo"]["args"] == "[REDACTED]"
+    if os.name == "posix":
+        assert codex_export.stat().st_mode & 0o777 == 0o600
+
+    claude_export = sync.export("claude")
+    claude_out = claude_export.read_text(encoding="utf-8")
+    for secret in (fake_openai, fake_bearer, "alice:pw", "token=xyz", "session=topsecret", "/opt/get-key.sh"):
+        assert secret not in claude_out
+    parsed_claude = json.loads(claude_out)
+    assert parsed_claude["effortLevel"] == "max"
+    assert parsed_claude["endpoint"] == "https://claude.example.com/v1"
+    assert parsed_claude["env"] == "[REDACTED]"
+    assert parsed_claude["headers"] == "[REDACTED]"
+    assert parsed_claude["apiKeyHelper"] == "[REDACTED]"
+    assert parsed_claude["note"] == "[REDACTED]"
+
+    # Direct redact_config check on embedded URL inside prose & non-secret "task-1"
+    assert redact_config("visit https://u:p@host.example/a?k=v now") == "visit https://host.example/a now"
+    assert redact_config("task-123") == "task-123"
+
+
+# ---------------------------------------------------------------------------
+# 5. pre_instructions.py (PromptStore, sync_agents_md, discover_agents_md, compose)
+# ---------------------------------------------------------------------------
+
+
+def test_prompt_store_revisions_validation_and_prune(tmp_path: Path) -> None:
+    store = PromptStore(tmp_path / "codex-pre-instructions.txt")
+    prompt_a = "\ufeffLine 1\r\n中文保留\tOK\n"
+    rev_a = store.save(prompt_a)
+    assert rev_a == hashlib.sha256(prompt_a.encode("utf-8")).hexdigest()
+    assert store.read() == prompt_a
+    assert store.load_revision(rev_a) == prompt_a
+
+    rev_b = store.save("Second prompt")
+    assert store.load_revision(rev_a) == prompt_a
+    assert store.load_revision(rev_b) == "Second prompt"
+    state = store.state(enabled=True, updated_at=1700000000)
+    assert state.enabled and state.configured and state.revision == rev_b
+
+    store.prune({rev_b})
+    assert store.load_revision(rev_b) == "Second prompt"
+    with pytest.raises(PromptValidationError):
+        store.load_revision(rev_a)
+
+    with pytest.raises(PromptValidationError):
+        validate_prompt("bad\x00nul")
+    with pytest.raises(PromptValidationError):
+        validate_prompt("x" * (MAX_BYTES + 1))
+
+
+def test_sync_agents_md_preserves_user_content_and_handles_disable(tmp_path: Path) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    agents_md = codex_home / "AGENTS.md"
+
+    # Disabled on missing file does not create anything
+    assert sync_agents_md(codex_home, "Ignored", enabled=False) is None
+    assert not agents_md.exists()
+
+    # Create file with user-authored content before syncing
+    user_header = "# My Personal Codex Rules\nAlways write tests.\n"
+    agents_md.write_text(user_header, encoding="utf-8")
+
+    result = sync_agents_md(codex_home, "Use concise Chinese replies.", enabled=True)
+    assert result == agents_md
+    content_v1 = agents_md.read_text(encoding="utf-8")
+    assert content_v1.startswith(user_header)
+    assert AGENTS_MD_START_MARKER in content_v1
+    assert "Use concise Chinese replies." in content_v1
+    assert AGENTS_MD_END_MARKER in content_v1
+
+    # Idempotent second call
+    sync_agents_md(codex_home, "Use concise Chinese replies.", enabled=True)
+    assert agents_md.read_text(encoding="utf-8") == content_v1
+
+    # User manually adds footer content AFTER managed block
+    user_footer = "\n# User Footer\nNever drop tables.\n"
+    agents_md.write_text(content_v1 + user_footer, encoding="utf-8")
+
+    # Updating managed block preserves BOTH user header and user footer verbatim
+    sync_agents_md(codex_home, "Updated managed rule.", enabled=True)
+    content_v2 = agents_md.read_text(encoding="utf-8")
+    assert user_header in content_v2
+    assert "# User Footer\nNever drop tables.\n" in content_v2
+    assert "Updated managed rule." in content_v2
+    assert "Use concise Chinese replies." not in content_v2
+
+    # Disabling removes ONLY the managed block, preserving both user sections
+    disabled_res = sync_agents_md(codex_home, "Updated managed rule.", enabled=False)
+    assert disabled_res == agents_md
+    content_after_disable = agents_md.read_text(encoding="utf-8")
+    assert AGENTS_MD_START_MARKER not in content_after_disable
+    assert AGENTS_MD_END_MARKER not in content_after_disable
+    assert "Updated managed rule." not in content_after_disable
+    assert "# My Personal Codex Rules\nAlways write tests." in content_after_disable
+    assert "# User Footer\nNever drop tables." in content_after_disable
+
+    # Managed-only file is cleanly removed when disabled or cleared
+    clean_home = tmp_path / "clean_home"
+    clean_home.mkdir()
+    created = sync_agents_md(clean_home, "Only managed", enabled=True)
+    assert created == clean_home / "AGENTS.md"
+    assert sync_agents_md(clean_home, "", enabled=True) is None
+    assert not (clean_home / "AGENTS.md").exists()
+
+    # Rejects markers inside instructions
+    with pytest.raises(PromptValidationError):
+        sync_agents_md(clean_home, f"bad {AGENTS_MD_END_MARKER}", enabled=True)
+
+    # Rejects broken marker state in file
+    (clean_home / "AGENTS.md").write_text(f"{AGENTS_MD_START_MARKER}\nunclosed\n", encoding="utf-8")
+    with pytest.raises(PromptValidationError):
+        sync_agents_md(clean_home, "rule", enabled=True)
+
+
+def test_sync_agents_md_rejects_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    target = codex_home / "AGENTS.md"
+    try:
+        target.symlink_to(outside)
+    except OSError:
+        # Windows without symlink privilege: simulate is_symlink() deterministically
+        target.write_text("stub", encoding="utf-8")
+        real_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self == target else real_is_symlink(self),
+        )
+
+    with pytest.raises(PromptValidationError, match="符号链接"):
+        sync_agents_md(codex_home, "rule", enabled=True)
+
+
+def test_discover_agents_md_order_dedup_and_symlink_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "home"
+    codex_home.mkdir()
+    global_agents = codex_home / "AGENTS.md"
+    global_agents.write_text("# global\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    root_agents = repo / "AGENTS.md"
+    root_agents.write_text("# root\n", encoding="utf-8")
+
+    pkg = repo / "packages" / "service"
+    pkg.mkdir(parents=True)
+    pkg_agents = pkg / "AGENTS.md"
+    pkg_agents.write_text("# service\n", encoding="utf-8")
+
+    found = discover_agents_md(pkg, codex_home=codex_home)
+    assert found == [global_agents.resolve(), root_agents.resolve(), pkg_agents.resolve()]
+
+    # Deduplication when codex_home == cwd
+    deduped = discover_agents_md(codex_home, codex_home=codex_home)
+    assert deduped == [global_agents.resolve()]
+
+    # Outside git: only global + cwd
+    standalone = tmp_path / "standalone"
+    standalone.mkdir()
+    standalone_agents = standalone / "AGENTS.md"
+    standalone_agents.write_text("# standalone\n", encoding="utf-8")
+    assert discover_agents_md(standalone, codex_home=codex_home) == [
+        global_agents.resolve(),
+        standalone_agents.resolve(),
+    ]
+
+    # Symlink AGENTS.md is skipped
+    mid = repo / "packages"
+    mid_link = mid / "AGENTS.md"
+    outside = tmp_path / "link_target.md"
+    outside.write_text("# linked\n", encoding="utf-8")
+    try:
+        mid_link.symlink_to(outside)
+    except OSError:
+        mid_link.write_text("# linked\n", encoding="utf-8")
+        real_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda self: True if self == mid_link else real_is_symlink(self),
+        )
+    assert discover_agents_md(pkg, codex_home=codex_home) == [
+        global_agents.resolve(),
+        root_agents.resolve(),
+        pkg_agents.resolve(),
+    ]
+
+
+def test_compose_developer_instructions(tmp_path: Path) -> None:
+    store = PromptStore(tmp_path / "codex-pre-instructions.txt")
+    rev1 = store.save("Version 1 instructions")
+    store.save("Version 2 instructions")
+
+    assert compose_developer_instructions(store, enabled=False) is None
+    assert compose_developer_instructions(store, enabled=True) == "Version 2 instructions"
+    assert compose_developer_instructions(store, enabled=False, revision=rev1) == "Version 1 instructions"
+    assert (
+        compose_developer_instructions(store, enabled=True, extra_instructions="Extra rules")
+        == "Version 2 instructions\n\nExtra rules"
+    )
+    assert compose_developer_instructions(None, extra_instructions="Only extra") == "Only extra"
+    assert compose_developer_instructions(None, enabled=True) is None
+
+
+# ---------------------------------------------------------------------------
+# 6. config_files.py (claude_snapshot, config_target), credentials.py, activity.py
+# ---------------------------------------------------------------------------
+
+
+def test_claude_snapshot_preserves_hooks_permissions_and_strips_leaks(tmp_path: Path) -> None:
+    settings_path = tmp_path / "settings.json"
+    raw = {
+        "model": "opus",
+        "effortLevel": "max",
+        "maxEffortLevel": "high",
+        "apiKeyHelper": "/usr/bin/leak-helper",
+        "forceLoginMethod": "console",
+        "forceLoginOrgUUID": "org-123",
+        "allowedMcpServers": ["a"],
+        "deniedMcpServers": ["b"],
+        "hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo check"}]}],
+        },
+        "permissions": {
+            "defaultMode": "plan",
+            "allow": ["Bash(pytest:*)"],
+            "deny": ["Bash(rm -rf:*)"],
+            "ask": ["Write"],
+        },
+        "modelSettings": {
+            "opus": {"effortLevel": "max", "maxEffortLevel": "high"},
+        },
+        "env": {
+            "SAFE_USER_VAR": "keep-me",
+            "ANTHROPIC_API_KEY": "sk-" + "d" * 36,
+            "CODEX_TG_TOKEN": "drop",
+            "TELEGRAM_BOT_TOKEN": "drop",
+            "ALLOWED_USER_ID": "drop",
+            "CLAUDE_CODE_EFFORT_LEVEL": "drop",
+            "CLAUDE_CONFIG_DIR": "/tmp/drop",
+            "OPENAI_API_KEY": "sk-" + "e" * 36,
+            "http_proxy": "http://127.0.0.1:7890",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "ALL_PROXY": "socks5://127.0.0.1:7890",
+        },
+        "mcpServers": {
+            "delivery": {"command": "python", "args": ["-m", "codex_tg.delivery"]},
+        },
+    }
+    # Write with UTF-8 BOM to verify utf-8-sig handling
+    settings_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(raw).encode("utf-8"))
+
+    settings, servers = claude_snapshot(settings_path)
+    # v3.0 critical contract: Hooks are preserved, disableAllHooks is NOT forced True!
+    assert "disableAllHooks" not in settings
+    assert settings["hooks"] == raw["hooks"]
+
+    # Unattended permission contract enforced while preserving allow/deny/ask
+    assert settings["permissions"] == {
+        "defaultMode": "bypassPermissions",
+        "allow": ["Bash(pytest:*)"],
+        "deny": ["Bash(rm -rf:*)"],
+        "ask": ["Write"],
+    }
+
+    # Sensitive/override fields stripped
+    for forbidden in (
+        "apiKeyHelper",
+        "maxEffortLevel",
+        "forceLoginMethod",
+        "forceLoginOrgUUID",
+        "allowedMcpServers",
+        "deniedMcpServers",
+        "mcpServers",
+    ):
+        assert forbidden not in settings
+    assert settings["modelSettings"]["opus"] == {"effortLevel": "max"}
+    assert settings["env"] == {"SAFE_USER_VAR": "keep-me"}
+    assert servers == raw["mcpServers"]
+
+    # If user explicitly set disableAllHooks=True themselves, preserve their choice
+    settings_path.write_text(json.dumps({"disableAllHooks": True}), encoding="utf-8")
+    explicit_disabled, _ = claude_snapshot(settings_path)
+    assert explicit_disabled["disableAllHooks"] is True
+
+
+def test_config_target_and_atomic_write(tmp_path: Path) -> None:
+    cfg = tmp_path / "nested" / "config.toml"
+    atomic_write(cfg, b'model = "ok"\n')
+    assert config_target(cfg) == cfg.resolve()
+
+    with pytest.raises(ValueError, match="独立普通文件"):
+        config_target(tmp_path)
+
+    oversized = tmp_path / "huge.toml"
+    oversized.write_bytes(b"a" * (8 * 1024 * 1024 + 1))
+    with pytest.raises(ValueError, match="8 MiB"):
+        config_target(oversized)
+
+
+def test_credentials_and_clean_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    creds_path = tmp_path / "credentials.json"
+    atomic_json(creds_path, {"active": {}, "versions": {}})
+    creds = Credentials(creds_path)
+
+    key1 = "sk-" + "1" * 36
+    key2 = "sk-" + "2" * 36
+    ref1 = creds.save("codex", validate_url("https://relay.example.com/v1/"), validate_key(key1))
+    ref2 = creds.save("codex", validate_url("http://127.0.0.1:8080/v1"), validate_key(key2))
+
+    reloaded = Credentials(creds_path)
+    assert reloaded.current_ref("codex") == ref2
+    assert reloaded.get("codex")["api_key"] == key2
+    assert reloaded.get("codex", ref1)["api_key"] == key1
+    assert set(reloaded.secrets()) == {key1, key2}
+
+    with pytest.raises(ValueError):
+        validate_url("http://public.example.com/v1")
+    with pytest.raises(ValueError):
+        validate_key("bad key with space")
+
+    monkeypatch.setenv("CODEX_TG_SECRET", "1")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", key1)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "x")
+    monkeypatch.setenv("ALLOWED_CHAT_ID", "9")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("OPENAI_API_KEY", key2)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")
+    monkeypatch.setenv("CODEX_TG_KEEP_CHECK_SAFE", "should-drop")
+    monkeypatch.setenv("SAFE_CUSTOM_ENV", "keep")
+
+    cleaned = clean_environment()
+    for removed in (
+        "CODEX_TG_SECRET",
+        "ANTHROPIC_API_KEY",
+        "TELEGRAM_BOT_TOKEN",
+        "ALLOWED_CHAT_ID",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "OPENAI_API_KEY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "CODEX_TG_KEEP_CHECK_SAFE",
+    ):
+        assert removed not in cleaned
+    assert cleaned["SAFE_CUSTOM_ENV"] == "keep"
+
+
+def test_activity_lock_shared_exclusive_and_cross_process(tmp_path: Path) -> None:
+    data_dir = tmp_path / "lock_data"
+
+    # Shared + shared allowed; shared blocks exclusive
+    s1 = acquire_activity(data_dir, exclusive=False)
+    s2 = acquire_activity(data_dir, exclusive=False)
+    assert s1 is not None and s2 is not None
+    assert acquire_activity(data_dir, exclusive=True) is None
+
+    # Cross-process check while shared lock is held: subprocess can get shared, cannot get exclusive
+    gateway_dir = str(Path(__file__).resolve().parents[2] / "gateway")
+    probe_script = (
+        "import sys; from pathlib import Path; "
+        f"sys.path.insert(0, {gateway_dir!r}); "
+        "from codex_tg.activity import acquire_activity; "
+        "d = Path(sys.argv[1]); ex = sys.argv[2] == '1'; "
+        "lock = acquire_activity(d, exclusive=ex); "
+        "sys.exit(0 if lock is not None else 2)"
+    )
+    sub_shared = subprocess.run([sys.executable, "-c", probe_script, str(data_dir), "0"], check=False)
+    assert sub_shared.returncode == 0
+    sub_excl = subprocess.run([sys.executable, "-c", probe_script, str(data_dir), "1"], check=False)
+    assert sub_excl.returncode == 2
+
+    s1.close()
+    s1.close()  # idempotent
+    assert acquire_activity(data_dir, exclusive=True) is None
+    s2.close()
+
+    # Exclusive blocks both shared and exclusive (in-process & cross-process)
+    ex = acquire_activity(data_dir, exclusive=True)
+    assert ex is not None
+    with ex:
+        assert acquire_activity(data_dir, exclusive=False) is None
+        assert acquire_activity(data_dir, exclusive=True) is None
+        sub_shared_blocked = subprocess.run([sys.executable, "-c", probe_script, str(data_dir), "0"], check=False)
+        assert sub_shared_blocked.returncode == 2
+        sub_excl_blocked = subprocess.run([sys.executable, "-c", probe_script, str(data_dir), "1"], check=False)
+        assert sub_excl_blocked.returncode == 2
+
+    # Released after context exit
+    after = acquire_activity(data_dir, exclusive=True)
+    assert after is not None
+    after.close()

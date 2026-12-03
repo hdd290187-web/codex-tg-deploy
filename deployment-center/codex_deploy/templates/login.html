@@ -3,18 +3,29 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Codex TG 部署中心</title>
+  <title>Codex TG 部署中心 · 登录</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='18' font-weight='700' fill='%23ffffff'%3EC%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="{{ prefix }}/static/app.css">
 </head>
 <body class="auth-page">
   <main class="auth-shell">
-    <header class="brand"><span class="brand-mark">C</span><div><h1>Codex TG 部署中心</h1><p>管理员登录</p></div></header>
-    {% if insecure %}<div class="warning">当前未启用 HTTPS，建议仅在可信网络使用。</div>{% endif %}
+    <header class="brand">
+      <span class="brand-mark">C</span>
+      <div class="brand-meta">
+        <h1>Codex TG 部署中心</h1>
+        <p>v3.0 运维控制台 · 管理员登录</p>
+      </div>
+    </header>
+    {% if insecure %}
+    <div class="warning-banner">当前未启用 HTTPS，建议仅在受信任内网或本地调试环境使用。</div>
+    {% endif %}
     <form id="login-form" class="login-form">
-      <label for="password">访问密码</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      <label for="password">
+        管理员访问密码
+        <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入访问密码" required autofocus>
+      </label>
       <p id="login-error" class="error" role="alert"></p>
-      <button type="submit">登录</button>
+      <button id="login-submit" type="submit">登录控制台</button>
     </form>
   </main>
   <script src="{{ prefix }}/static/login.js" defer></script>

@@ -1,0 +1,35 @@
+[Unit]
+Description=Codex TG Deployment Center Upstream Component Sync & Signing Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=codex-deploy
+WorkingDirectory=/opt/codex-deploy
+EnvironmentFile=-/etc/codex-deploy.env
+Environment=PYTHONPATH=/opt/codex-deploy/deployment-center:/opt/codex-deploy/gateway:/opt/codex-deploy/release-tools
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/codex-deploy/.venv/bin/python /opt/codex-deploy/release-tools/component_sync_cli.py sync
+TimeoutStartSec=600
+UMask=0007
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadOnlyPaths=/opt/codex-deploy/keys/release-private.pem /opt/codex-deploy/keys/release-public.pem
+ReadWritePaths=/opt/codex-deploy/data /opt/codex-deploy/releases /var/log/codex-deploy
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+StandardOutput=append:/var/log/codex-deploy/component-sync.log
+StandardError=append:/var/log/codex-deploy/component-sync.log
+
+[Install]
+WantedBy=multi-user.target

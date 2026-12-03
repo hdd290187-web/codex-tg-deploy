@@ -1,17 +1,27 @@
+"""Runtime configuration for Codex TG Deployment Center."""
 from __future__ import annotations
 
 import base64
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 
-PREFIX = "/codex-deploy"
-MODEL_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
-PLAN_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+PREFIX: Final[str] = "/codex-deploy"
+MODEL_EFFORTS: Final[tuple[str, ...]] = ("minimal", "low", "medium", "high", "xhigh", "max")
+PLAN_EFFORTS: Final[tuple[str, ...]] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+CLAUDE_EFFORTS: Final[tuple[str, ...]] = ("low", "medium", "high", "xhigh", "max")
 
 
 @dataclass(frozen=True, slots=True)
 class Settings:
+    """Immutable settings for the web deployment center process.
+
+    Note: By design, the web process NEVER holds ``release-private.pem``.
+    Release and component manifest signing is delegated to the isolated
+    ``codex-deploy-component-sync.service`` / ``release-tools`` workers.
+    """
+
     password_hash: str
     master_key: bytes
     token_pepper: bytes
@@ -24,8 +34,21 @@ class Settings:
     deployment_seconds: int = 10 * 60
     install_session_seconds: int = 30 * 60
     secure_cookie: bool = True
-    config_signing_private_key_path: Path = Path('/opt/codex-deploy/keys/config-template-private.pem')
-    config_public_key_path: Path = Path('/opt/codex-deploy/keys/config-template-public.pem')
+    config_signing_private_key_path: Path = Path("/opt/codex-deploy/keys/config-template-private.pem")
+    config_public_key_path: Path = Path("/opt/codex-deploy/keys/config-template-public.pem")
+    component_trigger_path: Path | None = None
+
+    @property
+    def trigger_path(self) -> Path:
+        """File touched by the web process to wake the privileged sync unit."""
+        if self.component_trigger_path is not None:
+            return self.component_trigger_path
+        return self.database_path.parent / "component-sync.trigger"
+
+    @property
+    def component_history_dir(self) -> Path:
+        """Directory holding archived signed ``components-<id>.json(.sig)`` files."""
+        return self.release_dir / "history"
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -48,12 +71,17 @@ class Settings:
         base_url = required["PUBLIC_BASE_URL"].rstrip("/")
         if not base_url.startswith(("https://", "http://")):
             raise RuntimeError("PUBLIC_BASE_URL must be an absolute HTTP(S) URL")
+
+        database_path = Path(os.getenv("CODEX_DEPLOY_DATABASE", "/opt/codex-deploy/data/deploy.db"))
+        trigger_raw = os.getenv("CODEX_DEPLOY_TRIGGER_FILE", "").strip()
+        trigger_path = Path(trigger_raw) if trigger_raw else (database_path.parent / "component-sync.trigger")
+
         return cls(
             password_hash=required["CODEX_DEPLOY_PASSWORD_HASH"],
             master_key=master_key,
             token_pepper=pepper,
             public_base_url=base_url,
-            database_path=Path(os.getenv("CODEX_DEPLOY_DATABASE", "/opt/codex-deploy/data/deploy.db")),
+            database_path=database_path,
             release_dir=Path(os.getenv("CODEX_DEPLOY_RELEASES", "/opt/codex-deploy/releases")),
             installer_template=Path(
                 os.getenv("CODEX_DEPLOY_INSTALLER", "/opt/codex-deploy/installer/install.sh")
@@ -62,6 +90,17 @@ class Settings:
                 os.getenv("CODEX_DEPLOY_PUBLIC_KEY", "/opt/codex-deploy/keys/release-public.pem")
             ),
             secure_cookie=base_url.startswith("https://"),
-            config_signing_private_key_path=Path(os.getenv('CODEX_DEPLOY_CONFIG_PRIVATE_KEY', '/opt/codex-deploy/keys/config-template-private.pem')),
-            config_public_key_path=Path(os.getenv('CODEX_DEPLOY_CONFIG_PUBLIC_KEY', '/opt/codex-deploy/keys/config-template-public.pem')),
+            config_signing_private_key_path=Path(
+                os.getenv(
+                    "CODEX_DEPLOY_CONFIG_PRIVATE_KEY",
+                    "/opt/codex-deploy/keys/config-template-private.pem",
+                )
+            ),
+            config_public_key_path=Path(
+                os.getenv(
+                    "CODEX_DEPLOY_CONFIG_PUBLIC_KEY",
+                    "/opt/codex-deploy/keys/config-template-public.pem",
+                )
+            ),
+            component_trigger_path=trigger_path,
         )

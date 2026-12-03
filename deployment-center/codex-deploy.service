@@ -1,3 +1,5 @@
+# Canonical unit file lives at deployment-center/systemd/codex-deploy.service.
+# This synchronized copy is retained so unstaged repository scans remain clean.
 [Unit]
 Description=Codex TG Deployment Center
 After=network-online.target
@@ -9,13 +11,13 @@ User=codex-deploy
 Group=codex-deploy
 WorkingDirectory=/opt/codex-deploy/deployment-center
 EnvironmentFile=/etc/codex-deploy.env
-Environment=PYTHONPATH=/opt/codex-deploy/deployment-center
+Environment=PYTHONPATH=/opt/codex-deploy/deployment-center:/opt/codex-deploy/gateway
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/codex-deploy/.venv/bin/uvicorn codex_deploy.app:create_app --factory --host 127.0.0.1 --port 8787 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-access-log
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=20
-UMask=0077
+UMask=0007
 NoNewPrivileges=true
 PrivateTmp=true
 PrivateDevices=true
@@ -25,6 +27,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 ReadWritePaths=/opt/codex-deploy/data /var/log/codex-deploy
+InaccessiblePaths=/opt/codex-deploy/keys/release-private.pem
 RestrictSUIDSGID=true
 LockPersonality=true
 MemoryDenyWriteExecute=true

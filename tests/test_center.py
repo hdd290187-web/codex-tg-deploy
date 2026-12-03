@@ -281,11 +281,22 @@ def test_invalid_effort_and_base_url_are_rejected(client: TestClient) -> None:
             "base_url": "https://user:pass@example.com/v1?leak=yes",
             "api_key": "secret-key",
             "model": "good-model",
-            "reasoning_effort": "max",
+            "reasoning_effort": "ultra-invalid",
         },
         headers={"X-CSRF-Token": csrf},
     )
     assert response.status_code == 422
+    invalid_effort_only = client.post(
+        "/codex-deploy/api/deployments",
+        json={
+            "base_url": "https://relay.example/v1",
+            "api_key": "secret-key",
+            "model": "good-model",
+            "reasoning_effort": "ultra-invalid",
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert invalid_effort_only.status_code == 422
 
 
 def test_token_hash_is_keyed() -> None:

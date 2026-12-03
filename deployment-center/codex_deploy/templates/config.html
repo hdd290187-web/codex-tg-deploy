@@ -1,9 +1,131 @@
 <!doctype html>
 <html lang="zh-CN" data-prefix="{{ prefix }}">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="csrf-token" content="{{ csrf }}"><title>Agent 配置管理</title><link rel="stylesheet" href="{{ prefix }}/static/app.css"></head>
-<body class="config-page"><header class="topbar"><div class="topbar-inner"><div class="brand"><span class="brand-mark">C</span><div><h1>Gateway 总配置</h1><p>Codex TG Deployment Center · Agent defaults</p></div></div><div class="header-actions"><a class="header-nav-link" href="{{ prefix }}/">← 返回部署中心</a><span class="secure-badge">签名模板</span></div></div></header>
-<main class="shell config-shell"><section class="config-hero"><div><p class="eyebrow">AGENT CONFIGURATION</p><h2>新 VPS 使用的默认配置</h2><p>这里保存的是 Deployment Center 的总配置模板。保存后，之后生成的 Installer 会带上最新模板；已有 VPS 通过 Telegram <code>/syncconfig</code> 安全合并。</p></div><div class="hero-stat"><span>当前策略</span><strong>三方合并</strong><small>保留 VPS 本地无冲突修改</small></div></section>
-<div class="config-grid"><section class="config-card"><div class="config-card-head"><div><span class="card-kicker">CODEX ENGINE</span><h2>Codex <code>config.toml</code></h2><p>模型、Provider、MCP、权限和其他 Codex 官方配置。</p></div><span id="codex-version" class="version-pill">读取中</span></div><textarea id="codex" class="code-editor" spellcheck="false" aria-label="Codex config.toml"></textarea><div class="editor-foot"><span>当前编辑的是模板；API Key、Token 和环境变量不会保存到这里。</span><span id="codex-valid" class="valid-state"></span></div><div class="editor-actions"><button id="save-codex" type="button">保存为新版本</button><select id="codex-history" aria-label="Codex 历史版本"></select><button id="rollback-codex" class="button-secondary" type="button">回滚</button></div><pre id="codex-diff" class="diff-box"></pre></section>
-<section class="config-card"><div class="config-card-head"><div><span class="card-kicker">CLAUDE CODE ENGINE</span><h2>Claude <code>settings.json</code></h2><p>模型设置、MCP、插件和其他 Claude Code 配置。</p></div><span id="claude-version" class="version-pill">读取中</span></div><textarea id="claude" class="code-editor" spellcheck="false" aria-label="Claude settings.json"></textarea><div class="editor-foot"><span>模板不包含 API Key、Token 或私有凭据。</span><span id="claude-valid" class="valid-state"></span></div><div class="editor-actions"><button id="save-claude" type="button">保存为新版本</button><select id="claude-history" aria-label="Claude 历史版本"></select><button id="rollback-claude" class="button-secondary" type="button">回滚</button></div><pre id="claude-diff" class="diff-box"></pre></section></div>
-<div id="config-error" class="config-toast" role="alert"></div><section class="config-help"><strong>配置生效方式</strong><span>新部署：Installer 使用当前模板。</span><span>已有 VPS：执行 <code>/configstatus</code> 查看，再执行 <code>/syncconfig</code>。</span><span>冲突：Telegram 中选择保留本地或采用模板。</span></section></main><script src="{{ prefix }}/static/config.js" defer></script></body></html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>配置模板管理 · Codex TG 部署中心</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='18' font-weight='700' fill='%23ffffff'%3EC%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ prefix }}/static/app.css">
+</head>
+<body class="config-page">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark">C</span>
+        <div class="brand-meta">
+          <h1>配置模板管理</h1>
+          <p>Codex TG Deployment Center · v3.0 签名配置基线</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <a class="header-nav-link" href="{{ prefix }}/">← 部署中心</a>
+        <span class="pill pill-success secure-badge-desktop">Ed25519 签名模板</span>
+        <button id="logout" class="button-quiet" type="button">退出</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell config-shell">
+    {% if insecure %}
+    <div class="warning-banner">当前未启用 HTTPS，建议仅在受信任内网或本地调试环境使用。</div>
+    {% endif %}
+
+    <section class="config-banner" aria-label="配置模板概览">
+      <div class="config-banner-copy">
+        <p class="eyebrow">SIGNED CONFIG TEMPLATES</p>
+        <h2>双引擎权威配置模板</h2>
+        <p>每次保存或回滚都会按 v3.0 规则校验并原子刷新 Ed25519 签名快照。新 VPS 安装自动应用当前模板；已有 VPS 在 Telegram 中执行 <code>/syncconfig</code> 进行三方安全合并。</p>
+      </div>
+      <div class="banner-stat">
+        <span>签名清单版本</span>
+        <strong id="manifest-version" class="mono">读取中…</strong>
+        <small>三方合并 · 保留本地无冲突修改</small>
+      </div>
+    </section>
+
+    <div class="config-grid">
+      <section class="config-card" aria-label="Codex 配置模板">
+        <div class="config-card-head">
+          <div>
+            <span class="card-kicker">CODEX 0.173.0+</span>
+            <h2>Codex <code>config.toml</code></h2>
+            <p>模型、Provider（WebSocket 必开）、Features 与多代理设置。</p>
+          </div>
+          <span id="codex-version" class="pill pill-success mono">读取中</span>
+        </div>
+
+        <textarea id="codex" class="code-editor" spellcheck="false" aria-label="Codex config.toml"></textarea>
+
+        <div class="editor-foot">
+          <span>禁止写入 API Key、Token 或私钥等凭据字段。</span>
+          <span id="codex-valid" class="pill pill-slate valid-state">待校验</span>
+        </div>
+        <ul id="codex-valid-errors" class="validation-errors hidden" role="alert"></ul>
+
+        <div class="editor-actions">
+          <button id="save-codex" type="button">保存为新版本</button>
+          <select id="codex-history" aria-label="Codex 历史版本"></select>
+          <button id="rollback-codex" class="button-secondary" type="button">回滚</button>
+        </div>
+
+        <div id="codex-rollback-confirm" class="inline-confirm hidden" role="region" aria-label="Codex 回滚确认">
+          <p id="codex-rollback-confirm-text" class="inline-confirm-text"></p>
+          <div class="inline-confirm-actions">
+            <button id="codex-rollback-confirm-btn" class="button-danger" type="button">确认回滚</button>
+            <button id="codex-rollback-cancel-btn" class="button-quiet" type="button">取消</button>
+          </div>
+        </div>
+
+        <pre id="codex-diff" class="diff-box" aria-label="Codex 配置差异预览"></pre>
+      </section>
+
+      <section class="config-card" aria-label="Claude 配置模板">
+        <div class="config-card-head">
+          <div>
+            <span class="card-kicker">CLAUDE CODE 2.1.332+</span>
+            <h2>Claude <code>settings.json</code></h2>
+            <p>模型、5 档 Effort、权限模式、MCP 与行为开关。</p>
+          </div>
+          <span id="claude-version" class="pill pill-success mono">读取中</span>
+        </div>
+
+        <textarea id="claude" class="code-editor" spellcheck="false" aria-label="Claude settings.json"></textarea>
+
+        <div class="editor-foot">
+          <span>禁止写入 API Key、Token 或私钥等凭据字段。</span>
+          <span id="claude-valid" class="pill pill-slate valid-state">待校验</span>
+        </div>
+        <ul id="claude-valid-errors" class="validation-errors hidden" role="alert"></ul>
+
+        <div class="editor-actions">
+          <button id="save-claude" type="button">保存为新版本</button>
+          <select id="claude-history" aria-label="Claude 历史版本"></select>
+          <button id="rollback-claude" class="button-secondary" type="button">回滚</button>
+        </div>
+
+        <div id="claude-rollback-confirm" class="inline-confirm hidden" role="region" aria-label="Claude 回滚确认">
+          <p id="claude-rollback-confirm-text" class="inline-confirm-text"></p>
+          <div class="inline-confirm-actions">
+            <button id="claude-rollback-confirm-btn" class="button-danger" type="button">确认回滚</button>
+            <button id="claude-rollback-cancel-btn" class="button-quiet" type="button">取消</button>
+          </div>
+        </div>
+
+        <pre id="claude-diff" class="diff-box" aria-label="Claude 配置差异预览"></pre>
+      </section>
+    </div>
+
+    <div id="config-error" class="config-toast" role="alert" aria-live="polite"></div>
+
+    <section class="config-help" aria-label="同步说明">
+      <strong>同步与生效方式</strong>
+      <span>新部署：Installer 自动应用当前签名配置模板。</span>
+      <span>已有 VPS：在 Telegram 中执行 <code>/syncconfig</code> 触发三方安全合并与冲突处理。</span>
+      <span>迁移留存：v2.4.1 旧模板仅保留用于差异对比，按 v3.0 校验修正后方可保存。</span>
+    </section>
+  </main>
+
+  <script src="{{ prefix }}/static/config.js" defer></script>
+</body>
+</html>

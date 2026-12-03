@@ -1,3 +1,4 @@
+"""Cryptographic, password hashing, redaction, and atomic file primitives."""
 from __future__ import annotations
 
 import base64
@@ -7,10 +8,15 @@ import json
 import os
 import re
 import secrets
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 PASSWORD_HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4)
@@ -24,6 +30,21 @@ def token_hash(token: str, pepper: bytes) -> str:
     return hmac.new(pepper, token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def derive_csrf_token(session_id_hash: str, pepper: bytes) -> str:
+    """Derive a stable per-session CSRF token keyed by server pepper.
+
+    Because the token is deterministically derived from the session ID hash and
+    the secret server pepper, multiple concurrent tabs in the same browser
+    session share the same valid CSRF token without mutating SQLite on GET.
+    """
+    digest = hmac.new(
+        pepper,
+        b"csrf:v1:" + session_id_hash.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
 def verify_password(password_hash: str, password: str) -> bool:
     try:
         return PASSWORD_HASHER.verify(password_hash, password)
@@ -32,6 +53,8 @@ def verify_password(password_hash: str, password: str) -> bool:
 
 
 class SecretBox:
+    """AES-256-GCM authenticated encryption box with explicit AAD purpose."""
+
     def __init__(self, key: bytes) -> None:
         self._aes = AESGCM(key)
 
@@ -55,8 +78,67 @@ def redact(text: str, *secrets_to_hide: str) -> str:
     for secret in secrets_to_hide:
         if secret and len(secret) >= 6:
             result = result.replace(secret, "[REDACTED]")
+    result = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", result)
     result = re.sub(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~-]+", r"\1[REDACTED]", result)
     result = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~-]{12,}", r"\1[REDACTED]", result)
     result = re.sub(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]", result)
     result = re.sub(r"\bsk-[A-Za-z0-9._-]{12,}\b", "[REDACTED_API_KEY]", result)
     return result
+
+
+def load_ed25519_public_key(path: Path) -> Ed25519PublicKey:
+    key = serialization.load_pem_public_key(path.read_bytes())
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError(f"{path} is not an Ed25519 public key")
+    return key
+
+
+def load_ed25519_private_key(path: Path) -> Ed25519PrivateKey:
+    key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError(f"{path} is not an Ed25519 private key")
+    return key
+
+
+def public_key_pem(path: Path) -> str:
+    key = load_ed25519_public_key(path)
+    return key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+
+
+def verify_ed25519_signature(public_key_path: Path, payload: bytes, signature: bytes) -> bool:
+    if len(signature) != 64:
+        return False
+    try:
+        key = load_ed25519_public_key(public_key_path)
+        key.verify(signature, payload)
+        return True
+    except (OSError, ValueError, InvalidSignature):
+        return False
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
+    """Atomically write bytes to ``path`` safely across POSIX and Windows."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise

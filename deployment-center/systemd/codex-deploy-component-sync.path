@@ -1,0 +1,9 @@
+[Unit]
+Description=Trigger immediate component sync or rollback when Deployment Center writes trigger file
+
+[Path]
+PathModified=/opt/codex-deploy/data/component-sync.trigger
+Unit=codex-deploy-component-sync.service
+
+[Install]
+WantedBy=multi-user.target

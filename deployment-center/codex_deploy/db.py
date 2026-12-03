@@ -1,13 +1,17 @@
+"""SQLite (WAL) persistence layer with explicit versioned schema migrations."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
-SCHEMA = """
+CORE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     id_hash TEXT PRIMARY KEY,
     csrf_hash TEXT NOT NULL,
@@ -50,92 +54,362 @@ CREATE TABLE IF NOT EXISTS deployments (
 );
 CREATE INDEX IF NOT EXISTS idx_deployments_created ON deployments(created_at DESC);
 CREATE TABLE IF NOT EXISTS config_templates (
-    engine TEXT NOT NULL, version INTEGER NOT NULL, content TEXT NOT NULL,
-    sha256 TEXT NOT NULL, created_at INTEGER NOT NULL,
+    engine TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    schema_era TEXT NOT NULL DEFAULT 'v3.0',
+    note TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(engine, version)
 );
+CREATE TABLE IF NOT EXISTS config_template_legacy_archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    engine TEXT NOT NULL,
+    original_version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    archived_at INTEGER NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_config_legacy_engine
+    ON config_template_legacy_archive(engine, original_version DESC);
+CREATE TABLE IF NOT EXISTS config_template_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    version TEXT NOT NULL,
+    codex_version INTEGER NOT NULL,
+    claude_version INTEGER NOT NULL,
+    manifest_json TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    signature_b64 TEXT NOT NULL,
+    envelope_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS component_releases (
+    id TEXT PRIMARY KEY,
+    codex_version TEXT NOT NULL,
+    codex_cli_version TEXT NOT NULL,
+    claude_version TEXT NOT NULL,
+    manifest_json TEXT NOT NULL,
+    manifest_sha256 TEXT NOT NULL,
+    signature_b64 TEXT NOT NULL,
+    archive_path TEXT NOT NULL,
+    status TEXT NOT NULL,
+    source TEXT NOT NULL,
+    verification_summary TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    activated_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_component_releases_created
+    ON component_releases(created_at DESC);
+CREATE TABLE IF NOT EXISTS component_sync_jobs (
+    id TEXT PRIMARY KEY,
+    action TEXT NOT NULL,
+    target_release_id TEXT,
+    requested_by TEXT NOT NULL,
+    status TEXT NOT NULL,
+    candidate_codex_version TEXT,
+    candidate_claude_version TEXT,
+    published_release_id TEXT,
+    error_summary TEXT,
+    log_summary TEXT NOT NULL DEFAULT '',
+    checks_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    completed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_component_sync_jobs_created
+    ON component_sync_jobs(created_at DESC);
 """
 
 
+def _import_config_defaults() -> Any:
+    try:
+        from codex_tg import config_defaults
+    except ModuleNotFoundError:
+        gateway_dir = str(Path(__file__).resolve().parents[2] / "gateway")
+        if gateway_dir not in sys.path:
+            sys.path.insert(0, gateway_dir)
+        from codex_tg import config_defaults
+    return config_defaults
+
+
+def _safe_json_list(raw: object) -> list[dict[str, Any]]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [item for item in parsed if isinstance(item, dict)]
+
+
+def _decode_job_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["checks"] = _safe_json_list(item.get("checks_json"))
+    return item
+
+
+def _as_row(value: object) -> sqlite3.Row | None:
+    return value if isinstance(value, sqlite3.Row) else None
+
+
 class Database:
+    """Thread-safe SQLite database wrapper with WAL mode and explicit migrations."""
+
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        with self.connect() as conn:
-            conn.executescript(SCHEMA)
+        self._run_migrations()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        conn = sqlite3.connect(self.path, timeout=15, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=10000")
         return conn
 
+    def _run_migrations(self) -> None:
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version INTEGER PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        applied_at INTEGER NOT NULL
+                    )"""
+                )
+                migrations: tuple[tuple[int, str, Any], ...] = (
+                    (1, "001_v3_core_schema", self._migration_001_core_schema),
+                    (2, "002_upgrade_legacy_config_templates_to_v3", self._migration_002_upgrade_legacy_templates),
+                )
+                applied_rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
+                applied = {int(row["version"]) for row in applied_rows}
+                for version, name, func in migrations:
+                    if version in applied:
+                        continue
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        func(conn)
+                        conn.execute(
+                            "INSERT INTO schema_migrations(version, name, applied_at) VALUES(?, ?, ?)",
+                            (version, name, int(time.time())),
+                        )
+                        conn.commit()
+                    except BaseException:
+                        conn.rollback()
+                        raise
+            finally:
+                conn.close()
+
+    @staticmethod
+    def _migration_001_core_schema(conn: sqlite3.Connection) -> None:
+        for statement in CORE_SCHEMA_SQL.strip().split(";"):
+            sql = statement.strip()
+            if sql:
+                conn.execute(sql)
+        columns = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(config_templates)").fetchall()
+        }
+        if "schema_era" not in columns:
+            conn.execute("ALTER TABLE config_templates ADD COLUMN schema_era TEXT NOT NULL DEFAULT 'v3.0'")
+        if "note" not in columns:
+            conn.execute("ALTER TABLE config_templates ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+
+    @staticmethod
+    def _migration_002_upgrade_legacy_templates(conn: sqlite3.Connection) -> None:
+        """Archive pre-v3.0 templates and append authoritative v3.0 templates.
+
+        Fresh databases with empty ``config_templates`` remain empty so virtual
+        v0 defaults apply until an administrator saves v1.
+        """
+        defaults = _import_config_defaults()
+        now = int(time.time())
+        for engine in ("codex", "claude"):
+            rows = conn.execute(
+                "SELECT engine, version, content, sha256, created_at FROM config_templates "
+                "WHERE engine=? ORDER BY version ASC",
+                (engine,),
+            ).fetchall()
+            if not rows:
+                continue
+
+            default_content = str(defaults.render_default_template(engine))
+            default_sha = hashlib.sha256(default_content.encode("utf-8")).hexdigest()
+            latest_row = rows[-1]
+            latest_content = str(latest_row["content"])
+            latest_report = defaults.validate_template_text(engine, latest_content)
+            latest_matches_v3_default = bool(latest_report.valid and latest_content == default_content)
+
+            for row in rows:
+                conn.execute(
+                    """INSERT INTO config_template_legacy_archive(
+                        engine, original_version, content, sha256, created_at, archived_at, reason
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        engine,
+                        int(row["version"]),
+                        str(row["content"]),
+                        str(row["sha256"]),
+                        int(row["created_at"]),
+                        now,
+                        "v2.4.1_to_v3.0_auto_migration",
+                    ),
+                )
+                conn.execute(
+                    "UPDATE config_templates SET schema_era='v2.4.1', note=? WHERE engine=? AND version=?",
+                    ("v2.4.1 历史模板（升级前留存）", engine, int(row["version"])),
+                )
+
+            if not latest_matches_v3_default:
+                next_version = int(latest_row["version"]) + 1
+                conn.execute(
+                    """INSERT INTO config_templates(
+                        engine, version, content, sha256, created_at, schema_era, note
+                    ) VALUES(?, ?, ?, ?, ?, 'v3.0', ?)""",
+                    (
+                        engine,
+                        next_version,
+                        default_content,
+                        default_sha,
+                        now,
+                        "v3.0 权威默认模板（自动迁移升级）",
+                    ),
+                )
+            else:
+                conn.execute(
+                    "UPDATE config_templates SET schema_era='v3.0', note=? WHERE engine=? AND version=?",
+                    ("v3.0 权威默认模板（已合规）", engine, int(latest_row["version"])),
+                )
+
+    def schema_version(self) -> int:
+        conn = self.connect()
+        try:
+            row = conn.execute("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations").fetchone()
+            return int(row["v"]) if row else 0
+        finally:
+            conn.close()
+
+    def applied_migrations(self) -> list[dict[str, Any]]:
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
     def cleanup(self, now: int | None = None) -> None:
         now = now or int(time.time())
-        with self._lock, self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
-            conn.execute("DELETE FROM login_attempts WHERE attempted_at < ?", (now - 86400,))
-            conn.execute("DELETE FROM bot_bindings WHERE expires_at < ?", (now,))
-            conn.execute(
-                "UPDATE deployments SET status='EXPIRED', secret_encrypted=NULL "
-                "WHERE status='WAITING' AND expires_at < ?",
-                (now,),
-            )
-            conn.execute(
-                """UPDATE deployments SET status='FAILED',completed_at=?,secret_encrypted=NULL,
-                   install_session_hash=NULL,install_session_expires_at=NULL,
-                   error_summary=COALESCE(error_summary,'installation session expired')
-                   WHERE status='CLAIMED' AND install_session_expires_at IS NOT NULL
-                     AND install_session_expires_at < ?""",
-                (now, now),
-            )
-            conn.execute(
-                "UPDATE deployments SET install_session_hash=NULL, install_session_expires_at=NULL "
-                "WHERE install_session_expires_at IS NOT NULL AND install_session_expires_at < ?",
-                (now,),
-            )
-            conn.commit()
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+                conn.execute("DELETE FROM login_attempts WHERE attempted_at < ?", (now - 86400,))
+                conn.execute("DELETE FROM bot_bindings WHERE expires_at < ?", (now,))
+                conn.execute(
+                    "UPDATE deployments SET status='EXPIRED', secret_encrypted=NULL "
+                    "WHERE status='WAITING' AND expires_at < ?",
+                    (now,),
+                )
+                conn.execute(
+                    """UPDATE deployments SET status='FAILED',completed_at=?,secret_encrypted=NULL,
+                       install_session_hash=NULL,install_session_expires_at=NULL,
+                       error_summary=COALESCE(error_summary,'installation session expired')
+                       WHERE status='CLAIMED' AND install_session_expires_at IS NOT NULL
+                         AND install_session_expires_at < ?""",
+                    (now, now),
+                )
+                conn.execute(
+                    "UPDATE deployments SET install_session_hash=NULL, install_session_expires_at=NULL "
+                    "WHERE install_session_expires_at IS NOT NULL AND install_session_expires_at < ?",
+                    (now,),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def create_session(self, sid_hash: str, csrf_hash: str, ip: str, expires_at: int) -> None:
         now = int(time.time())
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute(
                 "INSERT INTO sessions(id_hash,csrf_hash,ip,created_at,expires_at) VALUES(?,?,?,?,?)",
                 (sid_hash, csrf_hash, ip, now, expires_at),
             )
+        finally:
+            conn.close()
 
     def session(self, sid_hash: str) -> sqlite3.Row | None:
-        with self.connect() as conn:
-            return conn.execute(
-                "SELECT * FROM sessions WHERE id_hash=? AND expires_at>=?",
-                (sid_hash, int(time.time())),
-            ).fetchone()
+        conn = self.connect()
+        try:
+            return _as_row(
+                conn.execute(
+                    "SELECT * FROM sessions WHERE id_hash=? AND expires_at>=?",
+                    (sid_hash, int(time.time())),
+                ).fetchone()
+            )
+        finally:
+            conn.close()
+
+    def ensure_session_csrf_hash(self, sid_hash: str, csrf_hash: str) -> None:
+        """One-time upgrade for pre-v3.0 sessions whose stored csrf_hash differs."""
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute(
+                    "UPDATE sessions SET csrf_hash=? WHERE id_hash=? AND csrf_hash!=?",
+                    (csrf_hash, sid_hash, csrf_hash),
+                )
+            finally:
+                conn.close()
 
     def delete_session(self, sid_hash: str) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute("DELETE FROM sessions WHERE id_hash=?", (sid_hash,))
+        finally:
+            conn.close()
 
     def failed_login_count(self, ip: str, since: int) -> int:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             row = conn.execute(
                 "SELECT count(*) AS n FROM login_attempts WHERE ip=? AND attempted_at>=?", (ip, since)
             ).fetchone()
-            return int(row["n"])
+            return int(row["n"]) if row else 0
+        finally:
+            conn.close()
 
     def record_failed_login(self, ip: str) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute("INSERT INTO login_attempts(ip,attempted_at) VALUES(?,?)", (ip, int(time.time())))
+        finally:
+            conn.close()
 
     def clear_failed_logins(self, ip: str) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute("DELETE FROM login_attempts WHERE ip=?", (ip,))
+        finally:
+            conn.close()
 
     def put_binding(self, values: dict[str, Any]) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute(
                 """INSERT INTO bot_bindings(
                     session_hash,token_encrypted,bot_id,username,display_name,update_offset,expires_at
@@ -147,18 +421,26 @@ class Database:
                     expires_at=excluded.expires_at""",
                 values,
             )
+        finally:
+            conn.close()
 
     def binding(self, session_hash: str) -> sqlite3.Row | None:
-        with self.connect() as conn:
-            return conn.execute(
-                "SELECT * FROM bot_bindings WHERE session_hash=? AND expires_at>=?",
-                (session_hash, int(time.time())),
-            ).fetchone()
+        conn = self.connect()
+        try:
+            return _as_row(
+                conn.execute(
+                    "SELECT * FROM bot_bindings WHERE session_hash=? AND expires_at>=?",
+                    (session_hash, int(time.time())),
+                ).fetchone()
+            )
+        finally:
+            conn.close()
 
     def update_binding_poll(
         self, session_hash: str, offset: int, user_id: int | None = None, chat_id: int | None = None
     ) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             if user_id is None:
                 conn.execute(
                     "UPDATE bot_bindings SET update_offset=? WHERE session_hash=?", (offset, session_hash)
@@ -168,104 +450,620 @@ class Database:
                     "UPDATE bot_bindings SET update_offset=?,user_id=?,chat_id=? WHERE session_hash=?",
                     (offset, user_id, chat_id, session_hash),
                 )
+        finally:
+            conn.close()
 
     def create_deployment(self, values: dict[str, Any]) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute(
                 """INSERT INTO deployments(
                     id,token_hash,secret_encrypted,status,gateway_version,created_at,expires_at,progress_json
                 ) VALUES(:id,:token_hash,:secret_encrypted,'WAITING',:gateway_version,:created_at,:expires_at,'[]')""",
                 values,
             )
+        finally:
+            conn.close()
 
     def deployment(self, deployment_id: str) -> sqlite3.Row | None:
-        with self.connect() as conn:
-            return conn.execute("SELECT * FROM deployments WHERE id=?", (deployment_id,)).fetchone()
+        conn = self.connect()
+        try:
+            return _as_row(conn.execute("SELECT * FROM deployments WHERE id=?", (deployment_id,)).fetchone())
+        finally:
+            conn.close()
 
     def deployment_by_token(self, hashed: str) -> sqlite3.Row | None:
-        with self.connect() as conn:
-            return conn.execute("SELECT * FROM deployments WHERE token_hash=?", (hashed,)).fetchone()
+        conn = self.connect()
+        try:
+            return _as_row(conn.execute("SELECT * FROM deployments WHERE token_hash=?", (hashed,)).fetchone())
+        finally:
+            conn.close()
 
     def claim(self, hashed: str, session_hash: str, session_expires: int) -> sqlite3.Row | None:
         now = int(time.time())
-        with self._lock, self.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM deployments WHERE token_hash=?", (hashed,)).fetchone()
-            if not row or row["status"] != "WAITING" or row["expires_at"] < now or not row["secret_encrypted"]:
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = _as_row(conn.execute("SELECT * FROM deployments WHERE token_hash=?", (hashed,)).fetchone())
+                if not row or row["status"] != "WAITING" or row["expires_at"] < now or not row["secret_encrypted"]:
+                    conn.rollback()
+                    return None
+                updated = conn.execute(
+                    """UPDATE deployments SET status='CLAIMED',claimed_at=?,install_session_hash=?,
+                       install_session_expires_at=?,progress_json=?
+                       WHERE id=? AND status='WAITING'""",
+                    (
+                        now,
+                        session_hash,
+                        session_expires,
+                        json.dumps([{"stage": "CLAIMED", "at": now}], separators=(",", ":")),
+                        row["id"],
+                    ),
+                )
+                if updated.rowcount != 1:
+                    conn.rollback()
+                    return None
+                conn.commit()
+                return row
+            except BaseException:
                 conn.rollback()
-                return None
-            updated = conn.execute(
-                """UPDATE deployments SET status='CLAIMED',claimed_at=?,install_session_hash=?,
-                   install_session_expires_at=?,progress_json=?
-                   WHERE id=? AND status='WAITING'""",
-                (
-                    now,
-                    session_hash,
-                    session_expires,
-                    json.dumps([{"stage": "CLAIMED", "at": now}], separators=(",", ":")),
-                    row["id"],
-                ),
-            )
-            if updated.rowcount != 1:
-                conn.rollback()
-                return None
-            conn.commit()
-            return row
+                raise
+            finally:
+                conn.close()
 
     def destroy_claimed_secret(self, deployment_id: str) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute("UPDATE deployments SET secret_encrypted=NULL WHERE id=?", (deployment_id,))
+        finally:
+            conn.close()
 
     def install_session(self, deployment_id: str, session_hash: str) -> sqlite3.Row | None:
-        with self.connect() as conn:
-            return conn.execute(
-                """SELECT * FROM deployments WHERE id=? AND install_session_hash=?
-                   AND install_session_expires_at>=?""",
-                (deployment_id, session_hash, int(time.time())),
-            ).fetchone()
+        conn = self.connect()
+        try:
+            return _as_row(
+                conn.execute(
+                    """SELECT * FROM deployments WHERE id=? AND install_session_hash=?
+                       AND install_session_expires_at>=?""",
+                    (deployment_id, session_hash, int(time.time())),
+                ).fetchone()
+            )
+        finally:
+            conn.close()
 
     def add_progress(self, deployment_id: str, stage: str, detail: str = "") -> None:
-        with self._lock, self.connect() as conn:
-            row = conn.execute("SELECT progress_json FROM deployments WHERE id=?", (deployment_id,)).fetchone()
-            if not row:
-                return
-            progress = json.loads(row["progress_json"])
-            progress.append({"stage": stage[:48], "detail": detail[:240], "at": int(time.time())})
-            conn.execute(
-                "UPDATE deployments SET progress_json=? WHERE id=?",
-                (json.dumps(progress[-80:], separators=(",", ":"), ensure_ascii=False), deployment_id),
-            )
+        with self._lock:
+            conn = self.connect()
+            try:
+                row = conn.execute("SELECT progress_json FROM deployments WHERE id=?", (deployment_id,)).fetchone()
+                if not row:
+                    return
+                progress = _safe_json_list(row["progress_json"])
+                progress.append({"stage": stage[:48], "detail": detail[:240], "at": int(time.time())})
+                conn.execute(
+                    "UPDATE deployments SET progress_json=? WHERE id=?",
+                    (json.dumps(progress[-80:], separators=(",", ":"), ensure_ascii=False), deployment_id),
+                )
+            finally:
+                conn.close()
 
     def finish(self, deployment_id: str, success: bool, error: str | None = None) -> None:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             conn.execute(
                 """UPDATE deployments SET status=?,completed_at=?,error_summary=?,
                    install_session_hash=NULL,install_session_expires_at=NULL,secret_encrypted=NULL
                    WHERE id=?""",
                 ("SUCCESS" if success else "FAILED", int(time.time()), (error or "")[:500] or None, deployment_id),
             )
+        finally:
+            conn.close()
 
     def recent(self, limit: int = 10) -> list[dict[str, Any]]:
-        with self.connect() as conn:
+        conn = self.connect()
+        try:
             rows = conn.execute(
-                """SELECT id,status,gateway_version,created_at,completed_at,error_summary
+                """SELECT id, status, gateway_version, created_at, completed_at, error_summary, progress_json
                    FROM deployments ORDER BY created_at DESC LIMIT ?""",
                 (limit,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        finally:
+            conn.close()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            progress = _safe_json_list(row["progress_json"])
+            last_stage = str(progress[-1].get("stage", "")) if progress else ""
+            result.append(
+                {
+                    "id": str(row["id"]),
+                    "status": str(row["status"] or "UNKNOWN"),
+                    "gateway_version": str(row["gateway_version"] or "0.0.0"),
+                    "created_at": int(row["created_at"] or 0),
+                    "completed_at": int(row["completed_at"]) if row["completed_at"] is not None else None,
+                    "error_summary": str(row["error_summary"]) if row["error_summary"] else None,
+                    "last_stage": last_stage,
+                }
+            )
+        return result
 
     def config_templates(self, engine: str, limit: int = 20) -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            rows = conn.execute('SELECT engine,version,content,sha256,created_at FROM config_templates WHERE engine=? ORDER BY version DESC LIMIT ?', (engine, limit)).fetchall()
-        return [dict(row) for row in rows]
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                """SELECT engine, version, content, sha256, created_at, schema_era, note
+                   FROM config_templates WHERE engine=? ORDER BY version DESC LIMIT ?""",
+                (engine, limit),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
 
     def config_template(self, engine: str, version: int | None = None) -> dict[str, Any] | None:
-        with self.connect() as conn:
-            row = conn.execute('SELECT engine,version,content,sha256,created_at FROM config_templates WHERE engine=? ORDER BY version DESC LIMIT 1' if version is None else 'SELECT engine,version,content,sha256,created_at FROM config_templates WHERE engine=? AND version=?', (engine,) if version is None else (engine, version)).fetchone()
-        return dict(row) if row else None
+        conn = self.connect()
+        try:
+            if version is None:
+                row = conn.execute(
+                    """SELECT engine, version, content, sha256, created_at, schema_era, note
+                       FROM config_templates WHERE engine=? ORDER BY version DESC LIMIT 1""",
+                    (engine,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """SELECT engine, version, content, sha256, created_at, schema_era, note
+                       FROM config_templates WHERE engine=? AND version=?""",
+                    (engine, version),
+                ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
 
-    def put_config_template(self, engine: str, content: str, sha256: str) -> int:
-        with self._lock, self.connect() as conn:
-            version = int(conn.execute('SELECT COALESCE(MAX(version),0)+1 FROM config_templates WHERE engine=?', (engine,)).fetchone()[0])
-            conn.execute('INSERT INTO config_templates(engine,version,content,sha256,created_at) VALUES(?,?,?,?,?)', (engine, version, content, sha256, int(time.time())))
-        return version
+    def legacy_config_templates(self, engine: str) -> list[dict[str, Any]]:
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                """SELECT id, engine, original_version, content, sha256, created_at, archived_at, reason
+                   FROM config_template_legacy_archive
+                   WHERE engine=? ORDER BY original_version DESC, id DESC""",
+                (engine,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def next_config_template_version(self, engine: str) -> int:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next_v FROM config_templates WHERE engine=?",
+                (engine,),
+            ).fetchone()
+            return int(row["next_v"]) if row else 1
+        finally:
+            conn.close()
+
+    def put_config_template(
+        self,
+        engine: str,
+        content: str,
+        sha256: str,
+        *,
+        schema_era: str = "v3.0",
+        note: str = "",
+    ) -> int:
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) + 1 AS next_v FROM config_templates WHERE engine=?",
+                    (engine,),
+                ).fetchone()
+                version = int(row["next_v"])
+                conn.execute(
+                    """INSERT INTO config_templates(
+                        engine, version, content, sha256, created_at, schema_era, note
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?)""",
+                    (engine, version, content, sha256, int(time.time()), schema_era, note),
+                )
+                conn.commit()
+                return version
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def put_config_template_with_snapshot(
+        self,
+        *,
+        engine: str,
+        expected_version: int,
+        content: str,
+        sha256: str,
+        schema_era: str = "v3.0",
+        note: str = "",
+        snapshot_version: str,
+        codex_version: int,
+        claude_version: int,
+        manifest_json: str,
+        manifest_sha256: str,
+        signature_b64: str,
+        envelope_json: str,
+        created_at: int,
+    ) -> int:
+        """Atomically persist a template revision and its signed snapshot in one transaction."""
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(version), 0) + 1 AS next_v FROM config_templates WHERE engine=?",
+                    (engine,),
+                ).fetchone()
+                actual_next = int(row["next_v"]) if row else 1
+                if actual_next != expected_version:
+                    raise RuntimeError(
+                        f"concurrent config template update detected for {engine}: "
+                        f"expected v{expected_version}, found v{actual_next}"
+                    )
+                conn.execute(
+                    """INSERT INTO config_templates(
+                        engine, version, content, sha256, created_at, schema_era, note
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?)""",
+                    (engine, expected_version, content, sha256, created_at, schema_era, note),
+                )
+                conn.execute(
+                    """INSERT INTO config_template_snapshots(
+                        version, codex_version, claude_version,
+                        manifest_json, manifest_sha256, signature_b64, envelope_json, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        snapshot_version,
+                        codex_version,
+                        claude_version,
+                        manifest_json,
+                        manifest_sha256,
+                        signature_b64,
+                        envelope_json,
+                        created_at,
+                    ),
+                )
+                conn.commit()
+                return expected_version
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def save_template_snapshot(
+        self,
+        version: str,
+        codex_version: int,
+        claude_version: int,
+        manifest_json: str,
+        manifest_sha256: str,
+        signature_b64: str,
+        envelope_json: str,
+        created_at: int | None = None,
+    ) -> int:
+        now = created_at if created_at is not None else int(time.time())
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.execute(
+                    """INSERT INTO config_template_snapshots(
+                        version, codex_version, claude_version,
+                        manifest_json, manifest_sha256, signature_b64, envelope_json, created_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        version,
+                        codex_version,
+                        claude_version,
+                        manifest_json,
+                        manifest_sha256,
+                        signature_b64,
+                        envelope_json,
+                        now,
+                    ),
+                )
+                conn.commit()
+                return int(cursor.lastrowid or 0)
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def latest_template_snapshot(self) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                """SELECT id, version, codex_version, claude_version,
+                          manifest_json, manifest_sha256, signature_b64, envelope_json, created_at
+                   FROM config_template_snapshots ORDER BY id DESC LIMIT 1"""
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def upsert_component_release(
+        self,
+        *,
+        release_id: str,
+        codex_version: str,
+        codex_cli_version: str,
+        claude_version: str,
+        manifest_json: str,
+        manifest_sha256: str,
+        signature_b64: str,
+        archive_path: str,
+        status: str,
+        source: str,
+        verification_summary: str = "",
+        created_at: int | None = None,
+        activated_at: int | None = None,
+    ) -> None:
+        now = created_at if created_at is not None else int(time.time())
+        active_ts = activated_at if activated_at is not None else (now if status == "ACTIVE" else None)
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if status == "ACTIVE":
+                    conn.execute(
+                        "UPDATE component_releases SET status='ARCHIVED' WHERE status='ACTIVE' AND id!=?",
+                        (release_id,),
+                    )
+                conn.execute(
+                    """INSERT INTO component_releases(
+                        id, codex_version, codex_cli_version, claude_version,
+                        manifest_json, manifest_sha256, signature_b64, archive_path,
+                        status, source, verification_summary, created_at, activated_at
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        codex_version=excluded.codex_version,
+                        codex_cli_version=excluded.codex_cli_version,
+                        claude_version=excluded.claude_version,
+                        manifest_json=excluded.manifest_json,
+                        manifest_sha256=excluded.manifest_sha256,
+                        signature_b64=excluded.signature_b64,
+                        archive_path=excluded.archive_path,
+                        status=excluded.status,
+                        source=excluded.source,
+                        verification_summary=excluded.verification_summary,
+                        activated_at=excluded.activated_at""",
+                    (
+                        release_id,
+                        codex_version,
+                        codex_cli_version,
+                        claude_version,
+                        manifest_json,
+                        manifest_sha256,
+                        signature_b64,
+                        archive_path,
+                        status,
+                        source,
+                        verification_summary,
+                        now,
+                        active_ts,
+                    ),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def list_component_releases(self, limit: int = 30) -> list[dict[str, Any]]:
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                """SELECT id, codex_version, codex_cli_version, claude_version,
+                          manifest_json, manifest_sha256, signature_b64, archive_path,
+                          status, source, verification_summary, created_at, activated_at
+                   FROM component_releases ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    def get_component_release(self, release_id: str) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                """SELECT id, codex_version, codex_cli_version, claude_version,
+                          manifest_json, manifest_sha256, signature_b64, archive_path,
+                          status, source, verification_summary, created_at, activated_at
+                   FROM component_releases WHERE id=?""",
+                (release_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def active_component_release(self) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                """SELECT id, codex_version, codex_cli_version, claude_version,
+                          manifest_json, manifest_sha256, signature_b64, archive_path,
+                          status, source, verification_summary, created_at, activated_at
+                   FROM component_releases WHERE status='ACTIVE'
+                   ORDER BY activated_at DESC, created_at DESC LIMIT 1"""
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def activate_component_release(self, release_id: str) -> None:
+        now = int(time.time())
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute("SELECT id FROM component_releases WHERE id=?", (release_id,)).fetchone()
+                if not existing:
+                    conn.rollback()
+                    raise KeyError(f"component release not found: {release_id}")
+                conn.execute("UPDATE component_releases SET status='ARCHIVED' WHERE status='ACTIVE'")
+                conn.execute(
+                    "UPDATE component_releases SET status='ACTIVE', activated_at=? WHERE id=?",
+                    (now, release_id),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def create_component_sync_job(
+        self,
+        action: str,
+        *,
+        requested_by: str,
+        target_release_id: str | None = None,
+        status: str = "PENDING",
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        now = int(time.time())
+        jid = job_id or uuid.uuid4().hex[:16]
+        started_at = now if status == "RUNNING" else None
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute(
+                    """INSERT INTO component_sync_jobs(
+                        id, action, target_release_id, requested_by, status,
+                        created_at, started_at, checks_json, log_summary
+                    ) VALUES(?, ?, ?, ?, ?, ?, ?, '[]', '')""",
+                    (jid, action, target_release_id, requested_by, status, now, started_at),
+                )
+                row = conn.execute("SELECT * FROM component_sync_jobs WHERE id=?", (jid,)).fetchone()
+                assert row is not None
+                return _decode_job_row(row)
+            finally:
+                conn.close()
+
+    def get_component_sync_job(self, job_id: str) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = conn.execute("SELECT * FROM component_sync_jobs WHERE id=?", (job_id,)).fetchone()
+            return _decode_job_row(row) if row else None
+        finally:
+            conn.close()
+
+    def latest_component_sync_job(self) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM component_sync_jobs ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            return _decode_job_row(row) if row else None
+        finally:
+            conn.close()
+
+    def list_component_sync_jobs(self, limit: int = 20) -> list[dict[str, Any]]:
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM component_sync_jobs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_decode_job_row(row) for row in rows]
+        finally:
+            conn.close()
+
+    def claim_next_pending_sync_job(self) -> dict[str, Any] | None:
+        now = int(time.time())
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    """SELECT * FROM component_sync_jobs
+                       WHERE status='PENDING'
+                       ORDER BY created_at ASC, rowid ASC LIMIT 1"""
+                ).fetchone()
+                if not row:
+                    conn.rollback()
+                    return None
+                updated = conn.execute(
+                    "UPDATE component_sync_jobs SET status='RUNNING', started_at=? WHERE id=? AND status='PENDING'",
+                    (now, row["id"]),
+                )
+                if updated.rowcount != 1:
+                    conn.rollback()
+                    return None
+                claimed = conn.execute("SELECT * FROM component_sync_jobs WHERE id=?", (row["id"],)).fetchone()
+                conn.commit()
+                return _decode_job_row(claimed) if claimed else None
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def mark_component_sync_job_running(self, job_id: str) -> dict[str, Any] | None:
+        now = int(time.time())
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute(
+                    "UPDATE component_sync_jobs SET status='RUNNING', started_at=COALESCE(started_at, ?) WHERE id=?",
+                    (now, job_id),
+                )
+                row = conn.execute("SELECT * FROM component_sync_jobs WHERE id=?", (job_id,)).fetchone()
+                return _decode_job_row(row) if row else None
+            finally:
+                conn.close()
+
+    def finish_component_sync_job(
+        self,
+        job_id: str,
+        status: str,
+        *,
+        candidate_codex_version: str | None = None,
+        candidate_claude_version: str | None = None,
+        published_release_id: str | None = None,
+        error_summary: str | None = None,
+        log_summary: str = "",
+        checks: list[dict[str, Any]] | None = None,
+    ) -> None:
+        now = int(time.time())
+        checks_json = json.dumps(checks or [], ensure_ascii=False, separators=(",", ":"))
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute(
+                    """UPDATE component_sync_jobs SET
+                        status=?,
+                        candidate_codex_version=COALESCE(?, candidate_codex_version),
+                        candidate_claude_version=COALESCE(?, candidate_claude_version),
+                        published_release_id=?,
+                        error_summary=?,
+                        log_summary=?,
+                        checks_json=?,
+                        started_at=COALESCE(started_at, ?),
+                        completed_at=?
+                       WHERE id=?""",
+                    (
+                        status,
+                        candidate_codex_version,
+                        candidate_claude_version,
+                        published_release_id,
+                        (error_summary or "")[:1000] or None,
+                        log_summary[:4000],
+                        checks_json,
+                        now,
+                        now,
+                        job_id,
+                    ),
+                )
+            finally:
+                conn.close()

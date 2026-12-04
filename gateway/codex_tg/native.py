@@ -9,11 +9,12 @@ import re
 import urllib.request
 from pathlib import Path
 from subprocess import run
+from typing import Any
 
 OFFICIAL = 'https://downloads.claude.ai/claude-code-releases'
 
 
-def fetch(url: str, environment: dict | None = None) -> bytes:
+def fetch(url: str, environment: dict[str, str] | None = None) -> bytes:
     if environment is not None:
         result = run(['curl', '--fail', '--silent', '--show-error', '--location', '--retry', '2',
                       '--max-time', '60', url], env=environment, capture_output=True, timeout=200)
@@ -22,10 +23,10 @@ def fetch(url: str, environment: dict | None = None) -> bytes:
         return result.stdout
     request = urllib.request.Request(url, headers={'User-Agent': 'codex-tg/dual-engine'})
     with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=60) as response:
-        return response.read()
+        return bytes(response.read())
 
 
-def latest_official(environment: dict | None = None) -> tuple[dict, str]:
+def latest_official(environment: dict[str, str] | None = None) -> tuple[dict[str, Any], str]:
     version = fetch(OFFICIAL + '/stable', environment).decode().strip()
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise RuntimeError('invalid Claude version')
@@ -37,16 +38,16 @@ def latest_official(environment: dict | None = None) -> tuple[dict, str]:
     return {'version': version, 'assets': assets}, f'{OFFICIAL}/{version}'
 
 
-def prepare(metadata: dict, base_url: str, root: Path, environment: dict | None = None) -> Path:
-    version = metadata['version']
+def prepare(metadata: dict[str, Any], base_url: str, root: Path, environment: dict[str, str] | None = None) -> Path:
+    version = str(metadata['version'])
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise RuntimeError('invalid Claude version')
     arch = {'arm64': 'aarch64', 'amd64': 'x86_64'}.get(platform.machine(), platform.machine())
     item = metadata['assets'][arch]
-    name = item['file']
+    name = str(item['file'])
     if Path(name).is_absolute() or '..' in Path(name).parts or not re.fullmatch(r'[a-zA-Z0-9./_-]+', name):
         raise RuntimeError('invalid Claude asset name')
-    digest = item['sha256']
+    digest = str(item['sha256'])
     if not re.fullmatch(r'[a-f0-9]{64}', digest):
         raise RuntimeError('invalid Claude digest')
     target = root / 'versions' / version

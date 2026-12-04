@@ -2683,3 +2683,74 @@ async def test_turn_failure_transport_error_and_goal_start_failure(
     finally:
         db.close()
 
+
+@pytest.mark.asyncio
+async def test_apply_endpoint_defers_reload_while_turn_active_and_flushes_when_idle() -> None:
+    engine, clients = _make_engine(
+        CodexEngineConfig(
+            endpoint_base_url="https://old-relay.invalid/v1",
+            endpoint_api_key="sk-old-" + "1" * 24,
+        )
+    )
+    await engine.start()
+    assert len(clients) == 1
+    session = await engine.create_session(cwd="/repo", workspace_key="ws:live-reload")
+
+    after_first = asyncio.Event()
+    gate = asyncio.Event()
+    clients[0].enqueue_handle(
+        session.session_id,
+        FakeTurnHandle(
+            thread_id=session.session_id,
+            turn_id="turn-live-1",
+            after_first_event=after_first,
+            gate=gate,
+            notifications=[
+                _notif(
+                    "turn/started",
+                    v2.TurnStartedNotification(
+                        thread_id=session.session_id,
+                        turn=v2.Turn(id="turn-live-1", items=[], status=v2.TurnStatus.in_progress),
+                    ),
+                ),
+                _notif(
+                    "turn/completed",
+                    v2.TurnCompletedNotification(
+                        thread_id=session.session_id,
+                        turn=v2.Turn(id="turn-live-1", items=[], status=v2.TurnStatus.completed),
+                    ),
+                ),
+            ],
+        ),
+    )
+
+    turn_task = asyncio.create_task(
+        engine.run_turn(TurnRequest(session=session, prompt="stay alive", workspace_key="ws:live-reload"))
+    )
+    await asyncio.wait_for(after_first.wait(), timeout=3.0)
+    assert engine.has_active_runs() is True
+
+    # Calling apply_endpoint while a turn is active MUST NOT close/restart the shared client!
+    new_key = "sk-new-" + "2" * 24
+    await engine.apply_endpoint("https://new-relay.invalid/v1", new_key)
+    assert clients[0].closed is False
+    assert len(clients) == 1
+    assert await engine.flush_pending_reload() is False
+
+    # Let active turn complete cleanly
+    gate.set()
+    result = await asyncio.wait_for(turn_task, timeout=3.0)
+    assert result.status == TurnStatus.COMPLETED
+    assert engine.has_active_runs() is False
+
+    # Once idle, flush_pending_reload restarts client with the new endpoint cleanly
+    flushed = await engine.flush_pending_reload()
+    assert flushed is True
+    assert clients[0].closed is True
+    assert len(clients) == 2
+    assert clients[1].sdk_config.env is not None
+    assert clients[1].sdk_config.env["CODEX_TG_API_KEY"] == new_key
+    assert 'model_providers.codex_tg.base_url="https://new-relay.invalid/v1"' in clients[1].sdk_config.config_overrides
+    await engine.close()
+
+

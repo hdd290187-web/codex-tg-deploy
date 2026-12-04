@@ -7,19 +7,22 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 
-def codex_components() -> dict:
+def codex_components() -> dict[str, Any]:
     from codex_cli_bin import bundled_codex_path
     runtime = Path(bundled_codex_path()).resolve()
     global_cli = shutil.which('codex')
-    def version(path):
+
+    def version(path: Path | str) -> str:
         try:
             result = subprocess.run([str(path), '--version'], capture_output=True, text=True, timeout=10)
             return result.stdout.strip() if result.returncode == 0 else '不可执行'
         except (OSError, subprocess.TimeoutExpired):
             return '不可执行'
-    result = {'python': sys.executable, 'sdk': metadata.version('openai-codex'),
+
+    result: dict[str, Any] = {'python': sys.executable, 'sdk': metadata.version('openai-codex'),
               'runtime_package': metadata.version('openai-codex-cli-bin'), 'runtime_path': str(runtime),
               'runtime_version': version(runtime), 'cli_path': global_cli or '未安装',
               'cli_version': version(global_cli) if global_cli else '未安装'}

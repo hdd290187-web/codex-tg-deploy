@@ -1876,3 +1876,52 @@ async def test_run_goal_intra_turn_runtime_timeout_interrupts_subprocess_and_per
         await db.aclose()
 
 
+async def test_run_turn_injects_per_turn_delivery_task_id_without_mutating_shared_config(
+    tmp_path: Path,
+) -> None:
+    spawned_cmds: list[tuple[str, ...]] = []
+    base_mcp = {
+        "command": "python3",
+        "args": ["-m", "codex_tg.delivery_mcp"],
+        "env": {"CODEX_TG_DELIVERY_TOKEN": "tok-shared"},
+    }
+
+    async def fake_factory(*args: str, **kwargs: Any) -> FakeSubprocess:
+        _ = kwargs
+        spawned_cmds.append(args)
+        sid = args[args.index("--session-id") + 1]
+        return FakeSubprocess(stdout_lines=_make_ndjson(_make_turn_events(sid, final_text="ok")))
+
+    engine = ClaudeEngine(
+        ClaudeEngineConfig(
+            command="/usr/bin/claude",
+            data_dir=tmp_path,
+            delivery_mcp=base_mcp,
+        ),
+        process_factory=fake_factory,
+    )
+    assert engine.has_active_runs() is False
+
+    s1 = await engine.create_session(cwd=str(tmp_path), workspace_key="topic:-1001:10")
+    s2 = await engine.create_session(cwd=str(tmp_path), workspace_key="topic:-1001:20")
+    await engine.run_turn(
+        TurnRequest(session=s1, prompt="turn 1", workspace_key="topic:-1001:10", metadata={"task_id": 101})
+    )
+    await engine.run_turn(
+        TurnRequest(session=s2, prompt="turn 2", workspace_key="topic:-1001:20", metadata={"task_id": 202})
+    )
+    assert len(spawned_cmds) == 2
+
+    mcp1 = json.loads(spawned_cmds[0][spawned_cmds[0].index("--mcp-config") + 1])["mcpServers"]["telegram"]
+    mcp2 = json.loads(spawned_cmds[1][spawned_cmds[1].index("--mcp-config") + 1])["mcpServers"]["telegram"]
+    assert mcp1["env"]["CODEX_TG_DELIVERY_TASK_ID"] == "101"
+    assert mcp2["env"]["CODEX_TG_DELIVERY_TASK_ID"] == "202"
+    assert mcp1["env"]["CODEX_TG_DELIVERY_TOKEN"] == "tok-shared"
+    assert mcp2["env"]["CODEX_TG_DELIVERY_TOKEN"] == "tok-shared"
+    # Shared delivery_mcp dict MUST remain unmutated!
+    assert "CODEX_TG_DELIVERY_TASK_ID" not in base_mcp["env"]
+    assert engine.config.delivery_mcp is not None
+    assert "CODEX_TG_DELIVERY_TASK_ID" not in engine.config.delivery_mcp.get("env", {})
+
+
+

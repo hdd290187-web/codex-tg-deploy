@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,7 @@ from .codex_ops import (
     CodexRuntimeState,
     SessionState,
     build_sdk_config,
+    check_codex_health,
     execute_clear_goal,
     execute_compact,
     execute_goal,
@@ -31,6 +32,8 @@ from .codex_ops import (
     execute_pause_goal,
     execute_steer,
     execute_turn,
+    list_codex_sessions,
+    probe_codex_endpoint,
 )
 from .protocol import (
     CompactResult,
@@ -69,6 +72,7 @@ class CodexEngine:
         self._client: Any | None = None
         self._sdk_config: CodexConfig | None = None
         self._started: bool = False
+        self._endpoint_dirty: bool = False
         self._lifecycle_lock = asyncio.Lock()
 
     @property
@@ -154,9 +158,91 @@ class CodexEngine:
         """Return the latest per-turn context window :class:`TokenUsage` for a session."""
         return self._state.get_session_usage(session_id)
 
+    def latest_usage(self, session_id: str) -> TokenUsage | None:
+        """Unified alias for :meth:`get_session_usage`."""
+        return self.get_session_usage(session_id)
+
     def get_cumulative_usage(self, session_id: str) -> TokenUsage | None:
         """Return the latest cumulative :class:`TokenUsage` for a session."""
         return self._state.get_cumulative_usage(session_id)
+
+    def has_active_runs(self) -> bool:
+        """Return ``True`` while any Codex turn or goal is in flight across any workspace."""
+        return bool(self._state.active_runs)
+
+    def configure_endpoint(
+        self,
+        base_url: str | None,
+        api_key: str | None,
+        auth: str = "api_key",
+    ) -> None:
+        """Update Codex endpoint settings, marking the running client for reload if changed."""
+        _ = auth
+        changed = (
+            self.config.endpoint_base_url != base_url
+            or self.config.endpoint_api_key != api_key
+        )
+        self.config.endpoint_base_url = base_url
+        self.config.endpoint_api_key = api_key
+        if changed and self._started:
+            self._endpoint_dirty = True
+
+    async def apply_endpoint(
+        self,
+        base_url: str | None,
+        api_key: str | None,
+        auth: str = "api_key",
+    ) -> None:
+        """Update endpoint settings and restart app-server only when no runs are active."""
+        self.configure_endpoint(base_url, api_key, auth)
+        if self._started and self._endpoint_dirty and not self.has_active_runs():
+            await self.reload_config()
+
+    async def flush_pending_reload(self) -> bool:
+        """Reload app-server if an endpoint/MCP change was deferred and engine is now idle."""
+        if self._started and self._endpoint_dirty and not self.has_active_runs():
+            await self.reload_config()
+            return True
+        return False
+
+    def set_delivery_mcp(self, delivery_mcp: Mapping[str, Any] | None) -> None:
+        """Update Telegram delivery MCP configuration for future client starts."""
+        updated = dict(delivery_mcp) if delivery_mcp is not None else None
+        if self.config.delivery_mcp != updated and self._started:
+            self._endpoint_dirty = True
+        self.config.delivery_mcp = updated
+
+    async def reload_config(self) -> None:
+        """Restart the Codex app-server client while preserving persisted threads."""
+        await self.close()
+        await self.start()
+
+    async def list_sessions(self, page: int = 0, limit: int = 8) -> dict[str, Any]:
+        """List persisted Codex sessions with unified pagination shape."""
+        return await list_codex_sessions(
+            self._client if self._started else None,
+            self.config,
+            page=page,
+            limit=limit,
+        )
+
+    async def probe_endpoint(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> tuple[bool, str, str]:
+        """Probe endpoint reachability and model availability without mutating live state."""
+        return await probe_codex_endpoint(
+            self.config,
+            self._client_factory,
+            base_url,
+            api_key,
+            model=model,
+            effort=effort,
+        )
 
     async def start(self) -> None:
         """Start the Codex app-server client and sync managed ``AGENTS.md``."""
@@ -180,6 +266,7 @@ class CodexEngine:
             self._sdk_config = sdk_config
             self._client = client
             self._started = True
+            self._endpoint_dirty = False
 
     async def close(self) -> None:
         """Close the Codex app-server client and clear in-memory session caches."""
@@ -198,50 +285,7 @@ class CodexEngine:
 
     async def health_check(self) -> EngineHealth:
         """Verify Codex app-server initialization state and version metadata."""
-        if not self._started or self._client is None:
-            return EngineHealth(
-                healthy=False,
-                detail="Codex engine is not started",
-                version=None,
-                metadata={
-                    "started": False,
-                    "baseline_version": CODEX_BASELINE_VERSION,
-                },
-            )
-        try:
-            metadata = self._client.metadata
-            server_info = getattr(metadata, "serverInfo", None)
-            server_version = getattr(server_info, "version", None)
-            server_name = getattr(server_info, "name", None)
-            user_agent = getattr(metadata, "userAgent", None)
-            resolved_version = (
-                str(server_version) if server_version else CODEX_BASELINE_VERSION
-            )
-            return EngineHealth(
-                healthy=True,
-                detail="Codex app-server ready",
-                version=resolved_version,
-                metadata={
-                    "started": True,
-                    "baseline_version": CODEX_BASELINE_VERSION,
-                    "server_name": server_name,
-                    "user_agent": user_agent,
-                    "websockets_enabled": True,
-                    "active_runs": len(self._state.active_runs),
-                    "cached_sessions": len(self._state.sessions),
-                },
-            )
-        except Exception as exc:
-            return EngineHealth(
-                healthy=False,
-                detail=f"Codex app-server unhealthy: {exc}",
-                version=None,
-                metadata={
-                    "started": self._started,
-                    "baseline_version": CODEX_BASELINE_VERSION,
-                    "error_type": type(exc).__name__,
-                },
-            )
+        return check_codex_health(self._state, started=self._started, client=self._client)
 
     def _thread_config_payload(self) -> dict[str, Any] | None:
         if self.config.plan_reasoning_effort:
@@ -408,6 +452,7 @@ class CodexEngine:
         on_event: EventCallback | None = None,
     ) -> TurnResult:
         """Execute a single Codex turn bound to ``request.workspace_key`` and ``request.session.cwd``."""
+        await self.flush_pending_reload()
         session, thread = await self._ensure_thread(
             request.session,
             model=request.model,
@@ -428,6 +473,7 @@ class CodexEngine:
         on_event: EventCallback | None = None,
     ) -> TurnResult:
         """Execute a native Codex ``ThreadGoal`` with full goal streaming and SQLite persistence."""
+        await self.flush_pending_reload()
         session, _thread = await self._ensure_thread(
             request.session,
             model=request.model,

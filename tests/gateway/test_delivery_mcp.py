@@ -19,9 +19,8 @@ import pytest
 from codex_tg.artifacts import CHUNK_SIZE, ArtifactError, Artifacts
 from codex_tg.credentials import Credentials, atomic_json
 from codex_tg.delivery import call_tool, serve
-from codex_tg.operations import Operations
+from codex_tg.operations import DeliveryService
 from codex_tg.storage import UnifiedStorage
-from codex_tg.store import Store
 from codex_tg.telegram import TelegramDeliveryUncertain
 
 
@@ -763,62 +762,89 @@ def test_parts_crash_retry_with_leftover_merge_files_is_idempotent(tmp_path: Pat
 
 
 # ---------------------------------------------------------------------------
-# 6. Receipt verification & idempotent part redelivery (Operations.deliver_artifact)
+# 6. Receipt verification, idempotent redelivery & Topic delivery (DeliveryService)
 # ---------------------------------------------------------------------------
 
 
-class _FakeDeliveryGateway(Operations):
-    def __init__(self, data_dir: Path, *, chunk_size: int | None = None) -> None:
-        self.config = SimpleNamespace(
-            database_path=data_dir / "gateway.db",
-            allowed_chat_id=9,
-            allowed_user_id=7,
-            telegram_token="tg-fixture-token",
-            environment_file=data_dir / "codex-tg.env",
-            release_base_url="https://example.invalid",
-            release_public_key_path=data_dir / "pub.pem",
-            upload_dir=data_dir / "uploads",
-        )
-        self.store = Store(self.config.database_path)
-        self.artifacts = Artifacts(data_dir, self.store, lambda: [], chunk_size=chunk_size)
-        self.sent_texts: list[tuple[int, str]] = []
-        self.telegram = SimpleNamespace(
-            send=self._send_text,
-            send_document=self._send_document_default,
-        )
+class _FakeTelegramDelivery:
+    def __init__(self) -> None:
+        self.sent_texts: list[tuple[int, str, int | None]] = []
+        self.sent_docs: list[tuple[int, str, int | None]] = []
 
-    async def _send_text(self, chat_id: int, text: str) -> list[int]:
-        self.sent_texts.append((chat_id, text))
+    async def send(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        message_thread_id: int | None = None,
+    ) -> list[int]:
+        self.sent_texts.append((chat_id, text, message_thread_id))
         return [len(self.sent_texts)]
 
-    async def _send_document_default(self, chat_id: int, path: Path, caption: str = "") -> dict[str, Any]:
-        return {"message_id": 100, "document": {"file_id": f"fid-{path.name}"}}
+    async def send_document(
+        self,
+        chat_id: int,
+        path: Path,
+        caption: str = "",
+        *,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any]:
+        self.sent_docs.append((chat_id, path.name, message_thread_id))
+        return {
+            "message_id": 100 + len(self.sent_docs),
+            "document": {"file_id": f"fid-{path.name}"},
+        }
 
-    def sanitize(self, text: str) -> str:
-        return text
+
+def _make_delivery_service(
+    data_dir: Path,
+    *,
+    chunk_size: int | None = None,
+) -> tuple[DeliveryService, UnifiedStorage, _FakeTelegramDelivery]:
+    db_path = data_dir / "gateway.db"
+    storage = UnifiedStorage(db_path)
+    tg = _FakeTelegramDelivery()
+    service = DeliveryService(
+        data_dir=data_dir,
+        database_path=db_path,
+        storage=storage,
+        telegram=tg,
+        allowed_chat_id=9,
+        allowed_user_id=7,
+        secrets_provider=lambda: [],
+        chunk_size=chunk_size,
+    )
+    return service, storage, tg
 
 
 @pytest.mark.asyncio
 async def test_deliver_artifact_idempotent_resume_and_missing_receipt_rejection(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
-    gw = _FakeDeliveryGateway(data_dir, chunk_size=30)
+    service, storage, tg = _make_delivery_service(data_dir, chunk_size=30)
     try:
         # Cross-platform updating() must work cleanly on Windows & POSIX without fcntl crash
-        assert gw.updating() is False
+        assert service.updating() is False
 
         src = tmp_path / "multi.txt"
         src.write_bytes(b"abcdefghij" * 7)  # 70 bytes -> 3 data parts + merge.json + merge.py = 5 parts
-        record_id = gw.artifacts.register(src, 9)
-        item = gw.store.claim_artifact(9)
+        record_id = service.artifacts.register(src, 9)
+        item = storage.artifacts.claim_artifact(9)
         assert item is not None
 
         uploaded_names: list[str] = []
         fail_part2_once = True
 
-        async def flaky_send_document(chat_id: int, path: Path, caption: str = "") -> dict[str, Any]:
+        async def flaky_send_document(
+            chat_id: int,
+            path: Path,
+            caption: str = "",
+            *,
+            message_thread_id: int | None = None,
+        ) -> dict[str, Any]:
             nonlocal fail_part2_once
             assert chat_id == 9
+            assert message_thread_id is None
             if path.name.endswith(".part002") and fail_part2_once:
                 fail_part2_once = False
                 raise TelegramDeliveryUncertain("network dropped mid-upload")
@@ -828,64 +854,370 @@ async def test_deliver_artifact_idempotent_resume_and_missing_receipt_rejection(
                 "document": {"file_id": f"tg-fid-{len(uploaded_names)}"},
             }
 
-        gw.telegram.send_document = flaky_send_document
+        tg.send_document = flaky_send_document  # type: ignore[method-assign]
 
         # First attempt: part001 confirmed, part002 uncertain
         with pytest.raises(TelegramDeliveryUncertain):
-            await gw.deliver_artifact(item)
-        gw.store.artifact_state(record_id, "UNKNOWN", "network dropped mid-upload")
+            await service.deliver_artifact(item)
+        storage.artifacts.set_state(record_id, "UNKNOWN", "network dropped mid-upload")
 
-        parts_after_fail = gw.store.artifact_parts(record_id)
+        parts_after_fail = storage.artifacts.list_parts(record_id)
         assert parts_after_fail[0]["message_id"] == 1001
         assert parts_after_fail[0]["file_id"] == "tg-fid-1"
         assert parts_after_fail[1]["message_id"] is None
         assert parts_after_fail[1]["attempts"] == 1
 
         # Resend: part001 MUST be skipped (idempotent), remaining parts delivered
-        assert gw.store.resend_artifact(record_id, 9) is True
-        claimed_again = gw.store.claim_artifact(9)
+        assert storage.artifacts.resend_artifact(record_id, 9) is True
+        claimed_again = storage.artifacts.claim_artifact(9)
         assert claimed_again is not None
-        await gw.deliver_artifact(claimed_again)
+        await service.deliver_artifact(claimed_again)
 
         assert uploaded_names.count("multi.txt.part001") == 1
         assert uploaded_names.count("multi.txt.part002") == 1
         assert uploaded_names.count("multi.txt.part003") == 1
         assert uploaded_names.count("multi.txt.merge.json") == 1
         assert uploaded_names.count("multi.txt.merge.py") == 1
-        final_art = gw.store.artifact(record_id, 9)
+        final_art = storage.artifacts.get_artifact(record_id, 9)
         assert final_art is not None and final_art["status"] == "DELIVERED"
 
         # Missing file_id in Telegram response MUST raise TelegramDeliveryUncertain
         src2 = tmp_path / "single.txt"
         src2.write_text("check missing file_id", encoding="utf-8")
-        rec2 = gw.artifacts.register(src2, 9)
-        item2 = gw.store.claim_artifact(9)
+        rec2 = service.artifacts.register(src2, 9)
+        item2 = storage.artifacts.claim_artifact(9)
         assert item2 is not None
 
-        async def incomplete_ack(chat_id: int, path: Path, caption: str = "") -> dict[str, Any]:
+        async def incomplete_ack(
+            chat_id: int,
+            path: Path,
+            caption: str = "",
+            *,
+            message_thread_id: int | None = None,
+        ) -> dict[str, Any]:
             return {"message_id": 2001, "document": {}}  # missing file_id!
 
-        gw.telegram.send_document = incomplete_ack
+        tg.send_document = incomplete_ack  # type: ignore[method-assign]
         with pytest.raises(TelegramDeliveryUncertain):
-            await gw.deliver_artifact(item2)
-        assert gw.store.artifact_parts(rec2)[0]["message_id"] is None
+            await service.deliver_artifact(item2)
+        assert storage.artifacts.list_parts(rec2)[0]["message_id"] is None
 
         # Tampered vault part SHA-256 mismatch MUST fail with ArtifactError
         src3 = tmp_path / "tamper.txt"
         src3.write_text("intact content", encoding="utf-8")
-        rec3 = gw.artifacts.register(src3, 9)
-        item3 = gw.store.claim_artifact(9)
+        rec3 = service.artifacts.register(src3, 9)
+        item3 = storage.artifacts.claim_artifact(9)
         assert item3 is not None
-        gw.artifacts.parts(item3)
-        part_path = Path(gw.store.artifact_parts(rec3)[0]["path"])
+        service.artifacts.parts(item3)
+        part_path = Path(storage.artifacts.list_parts(rec3)[0]["path"])
         part_path.write_text("tampered content!", encoding="utf-8")
         with pytest.raises(ArtifactError):
-            await gw.deliver_artifact(item3)
+            await service.deliver_artifact(item3)
 
         # Unauthorized chat_id MUST fail with ArtifactError
         bad_item = dict(item3)
         bad_item["chat_id"] = 99999
         with pytest.raises(ArtifactError, match="授权"):
-            await gw.deliver_artifact(bad_item)
+            await service.deliver_artifact(bad_item)
     finally:
-        gw.store.close()
+        storage.close()
+
+
+@pytest.mark.asyncio
+async def test_delivery_service_topic_thread_routing_and_concurrent_context(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    service, storage, tg = _make_delivery_service(data_dir, chunk_size=30)
+    try:
+        group_chat_id = -100123456
+        topic_id = 42
+        storage.sessions.bind_group(group_chat_id, bound_by_user_id=7, title="Dev Forum")
+
+        # Register two concurrent active tasks (DM codex + Topic claude)
+        dm_tid = _make_running_task(storage, chat_id=9, user_id=7, engine="codex", workspace_key="dm:9")
+        topic_tid = _make_running_task(
+            storage,
+            chat_id=group_chat_id,
+            user_id=7,
+            engine="claude",
+            workspace_key=f"topic:{group_chat_id}:{topic_id}",
+            topic_id=topic_id,
+        )
+        service.register_active_task(dm_tid, engine="codex", chat_id=9, workspace_key="dm:9")
+        service.register_active_task(
+            topic_tid,
+            engine="claude",
+            chat_id=group_chat_id,
+            workspace_key=f"topic:{group_chat_id}:{topic_id}",
+            topic_id=topic_id,
+        )
+        assert service.delivery_context.is_file()
+
+        # Claude MCP call resolves topic task_id & group_chat_id even when argv chat_id is DM 9
+        topic_file = tmp_path / "topic_bundle.txt"
+        topic_file.write_bytes(b"0123456789" * 6)  # 60 bytes -> triggers chunk split notice
+        mcp_res = call_tool(
+            data_dir,
+            data_dir / "gateway.db",
+            service.delivery_token,
+            "claude",
+            9,
+            7,
+            "telegram_send_file",
+            {"paths": [str(topic_file)]},
+        )
+        assert mcp_res["files"][0]["status"] == "READY"
+
+        # Claiming across all chats delivers to group_chat_id with message_thread_id=42
+        claimed = storage.artifacts.claim_artifact(None)
+        assert claimed is not None
+        assert claimed["chat_id"] == group_chat_id
+        assert claimed["topic_id"] == topic_id
+        await service.deliver_artifact(claimed)
+
+        assert any(c == group_chat_id and t == topic_id for c, _txt, t in tg.sent_texts)
+        assert len(tg.sent_docs) == 4  # 2 data parts + merge.json + merge.py
+        assert all(c == group_chat_id and t == topic_id for c, _name, t in tg.sent_docs)
+
+        # Unregistering first task keeps delivery-context.json alive for second task
+        service.unregister_active_task(dm_tid)
+        assert service.delivery_context.is_file()
+        # Unregistering last task removes delivery-context.json
+        service.unregister_active_task(topic_tid)
+        assert not service.delivery_context.exists()
+    finally:
+        storage.close()
+
+
+def test_same_engine_concurrent_mcp_delivery_task_id_binding_cwd_disambiguation_and_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    proj_shared = tmp_path / "proj_shared"
+    for d in (proj_a, proj_b, proj_shared):
+        d.mkdir()
+
+    service, storage, _tg = _make_delivery_service(data_dir)
+    try:
+        group_chat = -100777111
+        storage.sessions.bind_group(group_chat, bound_by_user_id=7, title="Concurrent Lab")
+
+        # --- Case 1: Dual concurrent Claude tasks sharing IDENTICAL cwd (DM + Topic) ---
+        # Bound deterministically by CODEX_TG_DELIVERY_TASK_ID, with zero fallback on invalid ID!
+        cl_dm_tid = _make_running_task(storage, chat_id=9, user_id=7, engine="claude", workspace_key="dm:9")
+        cl_topic_tid = _make_running_task(
+            storage,
+            chat_id=group_chat,
+            user_id=7,
+            engine="claude",
+            workspace_key=f"topic:{group_chat}:55",
+            topic_id=55,
+        )
+        service.register_active_task(
+            cl_dm_tid, engine="claude", chat_id=9, workspace_key="dm:9", cwd=str(proj_shared)
+        )
+        service.register_active_task(
+            cl_topic_tid,
+            engine="claude",
+            chat_id=group_chat,
+            workspace_key=f"topic:{group_chat}:55",
+            topic_id=55,
+            cwd=str(proj_shared),
+        )
+
+        f_dm = proj_shared / "dm_report.txt"
+        f_dm.write_text("for dm", encoding="utf-8")
+        f_topic = proj_shared / "topic_report.txt"
+        f_topic.write_text("for topic 55", encoding="utf-8")
+
+        monkeypatch.setenv("CODEX_TG_DELIVERY_TASK_ID", str(cl_topic_tid))
+        res_topic = call_tool(
+            data_dir,
+            data_dir / "gateway.db",
+            service.delivery_token,
+            "claude",
+            9,
+            7,
+            "telegram_send_file",
+            {"paths": [str(f_topic)]},
+        )
+        assert res_topic["files"][0]["status"] == "READY"
+        art_topic = storage.artifacts.get_artifact(int(res_topic["files"][0]["id"]), group_chat)
+        assert art_topic is not None
+        assert art_topic["chat_id"] == group_chat and art_topic["topic_id"] == 55
+        assert art_topic["task_id"] == cl_topic_tid
+
+        monkeypatch.setenv("CODEX_TG_DELIVERY_TASK_ID", str(cl_dm_tid))
+        res_dm = call_tool(
+            data_dir,
+            data_dir / "gateway.db",
+            service.delivery_token,
+            "claude",
+            9,
+            7,
+            "telegram_send_file",
+            {"paths": [str(f_dm)]},
+        )
+        assert res_dm["files"][0]["status"] == "READY"
+        art_dm = storage.artifacts.get_artifact(int(res_dm["files"][0]["id"]), 9)
+        assert art_dm is not None
+        assert art_dm["chat_id"] == 9 and art_dm["topic_id"] is None
+        assert art_dm["task_id"] == cl_dm_tid
+
+        # Status tool with exact task_id returns ONLY that task's artifacts
+        st_topic = call_tool(
+            data_dir,
+            data_dir / "gateway.db",
+            service.delivery_token,
+            "claude",
+            9,
+            7,
+            "telegram_file_status",
+            {},
+        )
+        assert [f["name"] for f in st_topic["files"]] == ["dm_report.txt"]
+
+        # Mismatched / non-existent task_id MUST strictly fail (NEVER fall back to another task!)
+        monkeypatch.setenv("CODEX_TG_DELIVERY_TASK_ID", "999999")
+        with pytest.raises(ValueError, match="not authorized|no longer running|task_id"):
+            call_tool(
+                data_dir,
+                data_dir / "gateway.db",
+                service.delivery_token,
+                "claude",
+                9,
+                7,
+                "telegram_send_file",
+                {"paths": [str(f_dm)]},
+            )
+        monkeypatch.delenv("CODEX_TG_DELIVERY_TASK_ID", raising=False)
+        service.unregister_active_task(cl_dm_tid)
+        service.unregister_active_task(cl_topic_tid)
+        storage.tasks.complete(cl_dm_tid, "done")
+        storage.tasks.complete(cl_topic_tid, "done")
+
+        # --- Case 2: Dual concurrent Codex tasks (shared process, NO task_id env) with DISTINCT cwds ---
+        cx_a_tid = _make_running_task(
+            storage,
+            chat_id=group_chat,
+            user_id=7,
+            engine="codex",
+            workspace_key=f"topic:{group_chat}:101",
+            topic_id=101,
+        )
+        cx_b_tid = _make_running_task(
+            storage,
+            chat_id=group_chat,
+            user_id=7,
+            engine="codex",
+            workspace_key=f"topic:{group_chat}:202",
+            topic_id=202,
+        )
+        service.register_active_task(
+            cx_a_tid,
+            engine="codex",
+            chat_id=group_chat,
+            workspace_key=f"topic:{group_chat}:101",
+            topic_id=101,
+            cwd=str(proj_a),
+        )
+        service.register_active_task(
+            cx_b_tid,
+            engine="codex",
+            chat_id=group_chat,
+            workspace_key=f"topic:{group_chat}:202",
+            topic_id=202,
+            cwd=str(proj_b),
+        )
+
+        file_a = proj_a / "out_a.txt"
+        file_a.write_text("from proj_a", encoding="utf-8")
+        file_b = proj_b / "out_b.txt"
+        file_b.write_text("from proj_b", encoding="utf-8")
+
+        res_a = call_tool(
+            data_dir,
+            data_dir / "gateway.db",
+            service.delivery_token,
+            "codex",
+            9,
+            7,
+            "telegram_send_file",
+            {"paths": [str(file_a)]},
+        )
+        res_b = call_tool(
+            data_dir,
+            data_dir / "gateway.db",
+            service.delivery_token,
+            "codex",
+            9,
+            7,
+            "telegram_send_file",
+            {"paths": [str(file_b)]},
+        )
+        art_a = storage.artifacts.get_artifact(int(res_a["files"][0]["id"]), group_chat)
+        art_b = storage.artifacts.get_artifact(int(res_b["files"][0]["id"]), group_chat)
+        assert art_a is not None and art_a["topic_id"] == 101 and art_a["task_id"] == cx_a_tid
+        assert art_b is not None and art_b["topic_id"] == 202 and art_b["task_id"] == cx_b_tid
+
+        # Spanning files from both cwds in one call or calling telegram_file_status MUST fail closed!
+        with pytest.raises(ValueError, match="span multiple concurrent"):
+            call_tool(
+                data_dir,
+                data_dir / "gateway.db",
+                service.delivery_token,
+                "codex",
+                9,
+                7,
+                "telegram_send_file",
+                {"paths": [str(file_a), str(file_b)]},
+            )
+        with pytest.raises(ValueError, match="cannot disambiguate file status"):
+            call_tool(
+                data_dir,
+                data_dir / "gateway.db",
+                service.delivery_token,
+                "codex",
+                9,
+                7,
+                "telegram_file_status",
+                {},
+            )
+
+        # --- Case 3: Dual concurrent Codex tasks sharing the SAME cwd -> MUST fail closed (never misroute!) ---
+        service.unregister_active_task(cx_b_tid)
+        cx_same_tid = _make_running_task(
+            storage,
+            chat_id=9,
+            user_id=7,
+            engine="codex",
+            workspace_key="dm:9",
+        )
+        service.register_active_task(
+            cx_same_tid, engine="codex", chat_id=9, workspace_key="dm:9", cwd=str(proj_a)
+        )
+        count_before = len(storage.artifacts.list_artifacts(group_chat, 20)) + len(
+            storage.artifacts.list_artifacts(9, 20)
+        )
+        with pytest.raises(ValueError, match="share the same working directory"):
+            call_tool(
+                data_dir,
+                data_dir / "gateway.db",
+                service.delivery_token,
+                "codex",
+                9,
+                7,
+                "telegram_send_file",
+                {"paths": [str(file_a)]},
+            )
+        count_after = len(storage.artifacts.list_artifacts(group_chat, 20)) + len(
+            storage.artifacts.list_artifacts(9, 20)
+        )
+        assert count_after == count_before
+    finally:
+        storage.close()
+

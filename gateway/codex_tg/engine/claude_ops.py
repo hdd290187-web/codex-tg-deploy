@@ -28,7 +28,7 @@ from ..config_defaults import (
     DEFAULT_CLAUDE_MODEL,
 )
 from ..config_files import atomic_write, claude_snapshot
-from ..credentials import clean_environment
+from ..credentials import clean_environment, validate_key, validate_url
 from ..storage.goals import GoalRecord, GoalStore
 from .claude_parser import ClaudeStreamParser, opt_int, opt_str, truncate_summary
 from .protocol import (
@@ -223,6 +223,9 @@ class ClaudeRuntimeState:
     known_sessions: set[str] = field(default_factory=set)
     session_usage: dict[str, TokenUsage] = field(default_factory=dict)
     session_context_windows: dict[str, int] = field(default_factory=dict)
+    session_history_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = field(
+        default_factory=dict
+    )
 
 
 def validate_effort(effort: str) -> str:
@@ -428,6 +431,7 @@ def build_claude_command(
     auto_compact: bool | None = None,
     auto_compact_threshold: str | int | None | UnsetType = UNSET,
     forward_subagent_text: bool | None = None,
+    delivery_task_id: int | str | None = None,
     extra_args: Sequence[str] = (),
 ) -> list[str]:
     """Construct the Claude Code 2.1.332 CLI argv list.
@@ -504,7 +508,18 @@ def build_claude_command(
             )
 
     if config.delivery_mcp is not None:
-        merged_servers["telegram"] = dict(config.delivery_mcp)
+        telegram_mcp = dict(config.delivery_mcp)
+        raw_mcp_env = telegram_mcp.get("env")
+        mcp_env: dict[str, str] = (
+            {str(k): str(v) for k, v in raw_mcp_env.items()}
+            if isinstance(raw_mcp_env, Mapping)
+            else {}
+        )
+        if delivery_task_id is not None:
+            mcp_env["CODEX_TG_DELIVERY_TASK_ID"] = str(delivery_task_id)
+        if mcp_env:
+            telegram_mcp["env"] = mcp_env
+        merged_servers["telegram"] = telegram_mcp
 
     if merged_servers:
         cmd.extend(
@@ -731,6 +746,12 @@ async def execute_claude_turn(
         or session_id in state.known_sessions
         or find_session_path(state.config.data_dir, session_id) is not None
     )
+    raw_task_id = request.metadata.get("task_id")
+    delivery_task_id = (
+        int(raw_task_id)
+        if isinstance(raw_task_id, (int, str)) and str(raw_task_id).strip().isdigit()
+        else None
+    )
     cmd = build_claude_command(
         state.config,
         session_id=session_id,
@@ -741,6 +762,7 @@ async def execute_claude_turn(
         mcp_servers=user_servers,
         developer_instructions=developer_instructions,
         auto_compact=effective_auto_compact,
+        delivery_task_id=delivery_task_id,
     )
 
     endpoint_override = request.metadata.get("endpoint")
@@ -1725,3 +1747,274 @@ def build_honest_compact_result(
         usage=usage,
         auto_compact_enabled=False,
     )
+
+
+def _read_claude_session_summary(
+    state: ClaudeRuntimeState,
+    path: Path,
+) -> dict[str, Any] | None:
+    stat_info = path.stat()
+    cache_key = str(path)
+    cached = state.session_history_cache.get(cache_key)
+    if cached is not None and cached[0] == stat_info.st_mtime_ns and cached[1] == stat_info.st_size:
+        return dict(cached[2]) if cached[2] is not None else None
+
+    first_prompt = ""
+    title = ""
+    turns: set[str] = set()
+    with path.open("r", encoding="utf-8", errors="replace") as source:
+        for line_number, line in enumerate(source):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                not isinstance(event, dict)
+                or event.get("sessionId") != path.stem
+                or event.get("isSidechain")
+            ):
+                continue
+            if event.get("type") == "custom-title" and isinstance(event.get("customTitle"), str):
+                title = event["customTitle"]
+            if (
+                event.get("type") != "user"
+                or event.get("isMeta")
+                or event.get("isCompactSummary")
+                or event.get("turnCompanion")
+            ):
+                continue
+            msg = event.get("message")
+            content = msg.get("content", []) if isinstance(msg, dict) else []
+            if isinstance(content, str):
+                prompt = content
+            elif isinstance(content, list):
+                prompt = " ".join(
+                    str(block.get("text", ""))
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            else:
+                continue
+            if prompt.strip():
+                turns.add(str(event.get("uuid") or line_number))
+                if not first_prompt:
+                    first_prompt = prompt
+
+    summary: dict[str, Any] | None = None
+    if turns:
+        resolved_title = " ".join((title or first_prompt).split())[:200] or "未命名会话"
+        summary = {
+            "id": path.stem,
+            "title": resolved_title,
+            "updated_at": int(stat_info.st_mtime),
+        }
+    state.session_history_cache[cache_key] = (
+        stat_info.st_mtime_ns,
+        stat_info.st_size,
+        summary,
+    )
+    return dict(summary) if summary is not None else None
+
+
+async def list_claude_sessions(
+    state: ClaudeRuntimeState,
+    *,
+    page: int = 0,
+    limit: int = 8,
+) -> dict[str, Any]:
+    """Scan top-level Claude session JSONL files under ``data_dir / 'projects'``."""
+    safe_limit = max(1, min(int(limit), 50))
+    safe_page = max(0, int(page))
+
+    def _scan() -> list[dict[str, Any]]:
+        projects_root = state.config.data_dir / "projects"
+        if not projects_root.is_dir():
+            return []
+        found: list[dict[str, Any]] = []
+        for path in projects_root.glob("*/*.jsonl"):
+            if find_session_path(state.config.data_dir, path.stem) != path:
+                continue
+            try:
+                summary = _read_claude_session_summary(state, path)
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
+            if summary is not None:
+                found.append(summary)
+        found.sort(key=lambda item: (int(item["updated_at"]), str(item["id"])), reverse=True)
+        return found
+
+    all_sessions = await asyncio.to_thread(_scan)
+    max_page = max(0, (len(all_sessions) - 1) // safe_limit) if all_sessions else 0
+    clamped_page = min(safe_page, max_page)
+    start = clamped_page * safe_limit
+    end = start + safe_limit
+    return {
+        "items": all_sessions[start:end],
+        "page": clamped_page,
+        "has_previous": clamped_page > 0,
+        "has_next": end < len(all_sessions),
+    }
+
+
+def _scrub_claude_probe_text(text: str, secret: str) -> str:
+    cleaned = text.replace(secret, "[REDACTED]") if secret else text
+    return cleaned.strip()[:400]
+
+
+async def _run_claude_probe_once(
+    state: ClaudeRuntimeState,
+    *,
+    base_url: str,
+    api_key: str,
+    auth: str,
+    model: str,
+    effort: str,
+    timeout_seconds: float,
+) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="claude-endpoint-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        settings_path = tmp_path / "settings.json"
+        atomic_write(settings_path, b"{}")
+        probe_cfg = ClaudeEngineConfig(
+            command=state.config.command,
+            data_dir=tmp_path,
+            default_model=model,
+            default_effort=effort,
+            endpoint_base_url=base_url,
+            endpoint_api_key=api_key,
+            endpoint_auth=auth,
+            auto_compact=False,
+            forward_subagent_text=False,
+            delivery_mcp=None,
+            stream_buffer_limit=state.config.stream_buffer_limit,
+        )
+        session_id = str(uuid.uuid4())
+        cmd = build_claude_command(
+            probe_cfg,
+            session_id=session_id,
+            model=model,
+            effort=effort,
+            resume=False,
+            settings_path=settings_path,
+            mcp_servers={},
+            auto_compact=False,
+            forward_subagent_text=False,
+            extra_args=("--tools", "", "--no-session-persistence"),
+        )
+        env = build_claude_environment(
+            probe_cfg,
+            endpoint_base_url=base_url,
+            endpoint_api_key=api_key,
+            endpoint_auth=auth,
+            settings={},
+            auto_compact=False,
+        )
+        spawn_kwargs: dict[str, Any] = {
+            "cwd": tmp_dir,
+            "env": env,
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "limit": state.config.stream_buffer_limit,
+        }
+        if os.name == "posix":
+            spawn_kwargs["start_new_session"] = True
+
+        proc: SubprocessProtocol | None = None
+        try:
+            proc = await state.process_factory(*cmd, **spawn_kwargs)
+            probe_payload = {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Please reply with one concise natural-language sentence "
+                                "confirming that this API endpoint is reachable. Do not use tools."
+                            ),
+                        }
+                    ],
+                },
+                "session_id": session_id,
+            }
+            raw_input = (json.dumps(probe_payload, ensure_ascii=False) + "\n").encode("utf-8")
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(raw_input),
+                timeout=timeout_seconds,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            await terminate_process(proc)
+            return False, "Claude CLI 探测超时"
+        except Exception as exc:
+            await terminate_process(proc)
+            return False, _scrub_claude_probe_text(str(exc) or type(exc).__name__, api_key)
+
+        got_result = False
+        failure = ""
+        for raw_line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "result":
+                got_result = True
+                if event.get("is_error"):
+                    errors_val = event.get("errors")
+                    if isinstance(errors_val, list) and errors_val:
+                        failure = "; ".join(str(item) for item in errors_val)
+                    else:
+                        failure = str(event.get("result") or event.get("subtype") or "result error")
+
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        if proc.returncode == 0 and got_result and not failure:
+            return True, "Claude CLI 模型调用成功"
+        detail = failure or stderr_text[-1200:] or "missing result"
+        return False, _scrub_claude_probe_text(detail, api_key)
+
+
+async def probe_claude_endpoint(
+    state: ClaudeRuntimeState,
+    base_url: str,
+    api_key: str,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+    timeout_seconds: float = 60.0,
+) -> tuple[bool, str, str]:
+    """Probe a Claude endpoint, auto-detecting ``api_key`` vs ``bearer`` auth."""
+    try:
+        validated_url = validate_url(base_url)
+        validated_key = validate_key(api_key)
+        resolved_model = validate_model(model if model is not None else state.config.default_model)
+        resolved_effort = validate_effort(
+            effort if effort is not None else state.config.default_effort
+        )
+    except ValueError as exc:
+        return False, _scrub_claude_probe_text(str(exc), api_key), "api_key"
+
+    auth_markers = ("401", "403", "authentication", "api key", "unauthorized", "x-api-key")
+    last_detail = "Claude 鉴权失败"
+    for auth in ("api_key", "bearer"):
+        ok, detail = await _run_claude_probe_once(
+            state,
+            base_url=validated_url,
+            api_key=validated_key,
+            auth=auth,
+            model=resolved_model,
+            effort=resolved_effort,
+            timeout_seconds=timeout_seconds,
+        )
+        if ok:
+            return True, detail, auth
+        last_detail = detail
+        if auth == "api_key" and any(marker in detail.lower() for marker in auth_markers):
+            continue
+        return False, f"Claude CLI 测试失败：{detail}", auth
+    return False, f"Claude CLI 测试失败：{last_detail}", "bearer"

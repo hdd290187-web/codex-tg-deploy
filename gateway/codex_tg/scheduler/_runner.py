@@ -1,0 +1,333 @@
+"""Per-task execution runner helper composed by :class:`TaskScheduler`."""
+from __future__ import annotations
+
+import contextlib
+import inspect
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from typing import Any, cast
+
+from ..artifacts import validate_directory
+from ..engine.protocol import (
+    AgentEvent,
+    AttachmentRef,
+    EngineId,
+    GoalSpec,
+    TokenUsage,
+    TurnRequest,
+    TurnResult,
+    TurnStatus,
+    UsageEvent,
+)
+from ..storage import WorkspaceRecord
+from ..ui.formatters import humanize_error
+from ..ui.progress_board import ProgressBoard
+
+
+def attachments_from_raw(raw: Sequence[Mapping[str, Any]]) -> tuple[AttachmentRef, ...]:
+    refs: list[AttachmentRef] = []
+    for item in raw:
+        path = str(item.get("path") or "").strip()
+        if not path:
+            continue
+        filename = str(item.get("filename") or item.get("name") or path.rsplit("/", 1)[-1])
+        mime_type = str(item["mime_type"]) if item.get("mime_type") else None
+        raw_size = item.get("size_bytes") if item.get("size_bytes") is not None else item.get("size")
+        size_bytes = int(raw_size) if raw_size is not None else None
+        caption = str(item["caption"]) if item.get("caption") else None
+        refs.append(
+            AttachmentRef(
+                path=path,
+                filename=filename,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+                caption=caption,
+            )
+        )
+    return tuple(refs)
+
+
+def attachments_to_raw(refs: Sequence[AttachmentRef]) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for ref in refs:
+        row: dict[str, str] = {"path": ref.path, "name": ref.filename}
+        if ref.mime_type:
+            row["mime_type"] = ref.mime_type
+        if ref.caption:
+            row["caption"] = ref.caption
+        rows.append(row)
+    return rows
+
+
+def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+            return True
+    return False
+
+
+def thread_kwargs(fn: Any, topic_id: int | None) -> dict[str, Any]:
+    if topic_id is None or int(topic_id) == 0:
+        return {}
+    if _accepts_kwarg(fn, "message_thread_id"):
+        return {"message_thread_id": int(topic_id)}
+    return {}
+
+
+async def execute_scheduled_task(
+    *,
+    scheduler: Any,
+    running_task_cls: type[Any],
+    workspace_key: str,
+    task: dict[str, Any],
+    goal_spec: GoalSpec | None,
+    send_text: Callable[[int, str, int | None], Awaitable[None]],
+    record_usage: Callable[[str, str, TokenUsage], None],
+    record_detail: Callable[[int, str], None],
+) -> None:
+    """Execute one claimed task or goal end-to-end with ProgressBoard and delivery hooks."""
+    task_id = int(task["id"])
+    chat_id = int(task["chat_id"])
+    raw_topic = task.get("topic_id")
+    topic_id = int(raw_topic) if raw_topic is not None else None
+    chat_type = "supergroup" if topic_id is not None else "private"
+    workspace = scheduler.workspace_manager.get_workspace(
+        workspace_key
+    ) or scheduler.workspace_manager.resolve_workspace(chat_id, topic_id, chat_type=chat_type)
+
+    engine_id = cast(EngineId, str(task.get("engine") or workspace.engine))
+    engine = scheduler.registry.require(engine_id)
+    display_number = int(task.get("thread_task_number") or task_id)
+    kind = str(task.get("kind") or "task")
+    model = str(task.get("model") or workspace.model or "") or None
+    effort = str(task.get("effort") or workspace.effort or "") or None
+    raw_cwd = str(task.get("cwd") or workspace.cwd or "/")
+    resolved_goal = goal_spec
+    if kind == "goal" and resolved_goal is None:
+        resolved_goal = GoalSpec(objective=str(task["text"]))
+
+    async def _alert(alert_text: str) -> None:
+        await send_text(chat_id, alert_text, topic_id)
+
+    def _log_event(ev_kind: str, summary: str) -> None:
+        with contextlib.suppress(Exception):
+            scheduler.storage.tasks.add_event(ev_kind, summary, task_id)
+
+    board = ProgressBoard(
+        scheduler.telegram,
+        chat_id=chat_id,
+        task_id=task_id,
+        engine_name=engine.capabilities.display_name,
+        workspace_label=workspace_key,
+        cwd=raw_cwd,
+        model=model or "",
+        effort=effort or "",
+        topic_id=topic_id,
+        display_number=display_number,
+        sanitizer=scheduler.sanitizer,
+        min_edit_interval=scheduler._board_min_edit_interval,
+        clock=scheduler._board_clock,
+        sleeper=scheduler._board_sleeper,
+        alert_callback=_alert,
+        on_event_logged=_log_event,
+    )
+
+    card_msg_id: int | None = None
+    running: Any = None
+    try:
+        cwd = validate_directory(raw_cwd)
+        board.cwd = cwd
+        card_msg_id = await board.start("正在准备运行环境…")
+
+        dev_instructions: str | None = None
+        if scheduler._prompt_provider is not None:
+            prompt_ref = str(task.get("codex_prompt_ref") or "").strip()
+            if prompt_ref and _accepts_kwarg(scheduler._prompt_provider, "revision"):
+                dev_instructions, _ = scheduler._prompt_provider(engine_id, revision=prompt_ref)
+            else:
+                dev_instructions, _ = scheduler._prompt_provider(engine_id)
+
+        endpoint_meta: dict[str, Any] = {}
+        if scheduler.credentials is not None:
+            endpoint = scheduler.credentials.get(engine_id, task.get("endpoint_ref"))
+            if endpoint.get("base_url") and endpoint.get("api_key"):
+                endpoint_meta["endpoint"] = endpoint
+                has_active_fn = getattr(engine, "has_active_runs", None)
+                engine_busy = scheduler.has_active_engine_run(
+                    engine_id, exclude_workspace=workspace_key
+                ) or bool(callable(has_active_fn) and has_active_fn())
+                if engine_busy:
+                    cfg_fn = getattr(engine, "configure_endpoint", None)
+                    if callable(cfg_fn):
+                        cfg_fn(
+                            endpoint.get("base_url"),
+                            endpoint.get("api_key"),
+                            str(endpoint.get("auth") or "api_key"),
+                        )
+                else:
+                    apply_fn = getattr(engine, "apply_endpoint", None)
+                    if callable(apply_fn):
+                        await apply_fn(
+                            endpoint.get("base_url"),
+                            endpoint.get("api_key"),
+                            str(endpoint.get("auth") or "api_key"),
+                        )
+
+        explicit_session_id = str(task["session_id"]).strip() if task.get("session_id") else None
+        resolved_session_id = (
+            explicit_session_id
+            if explicit_session_id
+            else scheduler.workspace_manager.resolve_session_for_context(workspace, engine_id, cwd)
+        )
+        task_ws = WorkspaceRecord(
+            workspace_key=workspace.workspace_key,
+            chat_id=workspace.chat_id,
+            topic_id=workspace.topic_id,
+            mode=workspace.mode,
+            cwd=cwd,
+            engine=engine_id,
+            model=model,
+            effort=effort,
+            plan_effort=workspace.plan_effort,
+            session_id=resolved_session_id,
+            metadata=dict(workspace.metadata),
+        )
+
+        _, session_handle = await scheduler.workspace_manager.ensure_session(
+            task_ws,
+            scheduler.registry,
+            developer_instructions=dev_instructions,
+        )
+        task_ws = WorkspaceRecord(
+            workspace_key=task_ws.workspace_key,
+            chat_id=task_ws.chat_id,
+            topic_id=task_ws.topic_id,
+            mode=task_ws.mode,
+            cwd=task_ws.cwd,
+            engine=task_ws.engine,
+            model=task_ws.model,
+            effort=task_ws.effort,
+            plan_effort=task_ws.plan_effort,
+            session_id=session_handle.session_id,
+            metadata=dict(task_ws.metadata),
+        )
+        attachments = attachments_from_raw(task.get("attachments") or ())
+        running = running_task_cls(
+            task_id=task_id,
+            workspace_key=workspace_key,
+            chat_id=chat_id,
+            topic_id=topic_id,
+            engine_id=engine_id,
+            session_id=session_handle.session_id,
+            cwd=cwd,
+            kind=kind,
+            prompt=str(task["text"]),
+            model=model,
+            effort=effort,
+            attachments=attachments,
+            board=board,
+            started_at=time.monotonic(),
+            goal_spec=resolved_goal,
+        )
+        scheduler._active_runs[workspace_key] = running
+        scheduler._card_to_workspace[(chat_id, card_msg_id)] = workspace_key
+        if scheduler.delivery_service is not None:
+            scheduler.delivery_service.register_active_task(
+                task_id,
+                engine=engine_id,
+                chat_id=chat_id,
+                workspace_key=workspace_key,
+                topic_id=topic_id,
+                cwd=cwd,
+            )
+
+        turn_request = TurnRequest(
+            session=session_handle,
+            prompt=str(task["text"]),
+            workspace_key=workspace_key,
+            model=model,
+            effort=effort,
+            attachments=attachments,
+            goal=resolved_goal,
+            developer_instructions=dev_instructions,
+            metadata={"chat_id": chat_id, "topic_id": topic_id, "task_id": task_id, **endpoint_meta},
+        )
+
+        async def _on_event(event: AgentEvent) -> None:
+            ev_turn = getattr(event, "turn_id", None)
+            if isinstance(ev_turn, str) and ev_turn:
+                running.turn_id = ev_turn
+            if isinstance(event, UsageEvent) and (
+                not event.is_cumulative
+                or (workspace_key, engine_id) not in scheduler._latest_usage
+            ):
+                record_usage(workspace_key, engine_id, event.usage)
+            await board.handle_event(event)
+
+        result: TurnResult = (
+            await engine.run_goal(turn_request, on_event=_on_event)
+            if kind == "goal"
+            else await engine.run_turn(turn_request, on_event=_on_event)
+        )
+        if result.usage is not None:
+            record_usage(workspace_key, engine_id, result.usage)
+        if result.session_id and result.session_id != task_ws.session_id:
+            scheduler.workspace_manager.persist_session_id(task_ws, result.session_id)
+
+        record_detail(task_id, board.render_detail())
+        if result.status == TurnStatus.INTERRUPTED:
+            await scheduler.storage.tasks.afail(task_id, "Interrupted by user", interrupted=True)
+            await scheduler.storage.tasks.aadd_event("INTERRUPTED", "Task interrupted", task_id)
+            await board.finish(status=TurnStatus.INTERRUPTED, summary="任务已中断")
+        elif result.status == TurnStatus.FAILED:
+            err_msg = humanize_error(result.error or "执行失败", scheduler.sanitizer)
+            await scheduler.storage.tasks.afail(task_id, err_msg)
+            await scheduler.storage.tasks.aadd_event("ERROR", err_msg[:300], task_id)
+            await board.finish(status=TurnStatus.FAILED, summary=err_msg)
+            with contextlib.suppress(Exception):
+                await send_text(
+                    chat_id,
+                    f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}",
+                    topic_id,
+                )
+        else:
+            reply = scheduler.sanitizer.sanitize(result.final_text or "任务已完成。")
+            await scheduler.storage.tasks.acomplete(task_id, reply)
+            await scheduler.storage.tasks.aadd_event("DONE", "Task completed", task_id)
+            if scheduler.delivery_service is not None:
+                scheduler.delivery_service.notify_delivery_available()
+            await board.finish(status=TurnStatus.COMPLETED, summary="执行完成")
+            await send_text(chat_id, reply, topic_id)
+    except Exception as exc:
+        err_msg = humanize_error(exc, scheduler.sanitizer)
+        await scheduler.storage.tasks.afail(task_id, err_msg)
+        await scheduler.storage.tasks.aadd_event("ERROR", err_msg[:300], task_id)
+        record_detail(task_id, board.render_detail())
+        with contextlib.suppress(Exception):
+            await board.finish(status=TurnStatus.FAILED, summary=err_msg)
+        with contextlib.suppress(Exception):
+            await send_text(
+                chat_id,
+                f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}",
+                topic_id,
+            )
+    finally:
+        await board.close()
+        if scheduler.delivery_service is not None:
+            scheduler.delivery_service.unregister_active_task(task_id)
+        if card_msg_id is not None:
+            scheduler._card_to_workspace.pop((chat_id, card_msg_id), None)
+        if running is not None:
+            if scheduler._active_runs.get(workspace_key) is running:
+                scheduler._active_runs.pop(workspace_key, None)
+            running.done_event.set()
+        flush_fn = getattr(engine, "flush_pending_reload", None)
+        if callable(flush_fn) and not scheduler.has_active_engine_run(
+            engine_id, exclude_workspace=workspace_key
+        ):
+            with contextlib.suppress(Exception):
+                await flush_fn()

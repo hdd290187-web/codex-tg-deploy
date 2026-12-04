@@ -210,10 +210,10 @@ class Batches:
     ) -> list[int]:
         send_fn = self.g.telegram.send
         extra: dict[str, Any] = {}
-        if topic_id is not None:
+        if topic_id is not None and int(topic_id) != 0:
             extra = _optional_kwargs(
                 send_fn,
-                {"message_thread_id": topic_id, "topic_id": topic_id},
+                {"message_thread_id": int(topic_id), "topic_id": int(topic_id)},
             )
         result = await send_fn(chat_id, text, **extra)
         if isinstance(result, list):

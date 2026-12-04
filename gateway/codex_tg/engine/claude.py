@@ -7,6 +7,7 @@ mixins while preserving the frozen :class:`AgentEngine` contract.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from ..config_defaults import CLAUDE_BASELINE_VERSION, CLAUDE_EFFORT_LEVELS
+from ..config_files import claude_snapshot
 from ..storage.goals import GoalStore
 from .claude_ops import (
     GOAL_BLOCKED_MARKER,
@@ -36,7 +38,9 @@ from .claude_ops import (
     execute_claude_turn,
     find_session_path,
     interrupt_active_work,
+    list_claude_sessions,
     pause_claude_goal,
+    probe_claude_endpoint,
     run_claude_goal,
     steer_active_turn,
     terminate_process,
@@ -122,6 +126,59 @@ class ClaudeEngine:
         """Return the latest observed :class:`TokenUsage` for ``session_id``."""
         return self._state.session_usage.get(session_id)
 
+    def has_active_runs(self) -> bool:
+        """Return ``True`` while any Claude Code turn or goal is in flight."""
+        return bool(self._state.active_turns or self._state.active_goals)
+
+    def configure_endpoint(
+        self,
+        base_url: str | None,
+        api_key: str | None,
+        auth: str = "api_key",
+    ) -> None:
+        """Update Claude endpoint and auth settings for subsequent turns."""
+        self.config.endpoint_base_url = base_url
+        self.config.endpoint_api_key = api_key
+        self.config.endpoint_auth = (auth or "api_key").strip().lower() or "api_key"
+
+    async def apply_endpoint(
+        self,
+        base_url: str | None,
+        api_key: str | None,
+        auth: str = "api_key",
+    ) -> None:
+        """Apply updated endpoint settings immediately (takes effect on next turn)."""
+        self.configure_endpoint(base_url, api_key, auth)
+
+    def set_delivery_mcp(self, delivery_mcp: Mapping[str, Any] | None) -> None:
+        """Update Telegram delivery MCP configuration for future Claude turns."""
+        self.config.delivery_mcp = dict(delivery_mcp) if delivery_mcp is not None else None
+
+    async def reload_config(self) -> None:
+        """Validate ``settings.json`` snapshot so subsequent turns load cleanly."""
+        await asyncio.to_thread(claude_snapshot, self.config.data_dir / "settings.json")
+
+    async def list_sessions(self, page: int = 0, limit: int = 8) -> dict[str, Any]:
+        """List persisted top-level Claude sessions with unified pagination shape."""
+        return await list_claude_sessions(self._state, page=page, limit=limit)
+
+    async def probe_endpoint(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> tuple[bool, str, str]:
+        """Probe endpoint reachability and detect working auth mode."""
+        return await probe_claude_endpoint(
+            self._state,
+            base_url,
+            api_key,
+            model=model,
+            effort=effort,
+        )
+
     def session_path(self, session_id: str) -> Path | None:
         """Locate an existing Claude top-level session JSONL file safely."""
         return find_session_path(self.config.data_dir, session_id)
@@ -140,6 +197,7 @@ class ClaudeEngine:
         auto_compact: bool | None = None,
         auto_compact_threshold: str | int | None | UnsetType = UNSET,
         forward_subagent_text: bool | None = None,
+        delivery_task_id: int | str | None = None,
         extra_args: Sequence[str] = (),
     ) -> list[str]:
         """Construct the Claude Code 2.1.332 CLI argv list."""
@@ -156,6 +214,7 @@ class ClaudeEngine:
             auto_compact=auto_compact,
             auto_compact_threshold=auto_compact_threshold,
             forward_subagent_text=forward_subagent_text,
+            delivery_task_id=delivery_task_id,
             extra_args=extra_args,
         )
 

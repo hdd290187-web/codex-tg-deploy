@@ -226,9 +226,9 @@ class Backups:
         chats = tables.get("chats") if isinstance(tables, dict) else None
         if (
             not isinstance(chats, list)
-            or len(chats) != 1
-            or chats[0].get("chat_id") != chat_id
-            or chats[0].get("user_id") != user_id
+            or not chats
+            or not all(isinstance(row, dict) and row.get("user_id") == user_id for row in chats)
+            or not any(row.get("chat_id") == chat_id and row.get("user_id") == user_id for row in chats)
         ):
             raise ValueError("只能恢复当前 Telegram 授权身份的配置")
         before = self.create("before-restore")

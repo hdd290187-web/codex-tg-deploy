@@ -56,7 +56,7 @@ def _make_config(tmp_path: Path, *, user_id: int = 7, chat_id: int = 9) -> Confi
         telegram_token="123456:" + "T" * 28,
         allowed_user_id=user_id,
         allowed_chat_id=chat_id,
-        model="gpt-5.6-sol",
+        model="gpt-6.2-sol",
         reasoning_effort="xhigh",
         plan_reasoning_effort="high",
         release_base_url="https://example.invalid",
@@ -536,7 +536,7 @@ async def test_multi_topic_independent_configurations_and_sessions(tmp_path: Pat
         assert t2.workspace_key == f"topic:{group_id}:202"
 
         t1 = wm.change_directory(t1.workspace_key, str(dir_a))
-        t1 = wm.set_model(t1.workspace_key, "gpt-5.6-sol")
+        t1 = wm.set_model(t1.workspace_key, "gpt-6.2-sol")
         t1 = wm.set_effort(t1.workspace_key, "xhigh", plan_effort="high", registry=registry)
         t1, t1_codex = await wm.ensure_session(t1, registry)
 
@@ -555,7 +555,7 @@ async def test_multi_topic_independent_configurations_and_sessions(tmp_path: Pat
         cfg2 = wm.get_workspace_config(t2.workspace_key)
         assert cfg1["cwd"] == str(dir_a.resolve()) and cfg2["cwd"] == str(dir_b.resolve())
         assert cfg1["engine"] == "codex" and cfg2["engine"] == "claude"
-        assert cfg1["model"] == "gpt-5.6-sol" and cfg2["model"] == "opus"
+        assert cfg1["model"] == "gpt-6.2-sol" and cfg2["model"] == "opus"
         assert cfg1["effort"] == "xhigh" and cfg2["effort"] == "max"
         assert cfg1["plan_effort"] == "high"
         assert cfg1["session_id"] == t1_codex.session_id

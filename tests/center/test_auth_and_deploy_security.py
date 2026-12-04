@@ -5,6 +5,7 @@ import asyncio
 import base64
 import dataclasses
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -17,6 +18,14 @@ from codex_deploy.app import create_app
 from codex_deploy.config import Settings
 from codex_deploy.security import SecretBox, redact, token_hash
 from codex_deploy.telegram import TelegramAPI, TelegramError
+from codex_tg import config_defaults
+from codex_tg.updater.config_init import initialize_configurations
+from codex_tg.updater.models import UpdaterPaths
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 from .conftest import ROOT, TEST_PASSWORD, login_and_get_csrf, patch_telegram_binding
 
@@ -182,7 +191,7 @@ def test_one_time_aes_gcm_claim_destroys_secret_and_exposes_components_url(
         json={
             "base_url": "https://relay.example.invalid/v1/",
             "api_key": codex_key,
-            "model": "gpt-5.6-sol",
+            "model": "gpt-6.2-sol",
             "reasoning_effort": "max",
             "plan_reasoning_effort": "max",
             "claude_base_url": "https://claude-relay.example.invalid/",
@@ -356,7 +365,7 @@ def test_health_endpoint_and_frontend_clean_of_legacy_features(center_client: Te
     body = health.json()
     assert body["status"] == "ok"
     assert body["database"] is True
-    assert body["schema_version"] == 3
+    assert body["schema_version"] == 4
     assert body["release"] == "3.0.0"
     assert "components_release" in body
     assert "components_signature_valid" in body
@@ -523,24 +532,233 @@ def test_deployment_request_url_and_field_validation_edge_cases(
     )
     assert bad_http.status_code == 422
 
-    # Invalid model / plan_reasoning_effort / claude_effort rejected.
+    # Invalid model / plan_reasoning_effort / claude_effort / whitespace or control chars in base_url rejected.
     for payload in (
         {"model": "bad model with spaces"},
         {"plan_reasoning_effort": "invalid-plan"},
         {"claude_effort": "invalid-claude"},
+        {"base_url": "https://relay.example.com/v1\nfoo", "api_key": "sk-ctrl-url-12345"},
+        {"base_url": "https://relay.example.com/v1 foo", "api_key": "sk-space-url-12345"},
+        {"claude_base_url": "https://claude.example.com/v1\tbar", "claude_api_key": "sk-tab-url-12345"},
     ):
-        assert (
-            center_client.post("/codex-deploy/api/deployments", json=payload, headers=headers).status_code == 422
-        ), payload
+        bad_resp = center_client.post("/codex-deploy/api/deployments", json=payload, headers=headers)
+        assert bad_resp.status_code == 422, payload
+        assert "sk-ctrl-url-12345" not in bad_resp.text
+        assert "sk-space-url-12345" not in bad_resp.text
+        assert "sk-tab-url-12345" not in bad_resp.text
 
-    # Loopback HTTP accepted after Telegram binding.
+    # Loopback HTTP accepted after Telegram binding when paired with API keys.
     center_client.post("/codex-deploy/api/telegram/verify", json={"bot_token": "900100:" + "L" * 30}, headers=headers)
     center_client.get("/codex-deploy/api/telegram/bind")
     ok_local = center_client.post(
         "/codex-deploy/api/deployments",
-        json={"base_url": "http://127.0.0.1:4000/v1", "claude_base_url": "http://localhost:4001"},
+        json={
+            "base_url": "http://127.0.0.1:4000/v1",
+            "api_key": "local-codex-key",
+            "claude_base_url": "http://localhost:4001",
+            "claude_api_key": "local-claude-key",
+        },
         headers=headers,
     )
     assert ok_local.status_code == 200
     assert center_client.get("/codex-deploy/api/deployments/does-not-exist").status_code == 404
     assert center_client.get("/codex-deploy/i/short").status_code == 404
+
+
+def test_deployment_model_names_efforts_and_paired_credentials_validation(
+    center_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 8 Codex efforts, Claude [1m] models, invalid model rejection, and paired credentials."""
+    patch_telegram_binding(monkeypatch)
+    csrf = login_and_get_csrf(center_client)
+    headers = {"X-CSRF-Token": csrf}
+
+    center_client.post(
+        "/codex-deploy/api/telegram/verify",
+        json={"bot_token": "900100:" + "V" * 30},
+        headers=headers,
+    )
+    assert center_client.get("/codex-deploy/api/telegram/bind").json()["bound"] is True
+
+    # Half-paired credentials must be rejected with 422 and clear Chinese guidance (never echoing keys).
+    for bad_creds, expected_msg in (
+        ({"base_url": "https://relay.example.invalid/v1"}, "Codex API Key"),
+        ({"api_key": "sk-only-codex-secret-123456"}, "Codex Base URL"),
+        ({"claude_base_url": "https://claude.example.invalid"}, "Claude API Key"),
+        ({"claude_api_key": "sk-only-claude-secret-654321"}, "Claude Base URL"),
+    ):
+        resp = center_client.post("/codex-deploy/api/deployments", json=bad_creds, headers=headers)
+        assert resp.status_code == 422, bad_creds
+        assert expected_msg in resp.text
+        assert "sk-only-codex-secret-123456" not in resp.text
+        assert "sk-only-claude-secret-654321" not in resp.text
+
+    # Invalid / path-traversal model identifiers must be rejected with 422.
+    for bad_model in ("../etc/passwd", "opus[]", "bad model", "a..b"):
+        assert (
+            center_client.post(
+                "/codex-deploy/api/deployments",
+                json={"model": bad_model},
+                headers=headers,
+            ).status_code
+            == 422
+        ), bad_model
+        assert (
+            center_client.post(
+                "/codex-deploy/api/deployments",
+                json={"claude_model": bad_model},
+                headers=headers,
+            ).status_code
+            == 422
+        ), bad_model
+
+    # Both credentials empty + all 8 Codex efforts (including none & ultra) + Claude [1m] accepted.
+    for codex_effort in ("none", "ultra"):
+        for claude_model in ("opus[1m]", "sonnet[1m]", "claude-opus-4-6[1m]"):
+            ok = center_client.post(
+                "/codex-deploy/api/deployments",
+                json={
+                    "model": "gpt-6.2-sol",
+                    "reasoning_effort": codex_effort,
+                    "plan_reasoning_effort": "ultra" if codex_effort == "none" else "none",
+                    "claude_model": claude_model,
+                    "claude_effort": "max",
+                },
+                headers=headers,
+            )
+            assert ok.status_code == 200, (codex_effort, claude_model, ok.text)
+
+
+def test_deploy_claim_to_config_init_template_inheritance_and_override_roundtrip(
+    center_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """End-to-end: /config save -> blank deploy inherits template -> explicit deploy overrides only set keys."""
+    patch_telegram_binding(monkeypatch)
+    csrf = login_and_get_csrf(center_client)
+    headers = {"X-CSRF-Token": csrf}
+
+    # 1. Administrator saves customized templates via /api/config/templates.
+    custom_codex = config_defaults.render_codex_config(
+        config_defaults.CodexTemplateOptions(
+            model="gpt-6.2-astra",
+            effort="medium",
+            plan_effort="ultra",
+        )
+    )
+    custom_claude = config_defaults.render_claude_settings(
+        config_defaults.ClaudeTemplateOptions(model="opus[1m]", effort="max")
+    )
+    assert (
+        center_client.post(
+            "/codex-deploy/api/config/templates",
+            json={"engine": "codex", "content": custom_codex},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        center_client.post(
+            "/codex-deploy/api/config/templates",
+            json={"engine": "claude", "content": custom_claude},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+
+    center_client.post(
+        "/codex-deploy/api/telegram/verify",
+        json={"bot_token": "900100:" + "E" * 30},
+        headers=headers,
+    )
+    assert center_client.get("/codex-deploy/api/telegram/bind").json()["bound"] is True
+
+    # 2. Blank model/effort deployment inherits every default from the authoritative signed template.
+    dep_inherit = center_client.post(
+        "/codex-deploy/api/deployments",
+        json={
+            "base_url": "https://relay.example.invalid/v1",
+            "api_key": "sk-inherit-codex-123456",
+            "model": "",
+            "reasoning_effort": "",
+            "plan_reasoning_effort": "",
+            "claude_base_url": "https://claude.example.invalid",
+            "claude_api_key": "sk-inherit-claude-654321",
+            "claude_model": "",
+            "claude_effort": "",
+        },
+        headers=headers,
+    )
+    assert dep_inherit.status_code == 200, dep_inherit.text
+    raw_token_1 = dep_inherit.json()["command"].split("/i/", 1)[1].split()[0]
+    claim_1 = center_client.post(f"/codex-deploy/api/install/claim/{raw_token_1}", json={}).json()
+    assert claim_1["model"] == ""
+    assert claim_1["reasoning_effort"] == ""
+    assert claim_1["plan_reasoning_effort"] == ""
+    assert claim_1["claude_model"] == ""
+    assert claim_1["claude_effort"] == ""
+
+    root_1 = tmp_path / "vps-inherit"
+    paths_1 = UpdaterPaths(
+        root=root_1,
+        codex_home=root_1 / "codex_home",
+        env_file=root_1 / "codex-tg.env",
+        release_public_key=root_1 / "release.pub",
+        config_public_key=root_1 / "config.pub",
+    )
+    initialize_configurations(claim_1, paths=paths_1, target_env=paths_1.env_file, write_state=True, env={})
+
+    codex_cfg_1 = tomllib.loads((paths_1.codex_home / "config.toml").read_text(encoding="utf-8"))
+    claude_cfg_1 = json.loads(paths_1.claude_settings_path.read_text(encoding="utf-8"))
+    env_text_1 = paths_1.env_file.read_text(encoding="utf-8")
+    assert codex_cfg_1["model"] == "gpt-6.2-astra"
+    assert codex_cfg_1["model_reasoning_effort"] == "medium"
+    assert codex_cfg_1["plan_mode_reasoning_effort"] == "ultra"
+    assert claude_cfg_1["model"] == "opus[1m]"
+    assert claude_cfg_1["effortLevel"] == "max"
+    assert 'CODEX_TG_MODEL="gpt-6.2-astra"' in env_text_1
+    assert 'CODEX_TG_REASONING_EFFORT="medium"' in env_text_1
+    assert 'CODEX_TG_PLAN_REASONING_EFFORT="ultra"' in env_text_1
+    assert 'CLAUDE_CODE_MODEL="opus[1m]"' in env_text_1
+    assert 'CLAUDE_CODE_EFFORT="max"' in env_text_1
+
+    # 3. Partial explicit override overrides ONLY specified keys while retaining template efforts.
+    dep_override = center_client.post(
+        "/codex-deploy/api/deployments",
+        json={
+            "base_url": "https://relay.example.invalid/v1",
+            "api_key": "sk-override-codex-123456",
+            "model": "gpt-6.2-sol",
+            "claude_base_url": "https://claude.example.invalid",
+            "claude_api_key": "sk-override-claude-654321",
+            "claude_model": "sonnet[1m]",
+        },
+        headers=headers,
+    )
+    assert dep_override.status_code == 200, dep_override.text
+    raw_token_2 = dep_override.json()["command"].split("/i/", 1)[1].split()[0]
+    claim_2 = center_client.post(f"/codex-deploy/api/install/claim/{raw_token_2}", json={}).json()
+
+    root_2 = tmp_path / "vps-override"
+    paths_2 = UpdaterPaths(
+        root=root_2,
+        codex_home=root_2 / "codex_home",
+        env_file=root_2 / "codex-tg.env",
+        release_public_key=root_2 / "release.pub",
+        config_public_key=root_2 / "config.pub",
+    )
+    initialize_configurations(claim_2, paths=paths_2, target_env=paths_2.env_file, write_state=True, env={})
+
+    codex_cfg_2 = tomllib.loads((paths_2.codex_home / "config.toml").read_text(encoding="utf-8"))
+    claude_cfg_2 = json.loads(paths_2.claude_settings_path.read_text(encoding="utf-8"))
+    env_text_2 = paths_2.env_file.read_text(encoding="utf-8")
+    assert codex_cfg_2["model"] == "gpt-6.2-sol"
+    assert codex_cfg_2["model_reasoning_effort"] == "medium"
+    assert codex_cfg_2["plan_mode_reasoning_effort"] == "ultra"
+    assert claude_cfg_2["model"] == "sonnet[1m]"
+    assert claude_cfg_2["effortLevel"] == "max"
+    assert 'CODEX_TG_MODEL="gpt-6.2-sol"' in env_text_2
+    assert 'CLAUDE_CODE_MODEL="sonnet[1m]"' in env_text_2
+    assert 'CLAUDE_CODE_EFFORT="max"' in env_text_2

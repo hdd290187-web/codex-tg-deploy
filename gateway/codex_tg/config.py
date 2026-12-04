@@ -4,6 +4,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config_defaults import (
+    DEFAULT_CLAUDE_EFFORT,
+    DEFAULT_CLAUDE_MODEL,
+    DEFAULT_CODEX_EFFORT,
+    DEFAULT_CODEX_MODEL,
+    DEFAULT_CODEX_PLAN_EFFORT,
+)
+
 
 def required(name: str) -> str:
     value = os.getenv(name, "").strip()
@@ -39,8 +47,8 @@ class Config:
     max_upload_bytes: int
     upload_retention_days: int
     # Optional second-engine settings.
-    claude_model: str = "sonnet"
-    claude_effort: str = "high"
+    claude_model: str = DEFAULT_CLAUDE_MODEL
+    claude_effort: str = DEFAULT_CLAUDE_EFFORT
     claude_base_url: str | None = None
     claude_api_key: str | None = None
     environment_file: Path | None = None
@@ -49,15 +57,19 @@ class Config:
 
     @classmethod
     def from_env(cls) -> Config:
+        raw_effort = os.getenv("CODEX_TG_REASONING_EFFORT", "").strip()
+        reasoning_effort = raw_effort or DEFAULT_CODEX_EFFORT
+        raw_plan_effort = os.getenv("CODEX_TG_PLAN_REASONING_EFFORT", "").strip()
+        plan_reasoning_effort = (
+            raw_plan_effort or (raw_effort if raw_effort else DEFAULT_CODEX_PLAN_EFFORT)
+        )
         return cls(
             telegram_token=required("TELEGRAM_BOT_TOKEN"),
             allowed_user_id=int(required("ALLOWED_USER_ID")),
             allowed_chat_id=int(required("ALLOWED_CHAT_ID")),
-            model=os.getenv("CODEX_TG_MODEL", "gpt-5.6-sol") or "gpt-5.6-sol",
-            reasoning_effort=os.getenv("CODEX_TG_REASONING_EFFORT", "xhigh") or "xhigh",
-            plan_reasoning_effort=os.getenv(
-                "CODEX_TG_PLAN_REASONING_EFFORT", os.getenv("CODEX_TG_REASONING_EFFORT", "xhigh") or "xhigh"
-            ).strip(),
+            model=os.getenv("CODEX_TG_MODEL", "").strip() or DEFAULT_CODEX_MODEL,
+            reasoning_effort=reasoning_effort,
+            plan_reasoning_effort=plan_reasoning_effort,
             release_base_url=required("CODEX_TG_RELEASE_BASE_URL").rstrip("/"),
             release_public_key_path=Path(
                 os.getenv("CODEX_TG_RELEASE_PUBLIC_KEY", "").strip()
@@ -70,9 +82,8 @@ class Config:
             version=version_from_release_file(os.getenv("CODEX_TG_VERSION", "3.0.4")),
             max_upload_bytes=int(os.getenv("CODEX_TG_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024))),
             upload_retention_days=max(1, int(os.getenv("CODEX_TG_UPLOAD_RETENTION_DAYS", "7"))),
-            claude_model=os.getenv("CLAUDE_CODE_MODEL", "sonnet").strip()
-            or "sonnet",
-            claude_effort=os.getenv("CLAUDE_CODE_EFFORT", "high").strip() or "high",
+            claude_model=os.getenv("CLAUDE_CODE_MODEL", "").strip() or DEFAULT_CLAUDE_MODEL,
+            claude_effort=os.getenv("CLAUDE_CODE_EFFORT", "").strip() or DEFAULT_CLAUDE_EFFORT,
             claude_base_url=os.getenv("ANTHROPIC_BASE_URL", "").strip() or None,
             claude_api_key=(
                 os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip()

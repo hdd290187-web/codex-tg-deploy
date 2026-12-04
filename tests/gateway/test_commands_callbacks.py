@@ -368,8 +368,9 @@ async def test_settings_full_flow_engine_model_effort_endpoint_instructions_grou
 
         custom_btn = next(b for b in _flatten_buttons(tg.edits[-1]["keyboard"]) if ":custom:0" in b["callback_data"])
         await gw.handle_callback(make_callback(custom_btn["callback_data"], message_id=mid))
-        await gw.handle_message(make_message("claude-opus-4-7", message_id=2))
-        assert gw.workspace_manager.get_workspace(dm_ws).model == "claude-opus-4-7"  # type: ignore[union-attr]
+        assert "gpt-6.2-sol" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message("opus[1m]", message_id=2))
+        assert gw.workspace_manager.get_workspace(dm_ws).model == "opus[1m]"  # type: ignore[union-attr]
 
         # 3) Effort / Plan Effort (all 5 Claude levels including max)
         await gw.handle_callback(make_callback("cfg:effort", message_id=mid))
@@ -465,7 +466,7 @@ async def test_syncconfig_three_way_merge_conflict_resolution_status_and_export(
     # Pre-seed a conflicting local Codex config.toml (model differs from template).
     codex_home = tmp_path / "codex_home"
     codex_home.mkdir(exist_ok=True)
-    local_conflict = codex_template.replace('model = "gpt-5.6-sol"', 'model = "local-custom-model"')
+    local_conflict = codex_template.replace('model = "gpt-6.2-sol"', 'model = "local-custom-model"')
     (codex_home / "config.toml").write_text(local_conflict, encoding="utf-8")
 
     gw, codex, claude, tg, _catalog = await _make_env(tmp_path, monkeypatch)
@@ -484,7 +485,7 @@ async def test_syncconfig_three_way_merge_conflict_resolution_status_and_export(
         assert "同步完成" in tg.sent[-1]["text"]
         assert codex.reload_count == 1
         assert claude.reload_count == 1
-        assert 'model = "gpt-5.6-sol"' in (codex_home / "config.toml").read_text("utf-8")
+        assert 'model = "gpt-6.2-sol"' in (codex_home / "config.toml").read_text("utf-8")
 
         # 3) /syncconfig status
         await gw.handle_message(make_message("/syncconfig status", message_id=2))

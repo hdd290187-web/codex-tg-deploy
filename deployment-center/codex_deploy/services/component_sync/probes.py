@@ -25,7 +25,7 @@ from .models import (
 
 
 def build_codex_probe_script(expected_version: str, *, verify_version: bool = True) -> str:
-    """Build a standalone Python probe checking Codex 0.173.0+ SDK/protocol symbols."""
+    """Build a standalone Python probe checking Codex 0.174.0+ SDK/protocol symbols."""
     payload = json.dumps(
         {"expected_version": expected_version, "verify_version": verify_version},
         ensure_ascii=True,
@@ -253,7 +253,7 @@ def check_claude_manifest(candidate: ClaudeReleaseCandidate) -> VerificationChec
 
 
 def check_claude_v3_settings() -> VerificationCheck:
-    """Validate the authoritative Claude v3.0 settings template and all 5 effort levels."""
+    """Validate the authoritative Claude v3.1 settings template and all 5 effort levels."""
     start = time.monotonic()
     import_fn = resolve_package_attr("_import_gateway_config_modules", _import_gateway_config_modules)
     config_defaults, _ = import_fn()
@@ -275,6 +275,6 @@ def check_claude_v3_settings() -> VerificationCheck:
     return VerificationCheck(
         "claude_v3_settings_validation",
         True,
-        "Claude v3.0 权威模板（bypassPermissions + 5 档 effort）校验通过",
+        "Claude v3.1 权威模板（bypassPermissions + 5 档 effort）校验通过",
         elapsed,
     )

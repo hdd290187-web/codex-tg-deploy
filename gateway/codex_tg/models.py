@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import re
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -13,9 +12,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from .config_defaults import MODEL_NAME_RE, is_valid_model_name
 from .credentials import validate_url
 
-MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+MODEL_ID = MODEL_NAME_RE
 
 
 class ModelDiscoveryError(RuntimeError):
@@ -167,7 +167,7 @@ class ModelCatalog:
                 if not isinstance(item, dict):
                     continue
                 model = item.get("id", item.get("model"))
-                if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
+                if not is_valid_model_name(model):
                     continue
                 valid_rows += 1
                 if item.get("available") is False or item.get("enabled") is False:

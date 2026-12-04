@@ -9,12 +9,27 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover - Python 3.10 compatibility (Ubuntu 22.04)
     import tomli as tomllib
+
+# Canonical JSON SHA-256 fingerprints of unmodified legacy v3.0.x default templates.
+_LEGACY_V300_CODEX_CANON_SHA256: Final[str] = (
+    "bb117c9a105d9b16761e91b4c68515c5dbb62cda3d2230f6957b2ee7e46bca9e"
+)
+_LEGACY_V301_CODEX_CANON_SHA256: Final[str] = (
+    "dceb2296343937c576d38c99971c2b4535b2892faf859b5a4028088350d5b1dc"
+)
+_LEGACY_V30X_CLAUDE_CANON_SHA256: Final[str] = (
+    "7d3ea64cc32f8e965b329bc8b1ab2bb0aae762434ec33df63850fee5b248a1e2"
+)
+_LEGACY_CODEX_DEFAULT_HASHES: Final[frozenset[str]] = frozenset(
+    {_LEGACY_V300_CODEX_CANON_SHA256, _LEGACY_V301_CODEX_CANON_SHA256}
+)
+_MANIFEST_VERSION_META_KEY: Final[str] = "config_manifest_version"
 
 CORE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -126,7 +141,23 @@ CREATE TABLE IF NOT EXISTS component_sync_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_component_sync_jobs_created
     ON component_sync_jobs(created_at DESC);
+CREATE TABLE IF NOT EXISTS center_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 """
+
+
+def _canonical_doc_sha256(parsed: object) -> str:
+    """Compute a stable SHA-256 fingerprint for a parsed TOML/JSON document."""
+    canonical = json.dumps(
+        parsed,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
 
 
 def _import_config_defaults() -> Any:
@@ -194,6 +225,11 @@ class Database:
                     (1, "001_v3_core_schema", self._migration_001_core_schema),
                     (2, "002_upgrade_legacy_config_templates_to_v3", self._migration_002_upgrade_legacy_templates),
                     (3, "003_v301_codex_websocket_default", self._migration_003_v301_codex_websocket_default),
+                    (
+                        4,
+                        "004_v310_defaults_and_manifest_counter",
+                        self._migration_004_v310_defaults_and_manifest_counter,
+                    ),
                 )
                 applied_rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
                 applied = {int(row["version"]) for row in applied_rows}
@@ -297,11 +333,10 @@ class Database:
 
     @staticmethod
     def _migration_003_v301_codex_websocket_default(conn: sqlite3.Connection) -> None:
-        """Upgrade unmodified v3.0.0 default Codex template to v3.0.1 HTTP SSE default.
+        """Upgrade unmodified v3.0.0 default Codex template via canonical fingerprint.
 
-        Fresh databases remain empty (virtual v0 uses v3.0.1 default). Customized templates
-        and templates already on v3.0.1 (e.g. direct v2.4.1 -> v3.0.1 migration) are left
-        untouched with zero duplicate revisions.
+        Fresh databases remain empty (virtual v0 uses the current default). Customized
+        templates and templates already upgraded are left untouched with zero duplicate revisions.
         """
         latest_row = conn.execute(
             "SELECT version, content FROM config_templates WHERE engine='codex' ORDER BY version DESC LIMIT 1"
@@ -315,27 +350,130 @@ class Database:
         except (tomllib.TOMLDecodeError, UnicodeError):
             return
 
-        defaults = _import_config_defaults()
-        v300_default_doc = defaults.build_codex_config(
-            defaults.CodexTemplateOptions(supports_websockets=True)
-        )
-        if parsed != v300_default_doc:
+        if _canonical_doc_sha256(parsed) != _LEGACY_V300_CODEX_CANON_SHA256:
             return
 
+        defaults = _import_config_defaults()
         next_version = int(latest_row["version"]) + 1
-        v301_content = str(defaults.render_codex_config())
-        v301_sha = hashlib.sha256(v301_content.encode("utf-8")).hexdigest()
+        upgraded_content = str(defaults.render_codex_config())
+        upgraded_sha = hashlib.sha256(upgraded_content.encode("utf-8")).hexdigest()
         conn.execute(
             """INSERT INTO config_templates(
                 engine, version, content, sha256, created_at, schema_era, note
-            ) VALUES('codex', ?, ?, ?, ?, 'v3.0', ?)""",
+            ) VALUES('codex', ?, ?, ?, ?, 'v3.1', ?)""",
             (
                 next_version,
-                v301_content,
-                v301_sha,
+                upgraded_content,
+                upgraded_sha,
                 int(time.time()),
-                "v3.0.1 权威默认模板（默认走 HTTP SSE，按需启用 WebSocket）",
+                "v3.1.0 权威默认模板（默认走 HTTP SSE，默认 gpt-6.2-sol，窗口由 Runtime 自适应）",
             ),
+        )
+
+    @staticmethod
+    def _migration_004_v310_defaults_and_manifest_counter(conn: sqlite3.Connection) -> None:
+        """Create ``center_meta``, upgrade unmodified v3.0.x defaults, and seed manifest counter."""
+        now = int(time.time())
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS center_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            )"""
+        )
+
+        # Snapshot baseline before any template revisions are appended by migration 004.
+        snap_rows = conn.execute("SELECT version FROM config_template_snapshots").fetchall()
+        snap_max = 0
+        for snap_row in snap_rows:
+            try:
+                parsed_ver = int(str(snap_row["version"]).strip())
+            except (TypeError, ValueError):
+                continue
+            if parsed_ver > snap_max:
+                snap_max = parsed_ver
+
+        pre_codex_row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM config_templates WHERE engine='codex'"
+        ).fetchone()
+        pre_claude_row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM config_templates WHERE engine='claude'"
+        ).fetchone()
+        pre_codex_v = int(pre_codex_row["v"]) if pre_codex_row else 0
+        pre_claude_v = int(pre_claude_row["v"]) if pre_claude_row else 0
+        pre_004_sum = pre_codex_v + pre_claude_v
+
+        defaults = _import_config_defaults()
+        upgraded_any = False
+
+        latest_codex = conn.execute(
+            "SELECT version, content FROM config_templates WHERE engine='codex' ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        if latest_codex is not None:
+            raw_codex = str(latest_codex["content"]).lstrip("\ufeff")
+            try:
+                parsed_codex: object = tomllib.loads(raw_codex)
+            except (tomllib.TOMLDecodeError, UnicodeError):
+                parsed_codex = None
+            if parsed_codex is not None and _canonical_doc_sha256(parsed_codex) in _LEGACY_CODEX_DEFAULT_HASHES:
+                next_codex_ver = int(latest_codex["version"]) + 1
+                codex_v31 = str(defaults.render_codex_config())
+                codex_sha = hashlib.sha256(codex_v31.encode("utf-8")).hexdigest()
+                conn.execute(
+                    """INSERT INTO config_templates(
+                        engine, version, content, sha256, created_at, schema_era, note
+                    ) VALUES('codex', ?, ?, ?, ?, 'v3.1', ?)""",
+                    (
+                        next_codex_ver,
+                        codex_v31,
+                        codex_sha,
+                        now,
+                        "v3.1.0 权威默认模板（默认 gpt-6.2-sol，窗口由 Runtime 自适应）",
+                    ),
+                )
+                upgraded_any = True
+
+        latest_claude = conn.execute(
+            "SELECT version, content FROM config_templates WHERE engine='claude' ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        if latest_claude is not None:
+            raw_claude = str(latest_claude["content"]).lstrip("\ufeff")
+            try:
+                parsed_claude: object = json.loads(raw_claude)
+            except (ValueError, UnicodeError):
+                parsed_claude = None
+            if parsed_claude is not None and _canonical_doc_sha256(parsed_claude) == _LEGACY_V30X_CLAUDE_CANON_SHA256:
+                next_claude_ver = int(latest_claude["version"]) + 1
+                claude_v31 = str(defaults.render_claude_settings())
+                claude_sha = hashlib.sha256(claude_v31.encode("utf-8")).hexdigest()
+                conn.execute(
+                    """INSERT INTO config_templates(
+                        engine, version, content, sha256, created_at, schema_era, note
+                    ) VALUES('claude', ?, ?, ?, ?, 'v3.1', ?)""",
+                    (
+                        next_claude_ver,
+                        claude_v31,
+                        claude_sha,
+                        now,
+                        "v3.1.0 权威默认模板（精简空表，默认 sonnet / high）",
+                    ),
+                )
+                upgraded_any = True
+
+        has_any_templates = pre_codex_v > 0 or pre_claude_v > 0
+        has_any_snapshots = bool(snap_rows)
+        base_ver = max(snap_max, pre_004_sum)
+        if not has_any_templates and not has_any_snapshots:
+            manifest_version = 0
+        elif upgraded_any:
+            manifest_version = max(base_ver, 0) + 1
+        else:
+            manifest_version = base_ver
+
+        conn.execute(
+            """INSERT INTO center_meta(key, value, updated_at) VALUES(?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+            (_MANIFEST_VERSION_META_KEY, str(manifest_version), now),
         )
 
     def schema_version(self) -> int:
@@ -680,6 +818,55 @@ class Database:
         finally:
             conn.close()
 
+    def legacy_config_template(self, engine: str, archive_id: int) -> dict[str, Any] | None:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                """SELECT id, engine, original_version, content, sha256, created_at, archived_at, reason
+                   FROM config_template_legacy_archive
+                   WHERE engine=? AND id=?""",
+                (engine, archive_id),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    def get_manifest_version(self) -> int:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT value FROM center_meta WHERE key=?",
+                (_MANIFEST_VERSION_META_KEY,),
+            ).fetchone()
+            if row is None:
+                return 0
+            try:
+                return max(0, int(str(row["value"]).strip()))
+            except (TypeError, ValueError):
+                return 0
+        finally:
+            conn.close()
+
+    def set_manifest_version(self, version: int) -> None:
+        if version < 0:
+            raise ValueError("manifest version must be non-negative")
+        now = int(time.time())
+        with self._lock:
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """INSERT INTO center_meta(key, value, updated_at) VALUES(?, ?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                    (_MANIFEST_VERSION_META_KEY, str(version), now),
+                )
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
     def next_config_template_version(self, engine: str) -> int:
         conn = self.connect()
         try:
@@ -697,7 +884,7 @@ class Database:
         content: str,
         sha256: str,
         *,
-        schema_era: str = "v3.0",
+        schema_era: str = "v3.1",
         note: str = "",
     ) -> int:
         with self._lock:
@@ -728,9 +915,10 @@ class Database:
         *,
         engine: str,
         expected_version: int,
+        expected_manifest_version: int,
         content: str,
         sha256: str,
-        schema_era: str = "v3.0",
+        schema_era: str = "v3.1",
         note: str = "",
         snapshot_version: str,
         codex_version: int,
@@ -741,7 +929,7 @@ class Database:
         envelope_json: str,
         created_at: int,
     ) -> int:
-        """Atomically persist a template revision and its signed snapshot in one transaction."""
+        """Atomically persist a template revision, signed snapshot, and manifest counter."""
         with self._lock:
             conn = self.connect()
             try:
@@ -755,6 +943,24 @@ class Database:
                     raise RuntimeError(
                         f"concurrent config template update detected for {engine}: "
                         f"expected v{expected_version}, found v{actual_next}"
+                    )
+                meta_row = conn.execute(
+                    "SELECT value FROM center_meta WHERE key=?",
+                    (_MANIFEST_VERSION_META_KEY,),
+                ).fetchone()
+                current_manifest = 0
+                if meta_row is not None:
+                    try:
+                        current_manifest = max(0, int(str(meta_row["value"]).strip()))
+                    except (TypeError, ValueError):
+                        current_manifest = 0
+                if (
+                    current_manifest + 1 != expected_manifest_version
+                    or snapshot_version != str(expected_manifest_version)
+                ):
+                    raise RuntimeError(
+                        "concurrent config manifest update detected: "
+                        f"expected manifest v{expected_manifest_version}, found v{current_manifest + 1}"
                     )
                 conn.execute(
                     """INSERT INTO config_templates(
@@ -777,6 +983,11 @@ class Database:
                         envelope_json,
                         created_at,
                     ),
+                )
+                conn.execute(
+                    """INSERT OR REPLACE INTO center_meta(key, value, updated_at)
+                       VALUES(?, ?, ?)""",
+                    (_MANIFEST_VERSION_META_KEY, str(expected_manifest_version), created_at),
                 )
                 conn.commit()
                 return expected_version
@@ -818,6 +1029,16 @@ class Database:
                         now,
                     ),
                 )
+                try:
+                    ver_int = int(str(version).strip())
+                except (TypeError, ValueError):
+                    ver_int = -1
+                if ver_int >= 0:
+                    conn.execute(
+                        """INSERT OR REPLACE INTO center_meta(key, value, updated_at)
+                           VALUES(?, ?, ?)""",
+                        (_MANIFEST_VERSION_META_KEY, str(ver_int), now),
+                    )
                 conn.commit()
                 return int(cursor.lastrowid or 0)
             except BaseException:

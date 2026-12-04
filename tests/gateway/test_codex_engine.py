@@ -1,4 +1,4 @@
-"""Comprehensive tests for CodexEngine (0.173.0) and EngineRegistry."""
+"""Comprehensive tests for CodexEngine (0.174.0) and EngineRegistry."""
 from __future__ import annotations
 
 import ast
@@ -749,7 +749,7 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     prompt_store.save("Always reply in concise Chinese.")
 
     config = CodexEngineConfig(
-        default_model="gpt-5.6-sol",
+        default_model="gpt-6.2-sol",
         default_effort="xhigh",
         plan_reasoning_effort="max",
         endpoint_base_url="https://relay.example.com/v1",
@@ -809,7 +809,7 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     )
     start_call = clients[0].thread_start_calls[0]
     assert start_call["cwd"] == "/workspace/alpha"
-    assert start_call["model"] == "gpt-5.6-sol"
+    assert start_call["model"] == "gpt-6.2-sol"
     assert start_call["model_provider"] == "codex_tg"
     assert start_call["config"] == {"plan_mode_reasoning_effort": "max"}
     assert start_call["developer_instructions"] == (
@@ -1134,7 +1134,7 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
                                 message="done",
                             ),
                         },
-                        model="gpt-5.6-sol",
+                        model="gpt-6.2-sol",
                         prompt="parallel review",
                         reasoning_effort=v2.ReasoningEffort.high,
                         receiver_thread_ids=[
@@ -1164,7 +1164,7 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
                     root=v2.CollabAgentToolCallThreadItem(
                         id="collab-summary",
                         agents_states={},
-                        model="gpt-5.6-sol",
+                        model="gpt-6.2-sol",
                         prompt="list agents",
                         reasoning_effort=None,
                         receiver_thread_ids=[],
@@ -1188,7 +1188,7 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
                         agent_path="agents/reviewer",
                         agent_thread_id="sub-rev-1",
                         kind=v2.SubAgentActivityKind.started,
-                        model="gpt-5.6-sol",
+                        model="gpt-6.2-sol",
                         reasoning_effort=v2.ReasoningEffort.medium,
                         type="subAgentActivity",
                     )
@@ -2597,7 +2597,7 @@ async def test_run_goal_after_restart_resumes_uncached_session_first(
     prompt_store = PromptStore(tmp_path / "pre-instructions.txt")
     prompt_store.save("Global pre-instruction")
     config = CodexEngineConfig(
-        default_model="gpt-5.6-sol",
+        default_model="gpt-6.2-sol",
         plan_reasoning_effort="max",
         prompt_store=prompt_store,
         prompt_enabled=True,
@@ -2612,7 +2612,7 @@ async def test_run_goal_after_restart_resumes_uncached_session_first(
         session_id="thread-restored-42",
         cwd="/repos/restored",
         workspace_key="chat:9:topic:4",
-        model="gpt-5.6-sol",
+        model="gpt-6.2-sol",
         effort="xhigh",
     )
     raw.goal_scripts["thread-restored-42"] = [
@@ -2673,7 +2673,7 @@ async def test_run_goal_after_restart_resumes_uncached_session_first(
     assert resume_call["cwd"] == "/repos/restored"
     assert resume_call["approval_mode"] == ApprovalMode.deny_all
     assert resume_call["sandbox"] == Sandbox.full_access
-    assert resume_call["model"] == "gpt-5.6-sol"
+    assert resume_call["model"] == "gpt-6.2-sol"
     assert resume_call["config"] == {"plan_mode_reasoning_effort": "max"}
     assert resume_call["developer_instructions"] == (
         "Global pre-instruction\n\nExtra task rule"
@@ -3093,7 +3093,7 @@ async def test_compact_cold_session_resumes_first_and_coalesces_concurrent_calls
     prompt_store.save("Keep answers concise.")
     engine, clients = _make_engine(
         CodexEngineConfig(
-            default_model="gpt-5.6-sol",
+            default_model="gpt-6.2-sol",
             plan_reasoning_effort="max",
             endpoint_base_url="https://relay.example.com/v1",
             endpoint_api_key="sk-test-" + "a" * 24,
@@ -3150,7 +3150,7 @@ async def test_compact_cold_session_resumes_first_and_coalesces_concurrent_calls
     assert resume_call["cwd"] == "/workspace/proj-a"
     assert resume_call["approval_mode"] == ApprovalMode.deny_all
     assert resume_call["sandbox"] == Sandbox.full_access
-    assert resume_call["model"] == "gpt-5.6-sol"
+    assert resume_call["model"] == "gpt-6.2-sol"
     assert resume_call["model_provider"] == "codex_tg"
     assert resume_call["developer_instructions"] == "Keep answers concise."
     assert resume_call["config"] == {"plan_mode_reasoning_effort": "max"}

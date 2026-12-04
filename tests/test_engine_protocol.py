@@ -67,7 +67,7 @@ class _InMemoryFakeEngine:
         return EngineCapabilities(
             engine_id=self._engine_id,
             display_name="In-Memory Fake Codex",
-            baseline_version="0.173.0",
+            baseline_version="0.174.0",
             supports_native_goal=True,
             supports_live_steer=True,
             supports_native_compact=True,
@@ -92,7 +92,7 @@ class _InMemoryFakeEngine:
         return EngineHealth(
             healthy=self._started and not self._closed,
             detail="ready" if self._started else "stopped",
-            version="0.173.0",
+            version="0.174.0",
             metadata={"sessions": len(self._sessions)},
         )
 
@@ -111,7 +111,7 @@ class _InMemoryFakeEngine:
             session_id=session_id,
             cwd=cwd,
             workspace_key=workspace_key,
-            model=model or "gpt-5.6-sol",
+            model=model or "gpt-6.2-sol",
             effort=effort or "xhigh",
             metadata={"has_dev_instructions": bool(developer_instructions)},
         )
@@ -134,7 +134,7 @@ class _InMemoryFakeEngine:
             session_id=session_id,
             cwd=cwd,
             workspace_key=workspace_key,
-            model=model or (existing.model if existing else "gpt-5.6-sol"),
+            model=model or (existing.model if existing else "gpt-6.2-sol"),
             effort=effort or (existing.effort if existing else "xhigh"),
             metadata={"has_dev_instructions": bool(developer_instructions)},
         )
@@ -187,7 +187,7 @@ class _InMemoryFakeEngine:
                 status=SubAgentStatus.RUNNING,
                 label="reviewer",
                 action="spawnAgent",
-                model="gpt-5.6-sol",
+                model="gpt-6.2-sol",
                 effort="high",
             ),
         )
@@ -510,7 +510,7 @@ async def test_full_in_memory_engine_workflow() -> None:
     session = await engine.create_session(
         cwd="/srv/project",
         workspace_key="dm:/srv/project",
-        model="gpt-5.6-sol",
+        model="gpt-6.2-sol",
         effort="xhigh",
         developer_instructions="Be thorough.",
     )

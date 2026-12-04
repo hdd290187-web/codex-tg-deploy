@@ -46,7 +46,7 @@ async def _make_gw(
     tg = FakeTelegram()
     catalog = FakeModelCatalog(
         {
-            "codex": [ProviderModel("gpt-5.6-sol", "GPT 5.6")],
+            "codex": [ProviderModel("gpt-6.2-sol", "GPT 6.2")],
             "claude": [ProviderModel("sonnet", "Sonnet")],
         }
     )
@@ -530,5 +530,56 @@ async def test_diagnostics_systemd_release_verify_and_error_branches(
         gw.config.config_public_key_path.unlink()
         missing_cfg_report, _ = await diagnostics.diagnose(gw.router_ctx)
         assert "配置模板：未配置 · 未找到配置模板签名公钥" in missing_cfg_report
+    finally:
+        await gw.close()
+
+
+@pytest.mark.asyncio
+async def test_settings_custom_model_input_uses_is_valid_model_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for Major-2: /settings custom model allows [1m] suffixes and blocks '..' and >128 chars."""
+    gw, _codex, _claude, tg = await _make_gw(tmp_path, monkeypatch)
+    try:
+        ws = gw.workspace_manager.resolve_workspace(2002, chat_type="private")
+        gw.workspace_manager.switch_engine(ws.workspace_key, "claude", registry=gw.registry)
+        gw.workspace_manager.set_model(ws.workspace_key, "sonnet")
+
+        # Open /settings -> model panel -> custom model prompt
+        await gw.handle_message(make_message("/settings", message_id=1))
+        mid = tg.keyboards[-1]["message_id"]
+        await gw.handle_callback(make_callback("cfg:model", message_id=mid))
+        flat_btns = [btn for row in tg.edits[-1]["keyboard"] for btn in row]
+        custom_cb = next(b["callback_data"] for b in flat_btns if ":custom:0" in b["callback_data"])
+        await gw.handle_callback(make_callback(custom_cb, message_id=mid))
+
+        # 1) Reject path traversal ('a..b', 'a/../etc/passwd') and >128-char model ('a' * 125 + '[1m]')
+        for idx, bad_model in enumerate(
+            ("a..b", "a/../etc/passwd", "a" * 125 + "[1m]", "opus[]", "opus[1m"),
+            start=10,
+        ):
+            await gw.handle_message(make_message(bad_model, message_id=idx))
+            err_reply = tg.sent[-1]["text"]
+            assert "模型 ID 格式无效" in err_reply
+            assert "opus[1m]" in err_reply
+            assert ".." in err_reply
+            assert "128" in err_reply
+            # Pending input remains active and model stays unchanged
+            assert gw.pending_inputs.get(ws.workspace_key) is not None
+            current_ws = gw.workspace_manager.get_workspace(ws.workspace_key)
+            assert current_ws is not None and current_ws.model == "sonnet"
+
+        # 2) Accept valid Claude [1m] suffix models ('opus[1m]' and 'sonnet[1m]')
+        await gw.handle_message(make_message("opus[1m]", message_id=20))
+        assert tg.sent[-1]["text"] == "✓ 已将模型设置为 opus[1m]。"
+        assert gw.pending_inputs.get(ws.workspace_key) is None
+        ws_after_opus = gw.workspace_manager.get_workspace(ws.workspace_key)
+        assert ws_after_opus is not None and ws_after_opus.model == "opus[1m]"
+
+        gw.pending_inputs.set(ws.workspace_key, {"kind": "custom_model", "engine": "claude"})
+        await gw.handle_message(make_message("sonnet[1m]", message_id=21))
+        assert tg.sent[-1]["text"] == "✓ 已将模型设置为 sonnet[1m]。"
+        ws_after_sonnet = gw.workspace_manager.get_workspace(ws.workspace_key)
+        assert ws_after_sonnet is not None and ws_after_sonnet.model == "sonnet[1m]"
     finally:
         await gw.close()

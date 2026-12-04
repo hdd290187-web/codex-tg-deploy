@@ -87,6 +87,14 @@ async def config_template_envelope(request: Request) -> Response:
     )
 
 
+@router.get(f"{PREFIX}/api/config/defaults")
+async def config_defaults_view(
+    request: Request,
+    _session: AuthSession = Depends(require_session),
+) -> dict[str, Any]:
+    return get_template_service(request).get_effective_defaults()
+
+
 @router.get(f"{PREFIX}/api/config/templates")
 async def config_templates(
     request: Request,
@@ -94,13 +102,45 @@ async def config_templates(
 ) -> dict[str, Any]:
     svc = get_template_service(request)
     templates = svc.list_templates()
-    snapshot = svc.get_cached_snapshot()
+    effective = svc.get_effective_defaults()
     return {
         "codex": templates["codex"],
         "claude": templates["claude"],
         "legacy_archive": svc.list_legacy_archive(),
-        "manifest_version": snapshot.version,
+        "manifest_version": effective["manifest_version"],
+        "managed_fields": effective["managed_fields"],
+        "baseline": {
+            "codex": effective["codex"]["baseline_version"],
+            "claude": effective["claude"]["baseline_version"],
+        },
     }
+
+
+@router.get(f"{PREFIX}/api/config/templates/default/{{engine}}")
+async def config_template_official_default(
+    engine: str,
+    request: Request,
+    _session: AuthSession = Depends(require_session),
+) -> dict[str, Any]:
+    try:
+        return get_template_service(request).get_official_default(engine)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=exc.args[0]) from None
+
+
+@router.get(f"{PREFIX}/api/config/templates/legacy/{{engine}}/{{archive_id}}")
+async def config_template_legacy_detail(
+    engine: str,
+    archive_id: int,
+    request: Request,
+    _session: AuthSession = Depends(require_session),
+) -> dict[str, Any]:
+    if engine not in {"codex", "claude"}:
+        raise HTTPException(status_code=404, detail="引擎不存在")
+    item = get_template_service(request).get_legacy_template(engine, archive_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="归档模板不存在")
+    return item
 
 
 @router.get(f"{PREFIX}/api/config/templates/{{engine}}/{{version}}")

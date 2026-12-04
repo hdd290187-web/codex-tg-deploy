@@ -1,7 +1,7 @@
 """Unified AgentEngine protocol contract and streaming event types.
 
 This module freezes the engine-agnostic contract shared by:
-- Phase 2 engine implementations (Codex 0.173.0 and Claude Code 2.1.332) and
+- Phase 2 engine implementations (Codex 0.174.0 and Claude Code 2.1.332) and
   the EngineRegistry;
 - Phase 3 commander orchestration (WorkspaceManager, TaskScheduler,
   ProgressBoard, Steer routing, Topics concurrency, /goal, /compact, /stop).

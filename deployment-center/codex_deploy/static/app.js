@@ -484,14 +484,14 @@
         body: JSON.stringify({
           base_url: byId("base-url").value,
           api_key: byId("api-key").value,
-          model: byId("model").value || "gpt-5.6-sol",
+          model: byId("model").value,
           reasoning_effort: byId("effort").value,
           plan_reasoning_effort: byId("custom-plan").checked ? byId("plan-effort").value : null,
           codex_pre_instructions_enabled: byId("codex-prompt-enabled").checked,
           codex_pre_instructions: codexPromptText(),
           claude_base_url: byId("claude-base-url").value,
           claude_api_key: byId("claude-api-key").value,
-          claude_model: byId("claude-model").value || "sonnet",
+          claude_model: byId("claude-model").value,
           claude_effort: byId("claude-effort").value,
         }),
       });

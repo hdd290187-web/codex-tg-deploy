@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata as importlib_metadata
 import json
 import re
 from pathlib import Path
@@ -65,11 +66,12 @@ def test_path_a_real_local_codex_sandbox_and_auto_publish_and_no_update(
     key_material: KeyMaterial,
     tmp_path: Path,
 ) -> None:
-    """Path A: real local openai-codex 0.173.0 + bundled codex smoke, auto-sign, and NO_UPDATE."""
+    """Path A: real local openai-codex + bundled codex smoke, auto-sign, and NO_UPDATE."""
+    local_codex_version = importlib_metadata.version("openai-codex")
     fake_claude = create_fake_claude_cli(tmp_path / "bin", CLAUDE_BASELINE_VERSION)
-    baseline_candidate = make_component_candidate(CODEX_BASELINE_VERSION, CLAUDE_BASELINE_VERSION)
+    baseline_candidate = make_component_candidate(local_codex_version, CLAUDE_BASELINE_VERSION)
 
-    # Real IsolatedSandboxVerifier executes local openai-codex 0.173.0 probe + bundled codex + config_audit.
+    # Real IsolatedSandboxVerifier executes local openai-codex probe + bundled codex + config_audit.
     real_verifier = IsolatedSandboxVerifier(
         allow_local_codex_shortcut=True,
         claude_binary_override=fake_claude,
@@ -112,8 +114,8 @@ def test_path_a_real_local_codex_sandbox_and_auto_publish_and_no_update(
     assert outcome_noop.release_id == outcome_boot.release_id
     assert live_json.read_bytes() == snap_before
 
-    # Simulate a passing newer upstream release (0.174.0 / 2.1.340) -> auto-signs & archives.
-    newer_candidate = make_component_candidate("0.174.0", "2.1.340")
+    # Simulate a passing newer upstream release (0.175.0 / 2.1.340) -> auto-signs & archives.
+    newer_candidate = make_component_candidate("0.175.0", "2.1.340")
     fetcher.candidate = newer_candidate
     engine.sandbox_verifier = StaticSandboxVerifier()
     outcome_new = engine.run_check_job(requested_by="timer")
@@ -121,12 +123,12 @@ def test_path_a_real_local_codex_sandbox_and_auto_publish_and_no_update(
     assert outcome_new.release_id != outcome_boot.release_id
     pub_key.verify(live_sig.read_bytes(), live_json.read_bytes())
     manifest = json.loads(live_json.read_text(encoding="utf-8"))
-    assert manifest["codex"]["version"] == "0.174.0"
+    assert manifest["codex"]["version"] == "0.175.0"
     assert manifest["claude"]["version"] == "2.1.340"
 
     login_and_get_csrf(center_client)
     status = center_client.get("/codex-deploy/api/components/status").json()
-    assert status["current"]["codex_version"] == "0.174.0"
+    assert status["current"]["codex_version"] == "0.175.0"
     assert status["current"]["claude_version"] == "2.1.340"
     assert status["current"]["signature_valid"] is True
     assert status["alert"] is None
@@ -208,7 +210,7 @@ def test_path_b_breaking_codex_and_claude_blocked_with_red_alert_and_untouched_b
     assert "SHA-256" in bad_sha_check.detail
 
     # End-to-end blocking via IsolatedSandboxVerifier with broken Claude binary.
-    fetcher.candidate = make_component_candidate(CODEX_BASELINE_VERSION, "2.2.0")
+    fetcher.candidate = make_component_candidate(importlib_metadata.version("openai-codex"), "2.2.0")
     engine.sandbox_verifier = IsolatedSandboxVerifier(
         allow_local_codex_shortcut=True,
         claude_binary_override=broken_claude_bin,

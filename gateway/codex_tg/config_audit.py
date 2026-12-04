@@ -53,7 +53,7 @@ _BENIGN_TEMP_ALIAS_MARKER: Final[str] = "Refusing to create helper binaries unde
 
 
 def validate_codex_document(document: object) -> str | None:
-    """Return a concise structural error for Codex 0.173.0 config shapes."""
+    """Return a concise structural error for Codex 0.174.0 config shapes."""
     errors = validate_codex_config(document)
     return "；".join(errors) if errors else None
 
@@ -176,17 +176,21 @@ def audit_codex(path: Path, runtime: str | None = None) -> AuditResult:
 
     context_window = document.get("model_context_window")
     compact_limit = document.get("model_auto_compact_token_limit")
-    limits = "未在文件中固定上下文窗口（由模型/Runtime决定）"
-    if isinstance(context_window, int) and not isinstance(context_window, bool):
-        compact_desc = (
-            str(compact_limit)
-            if isinstance(compact_limit, int) and not isinstance(compact_limit, bool)
-            else "Runtime 默认"
-        )
+    has_context = isinstance(context_window, int) and not isinstance(context_window, bool)
+    has_compact = isinstance(compact_limit, int) and not isinstance(compact_limit, bool)
+    if has_context:
+        compact_desc = str(compact_limit) if has_compact else "Runtime 默认"
         limits = (
             f"context={context_window}, auto_compact={compact_desc}"
             "（中转站实际上限仍需模型目录或请求验证）"
         )
+    elif has_compact:
+        limits = (
+            f"context=Runtime 默认, auto_compact={compact_limit}"
+            "（上下文窗口由模型/Runtime决定）"
+        )
+    else:
+        limits = "未在文件中固定上下文窗口（由模型/Runtime决定）"
     effective = (
         f"WebSocket={ws_status}；Gateway Turn 覆盖 approval=never、"
         f"sandbox=danger-full-access、provider={provider_id}"

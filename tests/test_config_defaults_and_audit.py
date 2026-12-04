@@ -26,12 +26,27 @@ from codex_tg.config_audit import (
 from codex_tg.config_defaults import (
     CLAUDE_BASELINE_VERSION,
     CLAUDE_EFFORT_LEVELS,
+    CLAUDE_MODEL_PRESETS,
+    CODEX_AGENTS_SCALAR_KEYS,
     CODEX_BASELINE_VERSION,
+    CODEX_MODEL_PRESETS,
+    CODEX_REASONING_EFFORTS,
     CODEX_STABLE_FEATURES,
+    DEFAULT_CLAUDE_EFFORT,
+    DEFAULT_CLAUDE_MODEL,
+    DEFAULT_CODEX_EFFORT,
+    DEFAULT_CODEX_MODEL,
+    DEFAULT_CODEX_PLAN_EFFORT,
+    DEFAULT_CODEX_REASONING_SUMMARY,
+    DEFAULT_CODEX_VERBOSITY,
+    MANAGED_TEMPLATE_FIELDS,
     ClaudeTemplateOptions,
     CodexTemplateOptions,
     build_claude_settings,
     build_codex_config,
+    extract_claude_template_defaults,
+    extract_codex_template_defaults,
+    is_valid_model_name,
     render_claude_settings,
     render_codex_config,
     render_default_template,
@@ -42,26 +57,44 @@ from codex_tg.config_defaults import (
 
 
 def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path) -> None:
-    assert CODEX_BASELINE_VERSION == "0.173.0"
+    assert CODEX_BASELINE_VERSION == "0.174.0"
+    assert DEFAULT_CODEX_MODEL == "gpt-6.2-sol"
+    assert DEFAULT_CODEX_EFFORT == "high"
+    assert DEFAULT_CODEX_PLAN_EFFORT == "high"
+    assert DEFAULT_CODEX_REASONING_SUMMARY == "detailed"
+    assert DEFAULT_CODEX_VERBOSITY == "medium"
+    assert CODEX_MODEL_PRESETS == ("gpt-6.2-sol", "gpt-6.2-astra")
+    assert CLAUDE_MODEL_PRESETS == ("sonnet", "opus", "opus[1m]", "sonnet[1m]", "haiku")
+    assert CODEX_STABLE_FEATURES == ("memories", "multi_agent_v2")
+    assert {"default_subagent_model", "default_subagent_reasoning_effort", "interrupt_message"} <= CODEX_AGENTS_SCALAR_KEYS
+    assert "codex" in MANAGED_TEMPLATE_FIELDS and "claude" in MANAGED_TEMPLATE_FIELDS
+
     rendered = render_default_template("codex")
     report = validate_template_text("codex", rendered)
     assert report.valid, report.errors
-    assert report.baseline_version == "0.173.0"
+    assert report.baseline_version == "0.174.0"
+
+    # Ensure zero stale hardcoded context limits or placeholder base_url remain in rendered template.
+    assert "1050000" not in rendered
+    assert "850000" not in rendered
+    assert "https://api.openai.com/v1" not in rendered
+    assert "websocket_connect_timeout_ms" not in rendered
 
     doc = tomllib.loads(rendered)
     assert doc["model_provider"] == "codex_tg"
-    assert doc["model"] == "gpt-5.6-sol"
-    assert doc["model_reasoning_effort"] == "xhigh"
-    assert doc["plan_mode_reasoning_effort"] == "xhigh"
+    assert doc["model"] == "gpt-6.2-sol"
+    assert doc["model_reasoning_effort"] == "high"
+    assert doc["plan_mode_reasoning_effort"] == "high"
     assert doc["model_reasoning_summary"] == "detailed"
-    assert doc["model_verbosity"] == "high"
-    assert doc["model_context_window"] == 1_050_000
-    assert doc["model_auto_compact_token_limit"] == 850_000
+    assert doc["model_verbosity"] == "medium"
+    assert "model_context_window" not in doc
+    assert "model_auto_compact_token_limit" not in doc
     assert doc["approval_policy"] == "never"
     assert doc["sandbox_mode"] == "danger-full-access"
     assert doc["web_search"] == "live"
 
     features = doc["features"]
+    assert set(features.keys()) == {"memories", "multi_agent_v2"}
     for flag in CODEX_STABLE_FEATURES:
         assert features[flag] is True
     assert "multi_agent" not in features
@@ -75,19 +108,22 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
 
     provider = doc["model_providers"]["codex_tg"]
     assert provider["name"] == "Codex TG Relay"
-    assert provider["base_url"] == "https://api.openai.com/v1"
+    assert "base_url" not in provider
     assert provider["env_key"] == "CODEX_TG_API_KEY"
     assert provider["wire_api"] == "responses"
     assert provider["requires_openai_auth"] is False
-    # v3.0.1 default omits supports_websockets (native HTTP SSE) and documents opt-in via comment.
+    # Default omits supports_websockets (native HTTP SSE) and documents opt-in via comment.
     assert "supports_websockets" not in provider
+    assert "websocket_connect_timeout_ms" not in provider
     non_comment_lines = [
         line.strip() for line in rendered.splitlines() if line.strip() and not line.strip().startswith("#")
     ]
     assert not any(line.startswith("supports_websockets") for line in non_comment_lines)
     comment_lines = [line.strip() for line in rendered.splitlines() if line.strip().startswith("#")]
     assert any("HTTP SSE" in line and "supports_websockets = true" in line for line in comment_lines)
-    assert provider["websocket_connect_timeout_ms"] == 15_000
+    assert any("base_url 由部署表单或 Telegram /settings 写入" in line for line in comment_lines)
+    assert any("model_context_window = 272000" in line for line in comment_lines)
+    assert any("model_auto_compact_token_limit = 220000" in line for line in comment_lines)
     assert provider["request_max_retries"] == 4
     assert provider["stream_max_retries"] == 5
     assert provider["stream_idle_timeout_ms"] == 300_000
@@ -97,12 +133,16 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     result = audit_codex(config_path, str(bundled_codex_path()))
     assert result.state == "正常", result.detail
     assert "Responses" in result.detail
+    assert "未在文件中固定上下文窗口（由模型/Runtime决定）" in result.detail
     assert "WebSocket=default(HTTP SSE)" in result.detail
 
     # Explicit supports_websockets = true and false are both valid and audited accurately.
-    ws_true_text = render_codex_config(CodexTemplateOptions(supports_websockets=True))
+    ws_true_text = render_codex_config(
+        CodexTemplateOptions(supports_websockets=True, websocket_connect_timeout_ms=15_000)
+    )
     ws_true_doc = tomllib.loads(ws_true_text)
     assert ws_true_doc["model_providers"]["codex_tg"]["supports_websockets"] is True
+    assert ws_true_doc["model_providers"]["codex_tg"]["websocket_connect_timeout_ms"] == 15_000
     assert "responses_websockets" not in ws_true_doc["features"]
     ws_true_path = tmp_path / "ws_true.toml"
     ws_true_path.write_text(ws_true_text, encoding="utf-8")
@@ -127,18 +167,26 @@ def test_codex_template_options_and_agent_role_table(tmp_path: Path) -> None:
             provider_id="custom_relay",
             provider_name="Custom Relay",
             base_url="https://relay.example.invalid/v1",
-            model="gpt-5.6-sol",
+            model="gpt-6.2-sol",
             effort="high",
             context_window=500_000,
             auto_compact_token_limit=400_000,
             agents_max_depth=2,
+            agents_default_subagent_model="gpt-6.2-astra",
+            agents_default_subagent_reasoning_effort="medium",
+            agents_interrupt_message=True,
         )
     )
     doc = tomllib.loads(rendered)
     assert doc["model_provider"] == "custom_relay"
     assert doc["model_reasoning_effort"] == "high"
     assert doc["plan_mode_reasoning_effort"] == "high"
+    assert doc["model_context_window"] == 500_000
+    assert doc["model_auto_compact_token_limit"] == 400_000
     assert doc["agents"]["max_depth"] == 2
+    assert doc["agents"]["default_subagent_model"] == "gpt-6.2-astra"
+    assert doc["agents"]["default_subagent_reasoning_effort"] == "medium"
+    assert doc["agents"]["interrupt_message"] is True
     assert doc["model_providers"]["custom_relay"]["base_url"] == "https://relay.example.invalid/v1"
 
     with_role = rendered + '\n[agents.reviewer]\ndescription = "Code reviewer"\nnickname_candidates = ["rev"]\n'
@@ -148,6 +196,133 @@ def test_codex_template_options_and_agent_role_table(tmp_path: Path) -> None:
     config_path.write_text(with_role, encoding="utf-8")
     result = audit_codex(config_path, str(bundled_codex_path()))
     assert result.state == "正常", result.detail
+    assert "context=500000, auto_compact=400000" in result.detail
+
+    # Explicit single-field window overrides (context only, compact only) are valid and clearly summarized.
+    ctx_only_path = tmp_path / "ctx_only.toml"
+    ctx_only_path.write_text(render_codex_config(CodexTemplateOptions(context_window=272_000)), encoding="utf-8")
+    ctx_only_res = audit_codex(ctx_only_path, str(bundled_codex_path()))
+    assert ctx_only_res.state == "正常", ctx_only_res.detail
+    assert "context=272000, auto_compact=Runtime 默认" in ctx_only_res.detail
+
+    compact_only_path = tmp_path / "compact_only.toml"
+    compact_only_path.write_text(
+        render_codex_config(CodexTemplateOptions(auto_compact_token_limit=220_000)),
+        encoding="utf-8",
+    )
+    compact_only_res = audit_codex(compact_only_path, str(bundled_codex_path()))
+    assert compact_only_res.state == "正常", compact_only_res.detail
+    assert "context=Runtime 默认, auto_compact=220000" in compact_only_res.detail
+
+
+def test_codex_agents_v0174_fields_and_model_name_validation(tmp_path: Path) -> None:
+    # Model name validation boundaries (supports Claude [1m] suffix & provider prefixes; blocks traversal/whitespace/control).
+    for valid_name in (
+        "gpt-6.2-sol",
+        "gpt-6.2-astra",
+        "sonnet",
+        "opus[1m]",
+        "sonnet[1m]",
+        "claude-opus-4-6[1m]",
+        "openai/gpt-6.2-sol",
+        "a" * 128,
+    ):
+        assert is_valid_model_name(valid_name) is True, valid_name
+
+    for invalid_name in (
+        "",
+        " ",
+        " opus",
+        "opus ",
+        "opus[]",
+        "opus[1m",
+        "../etc/passwd",
+        "foo..bar",
+        "a\nb",
+        "a\rb",
+        "a b",
+        "opus\n",
+        "a" * 129,
+        "a" * 125 + "[1m]",
+        None,
+        123,
+    ):
+        assert is_valid_model_name(invalid_name) is False, repr(invalid_name)
+
+    # All 8 Codex effort levels (including none and ultra) are accepted for [agents].default_subagent_reasoning_effort.
+    for effort in CODEX_REASONING_EFFORTS:
+        cfg = build_codex_config(
+            CodexTemplateOptions(
+                agents_default_subagent_model="openai/gpt-6.2-astra",
+                agents_default_subagent_reasoning_effort=effort,
+                agents_interrupt_message=False,
+            )
+        )
+        assert validate_codex_config(cfg) == []
+
+    # Real bundled codex audit with [agents] 0.174.0 fields.
+    agents_toml = render_codex_config(
+        CodexTemplateOptions(
+            agents_default_subagent_model="gpt-6.2-astra",
+            agents_default_subagent_reasoning_effort="ultra",
+            agents_interrupt_message=True,
+        )
+    )
+    agents_path = tmp_path / "agents.toml"
+    agents_path.write_text(agents_toml, encoding="utf-8")
+    audit_res = audit_codex(agents_path, str(bundled_codex_path()))
+    assert audit_res.state == "正常", audit_res.detail
+
+    # Negative validation for new [agents] keys and top-level model format.
+    bad_doc = build_codex_config()
+    bad_doc["model"] = "../etc/passwd"
+    bad_doc["agents"]["default_subagent_model"] = "foo..bar"
+    bad_doc["agents"]["default_subagent_reasoning_effort"] = "turbo"
+    bad_doc["agents"]["interrupt_message"] = "yes"
+    errs = validate_codex_config(bad_doc)
+    assert any("model=" in e and "格式无效" in e for e in errs)
+    assert any("[agents].default_subagent_model 无效" in e for e in errs)
+    assert any("[agents].default_subagent_reasoning_effort=" in e for e in errs)
+    assert any("[agents].interrupt_message 必须是布尔值" in e for e in errs)
+
+    # Extraction helpers parse valid custom templates and fall back gracefully on invalid input.
+    custom_codex = render_codex_config(
+        CodexTemplateOptions(
+            model="gpt-6.2-astra",
+            effort="medium",
+            plan_effort="ultra",
+            verbosity="low",
+        )
+    )
+    assert extract_codex_template_defaults(custom_codex) == {
+        "model": "gpt-6.2-astra",
+        "reasoning_effort": "medium",
+        "plan_reasoning_effort": "ultra",
+        "verbosity": "low",
+    }
+    assert extract_codex_template_defaults("not = [valid toml") == {
+        "model": DEFAULT_CODEX_MODEL,
+        "reasoning_effort": DEFAULT_CODEX_EFFORT,
+        "plan_reasoning_effort": DEFAULT_CODEX_PLAN_EFFORT,
+        "verbosity": DEFAULT_CODEX_VERBOSITY,
+    }
+    # When plan_mode_reasoning_effort is omitted in template, it follows extracted reasoning_effort.
+    assert extract_codex_template_defaults('model = "gpt-6.2-astra"\nmodel_reasoning_effort = "xhigh"\n') == {
+        "model": "gpt-6.2-astra",
+        "reasoning_effort": "xhigh",
+        "plan_reasoning_effort": "xhigh",
+        "verbosity": DEFAULT_CODEX_VERBOSITY,
+    }
+
+    custom_claude = render_claude_settings(ClaudeTemplateOptions(model="opus[1m]", effort="max"))
+    assert extract_claude_template_defaults(custom_claude) == {
+        "model": "opus[1m]",
+        "effort": "max",
+    }
+    assert extract_claude_template_defaults("{invalid json") == {
+        "model": DEFAULT_CLAUDE_MODEL,
+        "effort": DEFAULT_CLAUDE_EFFORT,
+    }
 
 
 def test_codex_negative_cases_rejected(tmp_path: Path) -> None:
@@ -301,8 +476,17 @@ def test_claude_default_template_and_all_five_effort_levels(tmp_path: Path) -> N
     assert doc["fileCheckpointingEnabled"] is True
     assert doc["showThinkingSummaries"] is True
     assert doc["permissions"] == {"defaultMode": "bypassPermissions"}
-    assert doc["modelSettings"] == {}
-    assert doc["mcpServers"] == {}
+    assert "modelSettings" not in doc
+    assert "mcpServers" not in doc
+
+    # Explicit [1m] Claude context-window suffix models are accepted; malformed/traversal models rejected.
+    for valid_claude_model in ("opus[1m]", "sonnet[1m]", "claude-opus-4-6[1m]"):
+        cfg_1m = build_claude_settings(ClaudeTemplateOptions(model=valid_claude_model))
+        assert validate_claude_settings(cfg_1m) == []
+    for bad_claude_model in ("opus[]", "opus[1m", "../etc/passwd", "a..b", "a\nb", " opus"):
+        bad_doc = build_claude_settings()
+        bad_doc["model"] = bad_claude_model
+        assert any("model" in e for e in validate_claude_settings(bad_doc)), bad_claude_model
 
     settings_path = tmp_path / "settings.json"
     settings_path.write_text(rendered, encoding="utf-8")

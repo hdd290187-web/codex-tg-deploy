@@ -13,8 +13,25 @@ from urllib.parse import urlsplit
 
 LOG = logging.getLogger("codex_deploy.component_sync")
 
-CODEX_BASELINE_VERSION: Final[str] = "0.173.0"
-CLAUDE_BASELINE_VERSION: Final[str] = "2.1.332"
+
+def _import_gateway_config_modules() -> tuple[Any, Any]:
+    try:
+        from codex_tg import config_audit, config_defaults
+    except ModuleNotFoundError:  # pragma: no cover - fallback when PYTHONPATH omits gateway/
+        for parent in Path(__file__).resolve().parents:
+            candidate = parent / "gateway"
+            if (candidate / "codex_tg" / "config_defaults.py").is_file():
+                gateway_dir = str(candidate)
+                if gateway_dir not in sys.path:
+                    sys.path.insert(0, gateway_dir)
+                break
+        from codex_tg import config_audit, config_defaults
+    return config_defaults, config_audit
+
+
+_CONFIG_DEFAULTS, _ = _import_gateway_config_modules()
+CODEX_BASELINE_VERSION: Final[str] = str(_CONFIG_DEFAULTS.CODEX_BASELINE_VERSION)
+CLAUDE_BASELINE_VERSION: Final[str] = str(_CONFIG_DEFAULTS.CLAUDE_BASELINE_VERSION)
 DEFAULT_PYPI_BASE: Final[str] = "https://pypi.org/pypi"
 DEFAULT_CLAUDE_RELEASES_URL: Final[str] = "https://downloads.claude.ai/claude-code-releases"
 MAX_DOWNLOAD_BYTES: Final[int] = 512 * 1024 * 1024
@@ -47,21 +64,6 @@ def resolve_package_attr(name: str, fallback: _T) -> _T:
     if pkg is None:
         return fallback
     return cast(_T, getattr(pkg, name, fallback))
-
-
-def _import_gateway_config_modules() -> tuple[Any, Any]:
-    try:
-        from codex_tg import config_audit, config_defaults
-    except ModuleNotFoundError:
-        for parent in Path(__file__).resolve().parents:
-            candidate = parent / "gateway"
-            if (candidate / "codex_tg" / "config_defaults.py").is_file():
-                gateway_dir = str(candidate)
-                if gateway_dir not in sys.path:
-                    sys.path.insert(0, gateway_dir)
-                break
-        from codex_tg import config_audit, config_defaults
-    return config_defaults, config_audit
 
 
 def _parse_semver(version: str) -> tuple[int, int, int] | None:

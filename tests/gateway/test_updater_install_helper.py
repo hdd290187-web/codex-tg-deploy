@@ -1108,14 +1108,14 @@ def test_config_init_cli_and_workflow_helpers(
     with pytest.raises(ValueError, match="permissions 必须是对象"):
         config_init.render_and_merge_claude_settings({"claude_config_template": '{"permissions": "bad"}'})
 
-    # Legacy modelSettings.effortLevel migration
+    # Legacy modelSettings.effortLevel migration (cleans empty modelSettings instead of keeping {})
     merged_claude = json.loads(
         config_init.render_and_merge_claude_settings(
             {"claude_config_template": '{"modelSettings": {"effortLevel": "max"}}'}
         )
     )
     assert merged_claude["effortLevel"] == "max"
-    assert "effortLevel" not in merged_claude["modelSettings"]
+    assert "modelSettings" not in merged_claude
 
     # CLI main(): valid claim with --skip-state, plus failure redacting secrets
     claim_path = tmp_path / "claim.json"
@@ -1127,8 +1127,8 @@ def test_config_init_cli_and_workflow_helpers(
         "base_url": "https://relay.example.invalid/v1",
         "claude_base_url": "https://claude.example.invalid",
         "claude_api_key": "claim-claude-secret-2222",
-        "model": "gpt-5.6-sol",
-        "reasoning_effort": "xhigh",
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "high",
         "release_base_url": "https://releases.example.invalid",
         "gateway_version": "3.0.0",
     }

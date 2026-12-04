@@ -461,7 +461,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness) ->
             sync_api.expect(tab2.locator("#codex-valid-errors")).to_be_visible()
             sync_api.expect(tab2.locator("#codex-valid-errors")).to_contain_text("supports_websockets")
 
-            updated_codex = original_codex.replace('model = "gpt-5.6-sol"', 'model = "gpt-5.6-sol-e2e"')
+            updated_codex = original_codex.replace('model = "gpt-6.2-sol"', 'model = "gpt-6.2-sol-e2e"')
             tab2.fill("#codex", updated_codex)
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验通过", timeout=5000)
             tab2.click("#save-codex")
@@ -478,7 +478,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness) ->
 
             # Inspect historical diff preview against v0 and execute inline-confirmed rollback.
             tab2.select_option("#codex-history", "0")
-            sync_api.expect(tab2.locator("#codex-diff")).to_contain_text("gpt-5.6-sol-e2e", timeout=5000)
+            sync_api.expect(tab2.locator("#codex-diff")).to_contain_text("gpt-6.2-sol-e2e", timeout=5000)
             assert tab2.locator("#codex-diff .diff-add").count() > 0
             assert tab2.locator("#codex-diff .diff-del").count() > 0
 
@@ -486,7 +486,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness) ->
             sync_api.expect(tab2.locator("#codex-rollback-confirm")).to_be_visible()
             tab2.click("#codex-rollback-confirm-btn")
             sync_api.expect(tab2.locator("#codex-version")).to_contain_text("v2", timeout=5000)
-            assert 'model = "gpt-5.6-sol"' in tab2.input_value("#codex")
+            assert 'model = "gpt-6.2-sol"' in tab2.input_value("#codex")
 
             # WITHOUT reloading Tab 1, complete Telegram verify + bind + deployment command generation!
             tab1.fill("#base-url", "https://relay.example.invalid/v1")

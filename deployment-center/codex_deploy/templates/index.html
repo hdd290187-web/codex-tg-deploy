@@ -135,19 +135,20 @@
           <div class="fields two-col">
             <label class="wide">Base URL<input id="base-url" type="url" placeholder="https://relay.example.com/v1" autocomplete="url"></label>
             <label class="wide">API Key<input id="api-key" type="password" placeholder="可选，留空稍后在 Telegram 配置" autocomplete="off"></label>
-            <label>模型<input id="model" value="gpt-5.6-sol"></label>
+            <label>模型<input id="model" value="{{ template_defaults.codex.model }}"></label>
             <label>推理强度
               <select id="effort">
                 {% for effort in efforts %}
-                <option value="{{ effort }}"{% if effort == 'xhigh' %} selected{% endif %}>{{ effort }}</option>
+                <option value="{{ effort }}"{% if effort == template_defaults.codex.reasoning_effort %} selected{% endif %}>{{ effort }}</option>
                 {% endfor %}
               </select>
             </label>
-            <label class="wide advanced-toggle"><input id="custom-plan" type="checkbox"> 单独设置 Plan Mode 推理强度</label>
-            <label id="plan-row" class="hidden">Plan Mode 推理强度
+            {% set custom_plan = template_defaults.codex.plan_reasoning_effort != template_defaults.codex.reasoning_effort %}
+            <label class="wide advanced-toggle"><input id="custom-plan" type="checkbox"{% if custom_plan %} checked{% endif %}> 单独设置 Plan Mode 推理强度</label>
+            <label id="plan-row"{% if not custom_plan %} class="hidden"{% endif %}>Plan Mode 推理强度
               <select id="plan-effort">
                 {% for effort in plan_efforts %}
-                <option value="{{ effort }}"{% if effort == 'xhigh' %} selected{% endif %}>{{ effort }}</option>
+                <option value="{{ effort }}"{% if effort == template_defaults.codex.plan_reasoning_effort %} selected{% endif %}>{{ effort }}</option>
                 {% endfor %}
               </select>
             </label>
@@ -183,11 +184,11 @@
           <div class="fields two-col">
             <label class="wide">Base URL<input id="claude-base-url" type="url" placeholder="https://api.anthropic.com" autocomplete="url"></label>
             <label class="wide">API Key<input id="claude-api-key" type="password" placeholder="可选，留空稍后在 Telegram 配置" autocomplete="off"></label>
-            <label>Model<input id="claude-model" value="sonnet"></label>
+            <label>Model<input id="claude-model" value="{{ template_defaults.claude.model }}"></label>
             <label>Effort
               <select id="claude-effort">
                 {% for effort in claude_efforts %}
-                <option value="{{ effort }}"{% if effort == 'high' %} selected{% endif %}>{{ effort }}</option>
+                <option value="{{ effort }}"{% if effort == template_defaults.claude.effort %} selected{% endif %}>{{ effort }}</option>
                 {% endfor %}
               </select>
             </label>

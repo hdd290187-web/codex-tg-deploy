@@ -188,7 +188,7 @@ def test_telegram_binding_claim_once_and_secret_destruction(
         json={
             "base_url": "https://relay.example/v1/",
             "api_key": api_key,
-            "model": "gpt-5.6-sol",
+            "model": "gpt-6.2-sol",
             "reasoning_effort": "xhigh",
             "plan_reasoning_effort": None,
         },
@@ -209,7 +209,7 @@ def test_telegram_binding_claim_once_and_secret_destruction(
     assert claim["telegram_bot_token"] == bot_token
     assert claim["plan_reasoning_effort"] == "xhigh"
     assert 'codex_config_template' in claim and 'model_provider = "codex_tg"' in claim['codex_config_template']
-    assert 'claude_config_template' in claim and 'modelSettings' in claim['claude_config_template']
+    assert 'claude_config_template' in claim and 'bypassPermissions' in claim['claude_config_template']
     assert claim["release_manifest_url"].endswith("/codex-tg-1.0.0.json")
     assert client.post(f"/codex-deploy/api/install/claim/{raw_token}", json={}).status_code == 410
     row = client.app.state.db.deployment(result["id"])

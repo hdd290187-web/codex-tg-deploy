@@ -96,7 +96,7 @@ def test_save_and_rollback_atomically_refresh_signed_cache(
     public_key = serialization.load_pem_public_key(center_settings.config_public_key_path.read_bytes())
 
     codex_v1 = config_defaults.render_codex_config(
-        config_defaults.CodexTemplateOptions(model="gpt-5.6-sol", effort="max")
+        config_defaults.CodexTemplateOptions(model="gpt-6.2-sol", effort="max")
     )
     res1 = center_client.post(
         "/codex-deploy/api/config/templates",
@@ -294,7 +294,7 @@ def test_signing_failure_leaves_zero_dirty_rows_and_preserves_cache(
 
     # Save an initial valid v1 first so rollback also has a real persisted target.
     codex_v1 = config_defaults.render_codex_config(
-        config_defaults.CodexTemplateOptions(model="gpt-5.6-sol", effort="high")
+        config_defaults.CodexTemplateOptions(model="gpt-6.2-sol", effort="high")
     )
     res1 = center_client.post(
         "/codex-deploy/api/config/templates",
@@ -317,7 +317,7 @@ def test_signing_failure_leaves_zero_dirty_rows_and_preserves_cache(
         )
     )
     codex_v2_candidate = config_defaults.render_codex_config(
-        config_defaults.CodexTemplateOptions(model="gpt-5.6-sol", effort="max")
+        config_defaults.CodexTemplateOptions(model="gpt-6.2-sol", effort="max")
     )
     with pytest.raises(RuntimeError, match="mismatch"):
         svc.save_template("codex", codex_v2_candidate, note="should fail mismatch")
@@ -342,3 +342,136 @@ def test_signing_failure_leaves_zero_dirty_rows_and_preserves_cache(
     assert after_manifest == before_manifest
     assert after_sig == before_sig
     public_key.verify(after_sig, after_manifest)
+
+
+def test_config_defaults_official_default_legacy_detail_and_home_ssr_prefill(
+    center_client: TestClient,
+    center_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /api/config/defaults (zero private-key access), official defaults, legacy detail, and SSR."""
+    # Unauthenticated requests are rejected with 401.
+    assert center_client.get("/codex-deploy/api/config/defaults").status_code == 401
+    assert center_client.get("/codex-deploy/api/config/templates/default/codex").status_code == 401
+
+    csrf = login_and_get_csrf(center_client)
+    headers = {"X-CSRF-Token": csrf}
+
+    # Verify GET /api/config/defaults never touches private key.
+    saved_key_bytes = center_settings.config_signing_private_key_path.read_bytes()
+    center_settings.config_signing_private_key_path.unlink()
+    monkeypatch.setattr(
+        template_service_mod,
+        "load_ed25519_private_key",
+        lambda _path: (_ for _ in ()).throw(AssertionError("defaults endpoint must not touch private key")),
+    )
+
+    defaults_resp = center_client.get("/codex-deploy/api/config/defaults")
+    assert defaults_resp.status_code == 200
+    defaults_data = defaults_resp.json()
+    assert defaults_data["manifest_version"] == "0"
+    assert defaults_data["codex"]["model"] == "gpt-6.2-sol"
+    assert defaults_data["codex"]["reasoning_effort"] == "high"
+    assert defaults_data["codex"]["plan_reasoning_effort"] == "high"
+    assert defaults_data["codex"]["verbosity"] == "medium"
+    assert defaults_data["codex"]["baseline_version"] == "0.174.0"
+    assert defaults_data["codex"]["efforts"] == list(config_defaults.CODEX_REASONING_EFFORTS)
+    assert "none" in defaults_data["codex"]["efforts"]
+    assert "ultra" in defaults_data["codex"]["efforts"]
+    assert defaults_data["codex"]["presets"] == list(config_defaults.CODEX_MODEL_PRESETS)
+    assert defaults_data["claude"]["model"] == "sonnet"
+    assert defaults_data["claude"]["effort"] == "high"
+    assert defaults_data["claude"]["baseline_version"] == "2.1.332"
+    assert defaults_data["claude"]["efforts"] == list(config_defaults.CLAUDE_EFFORT_LEVELS)
+    assert "opus[1m]" in defaults_data["claude"]["presets"]
+    assert defaults_data["managed_fields"]["codex"]
+    assert defaults_data["managed_fields"]["claude"]
+
+    # /api/config/templates exposes managed_fields and baseline alongside existing fields.
+    tpl_list = center_client.get("/codex-deploy/api/config/templates").json()
+    assert tpl_list["baseline"] == {"codex": "0.174.0", "claude": "2.1.332"}
+    assert tpl_list["managed_fields"] == defaults_data["managed_fields"]
+
+    # Official default endpoints for codex/claude + 404 on unknown engine.
+    off_codex = center_client.get("/codex-deploy/api/config/templates/default/codex")
+    assert off_codex.status_code == 200
+    assert off_codex.json()["content"] == config_defaults.render_codex_config()
+    assert off_codex.json()["schema_era"] == "v3.1"
+    assert off_codex.json()["baseline_version"] == "0.174.0"
+
+    off_claude = center_client.get("/codex-deploy/api/config/templates/default/claude")
+    assert off_claude.status_code == 200
+    assert off_claude.json()["content"] == config_defaults.render_claude_settings()
+    assert off_claude.json()["baseline_version"] == "2.1.332"
+
+    assert center_client.get("/codex-deploy/api/config/templates/default/unknown").status_code == 404
+
+    # Legacy archive detail endpoint (404 when missing or unknown engine, 200 when present).
+    assert center_client.get("/codex-deploy/api/config/templates/legacy/unknown/1").status_code == 404
+    assert center_client.get("/codex-deploy/api/config/templates/legacy/codex/999").status_code == 404
+    with center_client.app.state.db.connect() as conn:
+        cursor = conn.execute(
+            """INSERT INTO config_template_legacy_archive(
+                engine, original_version, content, sha256, created_at, archived_at, reason
+            ) VALUES('codex', 1, 'model = "old"\n', ?, 100, 200, 'test_archive')""",
+            (hashlib.sha256(b'model = "old"\n').hexdigest(),),
+        )
+        archive_id = int(cursor.lastrowid or 0)
+    legacy_resp = center_client.get(f"/codex-deploy/api/config/templates/legacy/codex/{archive_id}")
+    assert legacy_resp.status_code == 200
+    assert legacy_resp.json()["id"] == archive_id
+    assert legacy_resp.json()["content"] == 'model = "old"\n'
+
+    # Before customizing plan_reasoning_effort (default high == high), #custom-plan is unchecked and #plan-row hidden.
+    default_home_html = center_client.get("/codex-deploy/").text
+    assert '<input id="custom-plan" type="checkbox">' in default_home_html
+    assert '<label id="plan-row" class="hidden">' in default_home_html
+
+    # Restore signing key, save customized templates, and confirm /api/config/defaults + Home SSR update!
+    monkeypatch.undo()
+    center_settings.config_signing_private_key_path.write_bytes(saved_key_bytes)
+
+    custom_codex = config_defaults.render_codex_config(
+        config_defaults.CodexTemplateOptions(
+            model="gpt-6.2-astra",
+            effort="medium",
+            plan_effort="ultra",
+        )
+    )
+    custom_claude = config_defaults.render_claude_settings(
+        config_defaults.ClaudeTemplateOptions(model="opus[1m]", effort="max")
+    )
+    assert (
+        center_client.post(
+            "/codex-deploy/api/config/templates",
+            json={"engine": "codex", "content": custom_codex},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+    assert (
+        center_client.post(
+            "/codex-deploy/api/config/templates",
+            json={"engine": "claude", "content": custom_claude},
+            headers=headers,
+        ).status_code
+        == 200
+    )
+
+    updated_defaults = center_client.get("/codex-deploy/api/config/defaults").json()
+    assert updated_defaults["manifest_version"] == "2"
+    assert updated_defaults["codex"]["model"] == "gpt-6.2-astra"
+    assert updated_defaults["codex"]["reasoning_effort"] == "medium"
+    assert updated_defaults["codex"]["plan_reasoning_effort"] == "ultra"
+    assert updated_defaults["claude"]["model"] == "opus[1m]"
+    assert updated_defaults["claude"]["effort"] == "max"
+
+    home_html = center_client.get("/codex-deploy/").text
+    assert 'id="model" value="gpt-6.2-astra"' in home_html
+    assert '<option value="medium" selected>medium</option>' in home_html
+    assert '<option value="ultra" selected>ultra</option>' in home_html
+    assert '<input id="custom-plan" type="checkbox" checked>' in home_html
+    assert '<label id="plan-row">' in home_html
+    assert '<label id="plan-row" class="hidden">' not in home_html
+    assert 'id="claude-model" value="opus[1m]"' in home_html
+    assert '<option value="max" selected>max</option>' in home_html

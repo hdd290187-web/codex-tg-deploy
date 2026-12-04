@@ -19,10 +19,13 @@ from ..config_defaults import (
     CLAUDE_EFFORT_LEVELS,
     DEFAULT_CLAUDE_EFFORT,
     DEFAULT_CLAUDE_MODEL,
-    DEFAULT_CODEX_BASE_URL,
+    DEFAULT_CODEX_EFFORT,
     DEFAULT_CODEX_ENV_KEY,
+    DEFAULT_CODEX_MODEL,
     DEFAULT_CODEX_PROVIDER_ID,
     DEFAULT_CODEX_PROVIDER_NAME,
+    extract_claude_template_defaults,
+    extract_codex_template_defaults,
     render_claude_settings,
     render_codex_config,
     validate_claude_settings,
@@ -64,16 +67,39 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     except Exception as exc:
         raise ValueError(f"Codex 配置模板解析失败：{type(exc).__name__}") from exc
 
-    model = str(claim.get("model") or document.get("model") or "gpt-5.6-sol").strip()
-    effort = str(claim.get("reasoning_effort") or document.get("model_reasoning_effort") or "xhigh").strip()
-    plan_effort = str(
-        claim.get("plan_reasoning_effort") or effort
-    ).strip()
-
     document["model_provider"] = DEFAULT_CODEX_PROVIDER_ID
-    document["model"] = model
-    document["model_reasoning_effort"] = effort
-    document["plan_mode_reasoning_effort"] = plan_effort
+
+    claim_model = str(claim.get("model") or "").strip()
+    if claim_model:
+        document["model"] = claim_model
+    elif "model" not in document or (
+        isinstance(document.get("model"), str) and not str(document.get("model")).strip()
+    ):
+        document["model"] = DEFAULT_CODEX_MODEL
+
+    claim_effort = str(claim.get("reasoning_effort") or "").strip()
+    if claim_effort:
+        document["model_reasoning_effort"] = claim_effort
+    elif "model_reasoning_effort" not in document or (
+        isinstance(document.get("model_reasoning_effort"), str)
+        and not str(document.get("model_reasoning_effort")).strip()
+    ):
+        document["model_reasoning_effort"] = DEFAULT_CODEX_EFFORT
+
+    effective_effort = (
+        str(document.get("model_reasoning_effort") or DEFAULT_CODEX_EFFORT).strip()
+        or DEFAULT_CODEX_EFFORT
+    )
+    claim_plan = str(claim.get("plan_reasoning_effort") or "").strip()
+    if claim_plan:
+        document["plan_mode_reasoning_effort"] = claim_plan
+    elif claim_effort:
+        document["plan_mode_reasoning_effort"] = claim_effort
+    elif "plan_mode_reasoning_effort" not in document or (
+        isinstance(document.get("plan_mode_reasoning_effort"), str)
+        and not str(document.get("plan_mode_reasoning_effort")).strip()
+    ):
+        document["plan_mode_reasoning_effort"] = effective_effort
 
     providers = document.get("model_providers")
     if providers is None:
@@ -97,11 +123,13 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     )
     claim_base_url = str(claim.get("base_url") or "").strip()
     existing_base_url = provider.get("base_url")
-    provider["base_url"] = (
-        claim_base_url
-        or (str(existing_base_url).strip() if isinstance(existing_base_url, str) and existing_base_url.strip() else "")
-        or DEFAULT_CODEX_BASE_URL
-    )
+    if claim_base_url:
+        provider["base_url"] = claim_base_url
+    elif isinstance(existing_base_url, str) and existing_base_url.strip():
+        trimmed_base_url = existing_base_url.strip()
+        if trimmed_base_url != existing_base_url:
+            provider["base_url"] = trimmed_base_url
+
     provider["env_key"] = DEFAULT_CODEX_ENV_KEY
     provider["wire_api"] = "responses"
     provider["requires_openai_auth"] = False
@@ -135,20 +163,28 @@ def render_and_merge_claude_settings(claim: Mapping[str, Any]) -> str:
     document: dict[str, Any] = dict(parsed)
 
     claim_model = str(claim.get("claude_model") or "").strip()
-    document["model"] = claim_model or str(document.get("model") or DEFAULT_CLAUDE_MODEL)
+    if claim_model:
+        document["model"] = claim_model
+    elif (
+        "model" not in document
+        or document["model"] is None
+        or (isinstance(document["model"], str) and not document["model"].strip())
+    ):
+        document["model"] = DEFAULT_CLAUDE_MODEL
 
-    model_settings = document.get("modelSettings")
-    if model_settings is None:
-        document["modelSettings"] = {}
-    elif not isinstance(model_settings, dict):
-        raise ValueError("Claude 配置模板无效：modelSettings 必须是对象")
-    else:
+    if "modelSettings" in document:
+        model_settings = document["modelSettings"]
+        if not isinstance(model_settings, dict):
+            raise ValueError("Claude 配置模板无效：modelSettings 必须是对象")
         cleaned_ms = dict(model_settings)
         if "effortLevel" in cleaned_ms:
             legacy_effort = cleaned_ms.pop("effortLevel")
             if isinstance(legacy_effort, str) and legacy_effort in CLAUDE_EFFORT_LEVELS:
                 document.setdefault("effortLevel", legacy_effort)
-        document["modelSettings"] = cleaned_ms
+        if cleaned_ms:
+            document["modelSettings"] = cleaned_ms
+        else:
+            document.pop("modelSettings", None)
 
     claim_effort = str(claim.get("claude_effort") or "").strip()
     if claim_effort:
@@ -157,8 +193,12 @@ def render_and_merge_claude_settings(claim: Mapping[str, Any]) -> str:
                 f"Claude effortLevel={claim_effort!r} 无效，仅接受 {'/'.join(CLAUDE_EFFORT_LEVELS)}"
             )
         document["effortLevel"] = claim_effort
-    else:
-        document.setdefault("effortLevel", DEFAULT_CLAUDE_EFFORT)
+    elif (
+        "effortLevel" not in document
+        or document["effortLevel"] is None
+        or (isinstance(document["effortLevel"], str) and not document["effortLevel"].strip())
+    ):
+        document["effortLevel"] = DEFAULT_CLAUDE_EFFORT
 
     permissions = document.get("permissions")
     if permissions is None:
@@ -185,22 +225,54 @@ def build_env_file_content(
     """Build `/etc/codex-tg.env` contents with zero proxy variables."""
     prompt_text = str(claim.get("codex_pre_instructions") or "")
     prompt_enabled = bool(prompt_text and claim.get("codex_pre_instructions_enabled", False))
-    reasoning_effort = str(claim.get("reasoning_effort") or "xhigh")
-    plan_effort = str(claim.get("plan_reasoning_effort") or reasoning_effort)
+
+    raw_codex_tpl = claim.get("codex_config_template")
+    codex_defaults = (
+        extract_codex_template_defaults(raw_codex_tpl)
+        if isinstance(raw_codex_tpl, str) and raw_codex_tpl.strip()
+        else extract_codex_template_defaults("")
+    )
+    raw_claude_tpl = claim.get("claude_config_template")
+    claude_defaults = (
+        extract_claude_template_defaults(raw_claude_tpl)
+        if isinstance(raw_claude_tpl, str) and raw_claude_tpl.strip()
+        else extract_claude_template_defaults("")
+    )
+
+    claim_model = str(claim.get("model") or "").strip()
+    effective_model = claim_model or str(codex_defaults["model"])
+
+    claim_effort = str(claim.get("reasoning_effort") or "").strip()
+    reasoning_effort = claim_effort or str(codex_defaults["reasoning_effort"])
+
+    claim_plan = str(claim.get("plan_reasoning_effort") or "").strip()
+    if claim_plan:
+        plan_effort = claim_plan
+    elif claim_effort:
+        plan_effort = claim_effort
+    else:
+        plan_effort = str(codex_defaults["plan_reasoning_effort"])
+
+    claim_claude_model = str(claim.get("claude_model") or "").strip()
+    effective_claude_model = claim_claude_model or str(claude_defaults["model"])
+
+    claim_claude_effort = str(claim.get("claude_effort") or "").strip()
+    effective_claude_effort = claim_claude_effort or str(claude_defaults["effort"])
+
     health_port = str(claim.get("health_port") or "17654")
 
     lines = [
         "TELEGRAM_BOT_TOKEN=" + _quote_env_value(claim["telegram_bot_token"]),
         "ALLOWED_USER_ID=" + _quote_env_value(claim["allowed_user_id"]),
         "ALLOWED_CHAT_ID=" + _quote_env_value(claim["allowed_chat_id"]),
-        "CODEX_TG_API_KEY=" + _quote_env_value(claim.get("api_key", "")),
-        "CODEX_TG_BASE_URL=" + _quote_env_value(claim.get("base_url", "")),
-        "ANTHROPIC_BASE_URL=" + _quote_env_value(claim.get("claude_base_url", "")),
-        "ANTHROPIC_API_KEY=" + _quote_env_value(claim.get("claude_api_key", "")),
-        "CLAUDE_CODE_MODEL=" + _quote_env_value(claim.get("claude_model", DEFAULT_CLAUDE_MODEL)),
-        "CLAUDE_CODE_EFFORT=" + _quote_env_value(claim.get("claude_effort", DEFAULT_CLAUDE_EFFORT)),
+        "CODEX_TG_API_KEY=" + _quote_env_value(claim.get("api_key") or ""),
+        "CODEX_TG_BASE_URL=" + _quote_env_value(claim.get("base_url") or ""),
+        "ANTHROPIC_BASE_URL=" + _quote_env_value(claim.get("claude_base_url") or ""),
+        "ANTHROPIC_API_KEY=" + _quote_env_value(claim.get("claude_api_key") or ""),
+        "CLAUDE_CODE_MODEL=" + _quote_env_value(effective_claude_model),
+        "CLAUDE_CODE_EFFORT=" + _quote_env_value(effective_claude_effort),
         "CODEX_TG_CODEX_PROMPT_ENABLED=" + _quote_env_value("1" if prompt_enabled else "0"),
-        "CODEX_TG_MODEL=" + _quote_env_value(claim["model"]),
+        "CODEX_TG_MODEL=" + _quote_env_value(effective_model),
         "CODEX_TG_REASONING_EFFORT=" + _quote_env_value(reasoning_effort),
         "CODEX_TG_PLAN_REASONING_EFFORT=" + _quote_env_value(plan_effort),
         "CODEX_TG_RELEASE_BASE_URL=" + _quote_env_value(claim["release_base_url"]),

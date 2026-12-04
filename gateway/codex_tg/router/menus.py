@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
+from ..config_defaults import DEFAULT_CODEX_MODEL
 from ..models import ModelDiscoveryError
 from ..storage import WorkspaceRecord
 from ..ui.formatters import humanize_error
@@ -328,7 +329,7 @@ class SettingsMenuService:
             await self.ctx.answer_callback(callback_id)
             await self.ctx.send(
                 chat_id,
-                "请直接发送自定义模型 ID（例如 gpt-5.6-sol 或 claude-sonnet-4-6），发送 /cancel 取消。",
+                f"请直接发送自定义模型 ID（例如 {DEFAULT_CODEX_MODEL} 或 claude-sonnet-4-6），发送 /cancel 取消。",
                 topic_id=topic_id,
             )
             return True

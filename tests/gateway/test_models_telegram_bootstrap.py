@@ -68,11 +68,15 @@ async def test_model_catalog_discovery_pagination_auth_fallback_and_cache(
                     200,
                     json={
                         "data": [
-                            {"id": "gpt-5.6-sol", "display_name": "  GPT   5.6  ", "supported_endpoint_types": ["responses"]},
+                            {"id": "gpt-6.2-sol", "display_name": "  GPT   6.2  ", "supported_endpoint_types": ["responses"]},
                             {"id": "disabled-m", "enabled": False},
                             {"id": "unavailable-m", "available": False},
                             {"id": "claude-only", "supported_endpoint_types": ["messages"]},
                             {"id": "bad id with spaces"},
+                            {"id": "../etc/passwd"},
+                            {"id": "foo..bar"},
+                            {"id": "opus[]"},
+                            {"id": "a\nb"},
                             12345,
                         ],
                         "has_more": True,
@@ -80,7 +84,7 @@ async def test_model_catalog_discovery_pagination_auth_fallback_and_cache(
                     },
                 )
             assert after_id == "cursor-1"
-            return httpx.Response(200, json={"data": ["gpt-5.5"], "has_more": False})
+            return httpx.Response(200, json={"data": ["gpt-6.2-astra"], "has_more": False})
 
         # Claude: x-api-key returns 401 -> retries same origin with Bearer
         if request.url.host == "claude.example.invalid":
@@ -89,7 +93,16 @@ async def test_model_catalog_discovery_pagination_auth_fallback_and_cache(
             assert request.headers.get("authorization") == "Bearer claude-key-123"
             return httpx.Response(
                 200,
-                json={"models": [{"model": "claude-sonnet-4-6", "display_name": "Sonnet 4.6", "supported_endpoint_types": ["messages"]}]},
+                json={
+                    "models": [
+                        {"model": "claude-sonnet-4-6", "display_name": "Sonnet 4.6", "supported_endpoint_types": ["messages"]},
+                        {"model": "opus[1m]", "display_name": "Opus 1M", "supported_endpoint_types": ["messages"]},
+                        {"model": "sonnet[1m]", "display_name": "Sonnet 1M", "supported_endpoint_types": ["messages"]},
+                        {"model": "claude-opus-4-6[1m]", "supported_endpoint_types": ["messages"]},
+                        {"model": "../escape", "supported_endpoint_types": ["messages"]},
+                        {"model": "opus[1m", "supported_endpoint_types": ["messages"]},
+                    ]
+                },
             )
         return httpx.Response(500)
 
@@ -103,7 +116,7 @@ async def test_model_catalog_discovery_pagination_auth_fallback_and_cache(
     catalog = ModelCatalog()
     codex_ep = {"base_url": "https://codex.example.invalid/v1", "api_key": "sk-codex-123456"}
     res1 = await catalog.options("codex", codex_ep)
-    assert res1 == [ProviderModel("gpt-5.6-sol", "GPT 5.6"), ProviderModel("gpt-5.5", "gpt-5.5")]
+    assert res1 == [ProviderModel("gpt-6.2-sol", "GPT 6.2"), ProviderModel("gpt-6.2-astra", "gpt-6.2-astra")]
 
     # Cache hit avoids additional HTTP calls
     n_before = len(calls)
@@ -111,10 +124,15 @@ async def test_model_catalog_discovery_pagination_auth_fallback_and_cache(
     assert res_cached == res1
     assert len(calls) == n_before
 
-    # Claude auth fallback
+    # Claude auth fallback + [1m] context-window suffix support + path-traversal filtering
     claude_ep = {"base_url": "https://claude.example.invalid", "api_key": "claude-key-123"}
     claude_models = await catalog.options("claude", claude_ep)
-    assert claude_models == [ProviderModel("claude-sonnet-4-6", "Sonnet 4.6")]
+    assert claude_models == [
+        ProviderModel("claude-sonnet-4-6", "Sonnet 4.6"),
+        ProviderModel("opus[1m]", "Opus 1M"),
+        ProviderModel("sonnet[1m]", "Sonnet 1M"),
+        ProviderModel("claude-opus-4-6[1m]", "claude-opus-4-6[1m]"),
+    ]
 
     # Cache eviction when >= 8 entries
     for idx in range(9):
@@ -571,13 +589,40 @@ def test_config_from_env_and_engine_lazy_exports(
     monkeypatch.delenv("CODEX_TG_VERSION", raising=False)
     monkeypatch.delenv("CODEX_TG_RELEASE_PUBLIC_KEY", raising=False)
     monkeypatch.delenv("CODEX_TG_CONFIG_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("CODEX_TG_MODEL", raising=False)
+    monkeypatch.delenv("CODEX_TG_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("CODEX_TG_PLAN_REASONING_EFFORT", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_MODEL", raising=False)
+    monkeypatch.delenv("CLAUDE_CODE_EFFORT", raising=False)
     loaded = config.Config.from_env()
     assert loaded.allowed_user_id == 1001
+    assert loaded.model == "gpt-6.2-sol"
+    assert loaded.reasoning_effort == "high"
+    assert loaded.plan_reasoning_effort == "high"
+    assert loaded.claude_model == "sonnet"
+    assert loaded.claude_effort == "high"
     assert loaded.release_base_url == "https://rel.invalid"
     assert loaded.codex_prompt_enabled is True
     assert loaded.version == "3.0.4"
     assert loaded.release_public_key_path == Path("/etc/codex-tg-release.pub")
     assert loaded.config_public_key_path == Path("/etc/codex-tg-config.pub")
+
+    # Explicit effort without plan effort inherits effort; empty env strings fall back to authoritative defaults
+    monkeypatch.setenv("CODEX_TG_REASONING_EFFORT", "medium")
+    loaded_eff = config.Config.from_env()
+    assert loaded_eff.reasoning_effort == "medium"
+    assert loaded_eff.plan_reasoning_effort == "medium"
+    monkeypatch.setenv("CODEX_TG_MODEL", "   ")
+    monkeypatch.setenv("CODEX_TG_REASONING_EFFORT", "")
+    monkeypatch.setenv("CODEX_TG_PLAN_REASONING_EFFORT", "  ")
+    monkeypatch.setenv("CLAUDE_CODE_MODEL", "")
+    monkeypatch.setenv("CLAUDE_CODE_EFFORT", "")
+    loaded_blank = config.Config.from_env()
+    assert loaded_blank.model == "gpt-6.2-sol"
+    assert loaded_blank.reasoning_effort == "high"
+    assert loaded_blank.plan_reasoning_effort == "high"
+    assert loaded_blank.claude_model == "sonnet"
+    assert loaded_blank.claude_effort == "high"
 
     # Explicit CODEX_TG_CONFIG_PUBLIC_KEY override
     custom_cfg_pub = tmp_path / "custom-config.pub"
@@ -596,8 +641,8 @@ def test_config_from_env_and_engine_lazy_exports(
         telegram_token="123:tok",
         allowed_user_id=1001,
         allowed_chat_id=2002,
-        model="gpt-5.6-sol",
-        reasoning_effort="xhigh",
+        model="gpt-6.2-sol",
+        reasoning_effort="high",
         plan_reasoning_effort="high",
         release_base_url="https://rel.invalid",
         release_public_key_path=tmp_path / "rel.pub",

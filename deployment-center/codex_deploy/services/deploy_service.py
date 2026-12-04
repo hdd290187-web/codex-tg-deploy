@@ -11,16 +11,24 @@ import uuid
 from typing import Any, Final
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from ..config import CLAUDE_EFFORTS, MODEL_EFFORTS, PLAN_EFFORTS, Settings
+from ..config import (
+    CLAUDE_EFFORTS,
+    MODEL_EFFORTS,
+    PLAN_EFFORTS,
+    Settings,
+    import_config_defaults,
+)
 from ..db import Database
 from ..security import SecretBox, public_key_pem, random_token, redact, token_hash
 from .template_service import TemplateService
 
+_CONFIG_DEFAULTS = import_config_defaults()
+
 LOG = logging.getLogger("codex_deploy.deploy")
 BOT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^\d{6,15}:[A-Za-z0-9_-]{20,}$")
-MODEL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+MODEL_RE: Final[re.Pattern[str]] = _CONFIG_DEFAULTS.MODEL_NAME_RE
 CODEX_PROMPT_MAX_BYTES: Final[int] = 128 * 1024
 
 STAGE_LABELS: Final[dict[str, str]] = {
@@ -58,15 +66,15 @@ class DeploymentRequest(BaseModel):
 
     base_url: str = Field(default="", max_length=512)
     api_key: str = Field(default="", max_length=4096)
-    model: str = Field(default="gpt-5.6-sol", max_length=128)
-    reasoning_effort: str = "xhigh"
+    model: str | None = Field(default=None, max_length=128)
+    reasoning_effort: str | None = None
     plan_reasoning_effort: str | None = None
     codex_pre_instructions_enabled: bool = False
     codex_pre_instructions: str = Field(default="", max_length=CODEX_PROMPT_MAX_BYTES)
     claude_base_url: str = Field(default="", max_length=512)
     claude_api_key: str = Field(default="", max_length=4096)
-    claude_model: str = Field(default="sonnet", max_length=128)
-    claude_effort: str = "high"
+    claude_model: str | None = Field(default=None, max_length=128)
+    claude_effort: str | None = None
 
     @field_validator("base_url", "claude_base_url")
     @classmethod
@@ -74,6 +82,8 @@ class DeploymentRequest(BaseModel):
         stripped = value.strip()
         if not stripped:
             return ""
+        if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in stripped):
+            raise ValueError("Base URL 不能包含空白或控制字符")
         parsed = urlsplit(stripped)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("Base URL 必须是完整的 HTTP(S) 地址")
@@ -94,7 +104,7 @@ class DeploymentRequest(BaseModel):
     @classmethod
     def clean_api_key(cls, value: str) -> str:
         cleaned = value.strip()
-        if any(char in cleaned for char in "\r\n\x00"):
+        if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
             raise ValueError("API Key 格式无效")
         return cleaned
 
@@ -113,32 +123,63 @@ class DeploymentRequest(BaseModel):
 
     @field_validator("model", "claude_model")
     @classmethod
-    def valid_model(cls, value: str) -> str:
+    def valid_model(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         cleaned = value.strip()
-        if not MODEL_RE.fullmatch(cleaned):
+        if not cleaned:
+            return None
+        if not _CONFIG_DEFAULTS.is_valid_model_name(cleaned):
             raise ValueError("模型名称格式无效")
         return cleaned
 
     @field_validator("reasoning_effort")
     @classmethod
-    def valid_effort(cls, value: str) -> str:
-        if value not in MODEL_EFFORTS:
+    def valid_effort(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if cleaned not in MODEL_EFFORTS:
             raise ValueError("不支持的推理强度")
-        return value
+        return cleaned
 
     @field_validator("plan_reasoning_effort")
     @classmethod
     def valid_plan_effort(cls, value: str | None) -> str | None:
-        if value is not None and value not in PLAN_EFFORTS:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if cleaned not in PLAN_EFFORTS:
             raise ValueError("不支持的 Plan Mode 推理强度")
-        return value
+        return cleaned
 
     @field_validator("claude_effort")
     @classmethod
-    def valid_claude_effort(cls, value: str) -> str:
-        if value not in CLAUDE_EFFORTS:
+    def valid_claude_effort(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if cleaned not in CLAUDE_EFFORTS:
             raise ValueError(f"Claude effort 可选 {'/'.join(CLAUDE_EFFORTS)}")
-        return value
+        return cleaned
+
+    @model_validator(mode="after")
+    def valid_credential_pairs(self) -> DeploymentRequest:
+        if self.base_url and not self.api_key:
+            raise ValueError("填写 Codex Base URL 时必须同时填写 Codex API Key")
+        if self.api_key and not self.base_url:
+            raise ValueError("填写 Codex API Key 时必须同时填写 Codex Base URL")
+        if self.claude_base_url and not self.claude_api_key:
+            raise ValueError("填写 Claude Base URL 时必须同时填写 Claude API Key")
+        if self.claude_api_key and not self.claude_base_url:
+            raise ValueError("填写 Claude API Key 时必须同时填写 Claude Base URL")
+        return self
 
 
 class ClaimMetadata(BaseModel):
@@ -221,17 +262,17 @@ class DeploymentService:
         payload: dict[str, Any] = {
             "base_url": body.base_url,
             "api_key": body.api_key,
-            "model": body.model,
-            "reasoning_effort": body.reasoning_effort,
-            "plan_reasoning_effort": body.plan_reasoning_effort or body.reasoning_effort,
+            "model": body.model or "",
+            "reasoning_effort": body.reasoning_effort or "",
+            "plan_reasoning_effort": body.plan_reasoning_effort or body.reasoning_effort or "",
             "codex_pre_instructions_enabled": bool(
                 body.codex_pre_instructions_enabled and body.codex_pre_instructions
             ),
             "codex_pre_instructions": body.codex_pre_instructions,
             "claude_base_url": body.claude_base_url,
             "claude_api_key": body.claude_api_key,
-            "claude_model": body.claude_model,
-            "claude_effort": body.claude_effort,
+            "claude_model": body.claude_model or "",
+            "claude_effort": body.claude_effort or "",
             "telegram_bot_token": str(binding_secret["bot_token"]),
             "allowed_user_id": int(binding["user_id"]),
             "allowed_chat_id": int(binding["chat_id"]),

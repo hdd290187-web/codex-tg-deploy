@@ -12,6 +12,7 @@ from ..config import PREFIX
 from ..deps import (
     AuthSession,
     get_deploy_service,
+    get_provider_service,
     require_csrf,
     require_install_session,
     require_session,
@@ -25,6 +26,7 @@ from ..services.deploy_service import (
     FinishUpdate,
     ProgressUpdate,
 )
+from ..services.provider_service import ProviderModelsRequest, ProviderServiceError
 from ..telegram import TelegramAPI, TelegramError
 
 router = APIRouter()
@@ -112,6 +114,21 @@ async def bind_telegram(
         "user_id": user_id,
         "chat_id": chat_id,
     }
+
+
+@router.post(f"{PREFIX}/api/provider/models")
+async def fetch_provider_models(
+    request: Request,
+    body: ProviderModelsRequest,
+    _session: AuthSession = Depends(require_csrf),
+) -> dict[str, Any]:
+    try:
+        return await get_provider_service(request).fetch_models(body)
+    except ProviderServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=redact(exc.detail, body.api_key),
+        ) from None
 
 
 @router.post(f"{PREFIX}/api/deployments")

@@ -494,7 +494,7 @@ def test_sandbox_isolated_venv_and_error_branches(
             return subprocess.CompletedProcess(cmd, 0, stdout="/fake/codex\n", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout=f"codex-cli {CODEX_BASELINE_VERSION}\n", stderr="")
 
-    fake_defaults = types.SimpleNamespace(render_codex_config=lambda: 'model = "gpt-5.6-sol"\n')
+    fake_defaults = types.SimpleNamespace(render_codex_config=lambda: 'model = "gpt-6.2-sol"\n')
     fake_audit = types.SimpleNamespace(
         audit_codex=lambda *_a, **_kw: types.SimpleNamespace(state="异常", detail="bad key")
     )

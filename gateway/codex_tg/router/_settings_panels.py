@@ -6,8 +6,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from ..config_defaults import is_valid_model_name
 from ..credentials import validate_url
-from ..models import MODEL_ID
 from ..pre_instructions import MAX_BYTES, PromptValidationError
 from ..storage import WorkspaceRecord
 from ..telegram import TelegramError, clean_filename
@@ -369,9 +369,11 @@ async def dispatch_pending_input(
         return True
 
     if kind == "custom_model":
-        if not MODEL_ID.fullmatch(stripped):
+        if not is_valid_model_name(stripped):
             await ctx.send(
-                chat_id, "模型 ID 格式无效，请重新输入（字母/数字及 . _ : / -），或 /cancel 取消。", topic_id=topic_id
+                chat_id,
+                "模型 ID 格式无效，请重新输入（支持字母/数字、. _ : / - 及如 opus[1m] 后缀，长度不超过 128 字符且不允许 ..），或 /cancel 取消。",
+                topic_id=topic_id,
             )
             return True
         target_engine = str(pending.get("engine") or workspace.engine)

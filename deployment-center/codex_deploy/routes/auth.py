@@ -33,6 +33,7 @@ async def home(request: Request) -> Response:
     latest_version = request.app.state.deploy_service.display_gateway_version()
     recent = request.app.state.deploy_service.list_recent_deployments()
     components_status = request.app.state.component_sync.get_status()
+    template_defaults = request.app.state.template_service.get_effective_defaults()
     return render(
         "index.html",
         csrf=csrf,
@@ -43,6 +44,7 @@ async def home(request: Request) -> Response:
         claude_efforts=CLAUDE_EFFORTS,
         recent=recent,
         components_status=components_status,
+        template_defaults=template_defaults,
     )
 
 

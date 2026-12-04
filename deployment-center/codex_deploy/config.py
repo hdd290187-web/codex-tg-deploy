@@ -3,14 +3,34 @@ from __future__ import annotations
 
 import base64
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
+
+
+def import_config_defaults() -> Any:
+    """Safely import the single authoritative ``codex_tg.config_defaults`` module."""
+    try:
+        from codex_tg import config_defaults
+    except ModuleNotFoundError:  # pragma: no cover - fallback when PYTHONPATH omits gateway/
+        for parent in Path(__file__).resolve().parents:
+            candidate = parent / "gateway"
+            if (candidate / "codex_tg" / "config_defaults.py").is_file():
+                gateway_dir = str(candidate)
+                if gateway_dir not in sys.path:
+                    sys.path.insert(0, gateway_dir)
+                break
+        from codex_tg import config_defaults
+    return config_defaults
+
+
+_CONFIG_DEFAULTS = import_config_defaults()
 
 PREFIX: Final[str] = "/codex-deploy"
-MODEL_EFFORTS: Final[tuple[str, ...]] = ("minimal", "low", "medium", "high", "xhigh", "max")
-PLAN_EFFORTS: Final[tuple[str, ...]] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-CLAUDE_EFFORTS: Final[tuple[str, ...]] = ("low", "medium", "high", "xhigh", "max")
+MODEL_EFFORTS: Final[tuple[str, ...]] = tuple(str(x) for x in _CONFIG_DEFAULTS.CODEX_REASONING_EFFORTS)
+PLAN_EFFORTS: Final[tuple[str, ...]] = tuple(str(x) for x in _CONFIG_DEFAULTS.CODEX_REASONING_EFFORTS)
+CLAUDE_EFFORTS: Final[tuple[str, ...]] = tuple(str(x) for x in _CONFIG_DEFAULTS.CLAUDE_EFFORT_LEVELS)
 
 
 @dataclass(frozen=True, slots=True)

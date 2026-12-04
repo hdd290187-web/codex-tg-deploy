@@ -16,6 +16,7 @@ from .db import Database
 from .security import derive_csrf_token, token_hash
 from .services.component_sync import ComponentSyncFacade
 from .services.deploy_service import DeploymentService
+from .services.provider_service import ProviderModelsService
 from .services.template_service import TemplateService
 
 PACKAGE_DIR: Final[Path] = Path(__file__).resolve().parent
@@ -52,6 +53,10 @@ def get_deploy_service(request: Request) -> DeploymentService:
 
 def get_component_sync(request: Request) -> ComponentSyncFacade:
     return cast(ComponentSyncFacade, request.app.state.component_sync)
+
+
+def get_provider_service(request: Request) -> ProviderModelsService:
+    return cast(ProviderModelsService, request.app.state.provider_service)
 
 
 def client_ip(request: Request) -> str:

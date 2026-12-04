@@ -139,7 +139,7 @@ def test_render_toml_preserves_header_section_inline_comments_and_nested_tables(
         "# Global Codex configuration header\n"
         "# Managed with local custom notes\n"
         'model_provider = "codex_tg" # relay provider\n'
-        'model = "gpt-5.6-sol" # pinned default model\n'
+        'model = "gpt-6.2-sol" # pinned default model\n'
         'obsolete_key = "remove-me" # will be dropped\n'
         "\n"
         "# Feature flags section\n"
@@ -298,14 +298,14 @@ async def test_first_sync_with_empty_base_preserves_comments_and_local_additions
     local_codex.write_text(
         "# Local operator header\n"
         'model_provider = "codex_tg" # inline keep\n'
-        'model = "gpt-5.6-sol"\n'
+        'model = "gpt-6.2-sol"\n'
         "\n"
         "[local_notes]\n"
         'owner = "ops-team"\n',
         encoding="utf-8",
     )
 
-    tpl_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol", web_search="live"))
+    tpl_codex = render_codex_config(CodexTemplateOptions(model="gpt-6.2-sol", web_search="live"))
     tpl_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet", effort="high"))
     payload = _make_manifest(tpl_codex, tpl_claude, version="1")
     captured: list[dict[str, Any]] = []
@@ -348,7 +348,7 @@ async def test_conflict_detection_state_has_no_secrets_and_fine_grained_resoluti
     sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
 
     # Initial sync v1
-    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol", web_search="live", effort="high"))
+    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-6.2-sol", web_search="live", effort="high"))
     v1_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet", effort="high", language="chinese"))
     _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v1_codex, v1_claude, version="1")))
     assert not (await sync.sync())["conflicts"]
@@ -462,7 +462,7 @@ async def test_strategy_local_keeps_local_conflict_values_and_updates_baseline(
     data_dir = tmp_path / "data"
     sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
 
-    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol"))
+    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-6.2-sol"))
     v1_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet"))
     _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v1_codex, v1_claude, version="1")))
     await sync.sync()
@@ -559,7 +559,9 @@ async def test_ed25519_local_file_fetch_and_security_rejections(
             "approval_policy",
         ),
         (
-            render_codex_config().replace("model_auto_compact_token_limit = 850000", "model_auto_compact_token_limit = 1050000"),
+            render_codex_config(
+                CodexTemplateOptions(context_window=500_000, auto_compact_token_limit=400_000)
+            ).replace("model_auto_compact_token_limit = 400000", "model_auto_compact_token_limit = 500000"),
             render_claude_settings(),
             "自动压缩阈值",
         ),
@@ -613,7 +615,7 @@ async def test_activation_failure_rolls_back_all_files_atomically(
     sync = ConfigSync(data_dir, "https://center.invalid/releases", pub)
 
     # First good sync (v1)
-    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-5.6-sol"))
+    v1_codex = render_codex_config(CodexTemplateOptions(model="gpt-6.2-sol"))
     v1_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet"))
     _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(v1_codex, v1_claude, version="1")))
     await sync.sync()
@@ -640,7 +642,7 @@ async def test_activation_failure_rolls_back_all_files_atomically(
     with pytest.raises(RuntimeError, match="runtime rejected new config"):
         await sync.sync(strategy="template", activate=flaky_activate)
 
-    assert calls == ["gpt-5.7-broken", "gpt-5.6-sol"]
+    assert calls == ["gpt-5.7-broken", "gpt-6.2-sol"]
     assert codex_path.read_bytes() == orig_codex
     assert claude_path.read_bytes() == orig_claude
     assert sync.state_file.read_bytes() == orig_state
@@ -761,7 +763,7 @@ def test_export_redacts_secrets_and_preserves_env_key(tmp_path: Path, monkeypatc
 
     codex_doc: dict[str, Any] = {
         "model_provider": "codex_tg",
-        "model": "gpt-5.6-sol",
+        "model": "gpt-6.2-sol",
         "api_key": fake_openai,
         "notes": f"leaked {fake_gh} and {fake_tg}",
         "pem_blob": fake_pem,

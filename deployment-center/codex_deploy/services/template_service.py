@@ -48,7 +48,7 @@ def _import_config_defaults() -> Any:
 
 
 def default_config_template(engine: str) -> str:
-    """Render the single authoritative v3.0 default template for ``codex`` or ``claude``."""
+    """Render the single authoritative v3.1 default template for ``codex`` or ``claude``."""
     return str(_import_config_defaults().render_default_template(engine))
 
 
@@ -167,20 +167,23 @@ class TemplateService:
                     "content": content,
                     "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                     "created_at": 0,
-                    "schema_era": "v3.0",
-                    "note": "v3.0 权威默认模板",
+                    "schema_era": "v3.1",
+                    "note": "v3.1 权威默认模板",
                 }
             items[engine] = row
         return items
 
     @staticmethod
-    def _build_manifest_bytes(items: dict[str, dict[str, Any]]) -> tuple[str, int, int, bytes, str]:
+    def _build_manifest_bytes(
+        items: dict[str, dict[str, Any]],
+        manifest_version: int,
+    ) -> tuple[str, int, int, bytes, str]:
         codex_version = int(items["codex"]["version"])
         claude_version = int(items["claude"]["version"])
-        combined_version = str(codex_version + claude_version)
+        version_str = str(manifest_version)
         manifest_obj: dict[str, Any] = {
             "format": 1,
-            "version": combined_version,
+            "version": version_str,
             "codex": {
                 "version": codex_version,
                 "content": str(items["codex"]["content"]),
@@ -199,7 +202,7 @@ class TemplateService:
             separators=(",", ":"),
         ).encode("utf-8")
         manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
-        return combined_version, codex_version, claude_version, manifest_bytes, manifest_sha256
+        return version_str, codex_version, claude_version, manifest_bytes, manifest_sha256
 
     @staticmethod
     def _hydrate_snapshot(row: dict[str, Any]) -> SignedTemplateSnapshot:
@@ -219,8 +222,14 @@ class TemplateService:
             created_at=int(row["created_at"]),
         )
 
-    def _build_signed_snapshot_locked(self, items: dict[str, dict[str, Any]]) -> SignedTemplateSnapshot:
-        version, codex_ver, claude_ver, manifest_bytes, manifest_sha256 = self._build_manifest_bytes(items)
+    def _build_signed_snapshot_locked(
+        self,
+        items: dict[str, dict[str, Any]],
+        manifest_version: int,
+    ) -> SignedTemplateSnapshot:
+        version, codex_ver, claude_ver, manifest_bytes, manifest_sha256 = self._build_manifest_bytes(
+            items, manifest_version
+        )
         private_key = load_ed25519_private_key(self.settings.config_signing_private_key_path)
         signature_bytes = private_key.sign(manifest_bytes)
 
@@ -261,9 +270,9 @@ class TemplateService:
             created_at=created_at,
         )
 
-    def _sign_and_persist_locked(self) -> SignedTemplateSnapshot:
+    def _sign_and_persist_locked(self, manifest_version: int) -> SignedTemplateSnapshot:
         items = self._current_engine_items()
-        snapshot = self._build_signed_snapshot_locked(items)
+        snapshot = self._build_signed_snapshot_locked(items, manifest_version)
         self.db.save_template_snapshot(
             version=snapshot.version,
             codex_version=snapshot.codex_version,
@@ -284,26 +293,28 @@ class TemplateService:
         *,
         note: str,
     ) -> tuple[int, str, SignedTemplateSnapshot]:
-        """Sign first, then persist template + snapshot in a single SQLite transaction."""
+        """Sign first, then persist template + snapshot + manifest counter in one SQLite transaction."""
         sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
         items = self._current_engine_items()
         next_version = self.db.next_config_template_version(engine)
+        next_manifest_version = self.db.get_manifest_version() + 1
         items[engine] = {
             "engine": engine,
             "version": next_version,
             "content": content,
             "sha256": sha,
-            "schema_era": "v3.0",
+            "schema_era": "v3.1",
             "note": note,
         }
         # Sign and self-verify BEFORE touching SQLite so key failures leave DB untouched.
-        snapshot = self._build_signed_snapshot_locked(items)
+        snapshot = self._build_signed_snapshot_locked(items, next_manifest_version)
         committed_version = self.db.put_config_template_with_snapshot(
             engine=engine,
             expected_version=next_version,
+            expected_manifest_version=next_manifest_version,
             content=content,
             sha256=sha,
-            schema_era="v3.0",
+            schema_era="v3.1",
             note=note,
             snapshot_version=snapshot.version,
             codex_version=snapshot.codex_version,
@@ -321,14 +332,42 @@ class TemplateService:
         """Warm the in-memory signed snapshot cache during application startup."""
         with self._lock:
             items = self._current_engine_items()
-            _, codex_ver, claude_ver, _, expected_sha = self._build_manifest_bytes(items)
+            codex_ver = int(items["codex"]["version"])
+            claude_ver = int(items["claude"]["version"])
+            codex_sha = str(items["codex"]["sha256"])
+            claude_sha = str(items["claude"]["sha256"])
+            meta_ver = self.db.get_manifest_version()
+
             existing = self.db.latest_template_snapshot()
+            existing_ver_int: int | None = None
             if existing is not None:
                 candidate = self._hydrate_snapshot(existing)
+                try:
+                    existing_ver_int = int(candidate.version)
+                except ValueError:
+                    existing_ver_int = None
+
+                manifest_shas_match = False
+                try:
+                    parsed_manifest = json.loads(candidate.manifest_bytes.decode("utf-8"))
+                    if isinstance(parsed_manifest, dict):
+                        c_codex = parsed_manifest.get("codex")
+                        c_claude = parsed_manifest.get("claude")
+                        manifest_shas_match = (
+                            isinstance(c_codex, dict)
+                            and isinstance(c_claude, dict)
+                            and str(c_codex.get("sha256") or "") == codex_sha
+                            and str(c_claude.get("sha256") or "") == claude_sha
+                        )
+                except (UnicodeDecodeError, ValueError):
+                    manifest_shas_match = False
+
                 matches = (
                     candidate.codex_version == codex_ver
                     and candidate.claude_version == claude_ver
-                    and candidate.manifest_sha256 == expected_sha
+                    and manifest_shas_match
+                    and existing_ver_int is not None
+                    and existing_ver_int >= meta_ver
                 )
                 sig_ok = (
                     verify_ed25519_signature(
@@ -340,9 +379,15 @@ class TemplateService:
                     else True
                 )
                 if matches and sig_ok:
+                    if existing_ver_int is not None and existing_ver_int > meta_ver:
+                        self.db.set_manifest_version(existing_ver_int)
                     self._snapshot = candidate
                     return candidate
-            return self._sign_and_persist_locked()
+
+            target_ver = meta_ver
+            if existing_ver_int is not None and target_ver <= existing_ver_int:
+                target_ver = existing_ver_int + 1
+            return self._sign_and_persist_locked(target_ver)
 
     def get_cached_snapshot(self) -> SignedTemplateSnapshot:
         """Return the cached signed snapshot without ever accessing the private key."""
@@ -388,7 +433,7 @@ class TemplateService:
             errors = validate_template_content(engine, content)
             if errors:
                 raise ValueError(
-                    f"v{version} 为旧版或不合规模板，仅支持对比查看，请按 v3.0 规则调整后保存：{'；'.join(errors)}"
+                    f"v{version} 为旧版或不合规模板，仅支持对比查看，请按 v3.1 规则调整后保存：{'；'.join(errors)}"
                 )
             new_version, sha, snapshot = self._commit_template_revision_locked(
                 engine,
@@ -403,6 +448,77 @@ class TemplateService:
                 "manifest_version": snapshot.version,
             }
 
+    def get_effective_defaults(self) -> dict[str, Any]:
+        """Extract effective model/effort defaults from the cached signed snapshot (no private key)."""
+        snapshot = self.get_cached_snapshot()
+        defaults = _import_config_defaults()
+        codex_content = ""
+        claude_content = ""
+        try:
+            manifest = json.loads(snapshot.manifest_bytes.decode("utf-8"))
+            if isinstance(manifest, dict):
+                codex_entry = manifest.get("codex")
+                claude_entry = manifest.get("claude")
+                if isinstance(codex_entry, dict):
+                    codex_content = str(codex_entry.get("content") or "")
+                if isinstance(claude_entry, dict):
+                    claude_content = str(claude_entry.get("content") or "")
+        except (UnicodeDecodeError, ValueError):
+            pass
+
+        codex_extracted = defaults.extract_codex_template_defaults(codex_content)
+        claude_extracted = defaults.extract_claude_template_defaults(claude_content)
+        return {
+            "manifest_version": snapshot.version,
+            "codex": {
+                "model": str(codex_extracted["model"]),
+                "reasoning_effort": str(codex_extracted["reasoning_effort"]),
+                "plan_reasoning_effort": str(codex_extracted["plan_reasoning_effort"]),
+                "verbosity": str(codex_extracted["verbosity"]),
+                "template_version": snapshot.codex_version,
+                "presets": [str(x) for x in defaults.CODEX_MODEL_PRESETS],
+                "efforts": [str(x) for x in defaults.CODEX_REASONING_EFFORTS],
+                "baseline_version": str(defaults.CODEX_BASELINE_VERSION),
+            },
+            "claude": {
+                "model": str(claude_extracted["model"]),
+                "effort": str(claude_extracted["effort"]),
+                "template_version": snapshot.claude_version,
+                "presets": [str(x) for x in defaults.CLAUDE_MODEL_PRESETS],
+                "efforts": [str(x) for x in defaults.CLAUDE_EFFORT_LEVELS],
+                "baseline_version": str(defaults.CLAUDE_BASELINE_VERSION),
+            },
+            "managed_fields": {
+                "codex": [dict(item) for item in defaults.MANAGED_TEMPLATE_FIELDS["codex"]],
+                "claude": [dict(item) for item in defaults.MANAGED_TEMPLATE_FIELDS["claude"]],
+            },
+        }
+
+    def get_official_default(self, engine: str) -> dict[str, Any]:
+        """Return the authoritative v3.1 default template metadata for ``engine``."""
+        if engine not in VALID_ENGINES:
+            raise KeyError("引擎不存在")
+        defaults = _import_config_defaults()
+        content = str(defaults.render_default_template(engine))
+        baseline = (
+            str(defaults.CODEX_BASELINE_VERSION)
+            if engine == "codex"
+            else str(defaults.CLAUDE_BASELINE_VERSION)
+        )
+        return {
+            "engine": engine,
+            "content": content,
+            "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "baseline_version": baseline,
+            "schema_era": "v3.1",
+            "note": "v3.1 权威默认模板",
+        }
+
+    def get_legacy_template(self, engine: str, archive_id: int) -> dict[str, Any] | None:
+        if engine not in VALID_ENGINES:
+            return None
+        return self.db.legacy_config_template(engine, archive_id)
+
     def list_templates(self) -> dict[str, list[dict[str, Any]]]:
         result: dict[str, list[dict[str, Any]]] = {}
         for engine in VALID_ENGINES:
@@ -416,8 +532,8 @@ class TemplateService:
                         "content": content,
                         "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                         "created_at": 0,
-                        "schema_era": "v3.0",
-                        "note": "v3.0 权威默认模板",
+                        "schema_era": "v3.1",
+                        "note": "v3.1 权威默认模板",
                     }
                 ]
             result[engine] = rows
@@ -435,8 +551,8 @@ class TemplateService:
                 "content": content,
                 "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 "created_at": 0,
-                "schema_era": "v3.0",
-                "note": "v3.0 权威默认模板",
+                "schema_era": "v3.1",
+                "note": "v3.1 权威默认模板",
             }
         return item
 

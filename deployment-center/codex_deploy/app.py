@@ -20,6 +20,7 @@ from .routes import auth, components, deploy, releases, templates
 from .security import SecretBox, redact
 from .services.component_sync import ComponentSyncFacade
 from .services.deploy_service import DeploymentService
+from .services.provider_service import ProviderModelsService
 from .services.template_service import (
     ConfigTemplateBody,
     TemplateService,
@@ -62,12 +63,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.template_service,
         )
         app.state.component_sync = ComponentSyncFacade(app.state.db, active_settings)
+        app.state.provider_service = ProviderModelsService()
         app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(15, connect=8), trust_env=False)
         cleanup_task = asyncio.create_task(cleanup_loop(app))
         try:
             yield
         finally:
             cleanup_task.cancel()
+            await app.state.provider_service.aclose()
             await app.state.http.aclose()
             with suppress(asyncio.CancelledError):
                 await cleanup_task

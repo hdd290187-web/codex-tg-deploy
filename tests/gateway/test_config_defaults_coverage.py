@@ -93,6 +93,33 @@ def test_config_defaults_codex_validation_branches() -> None:
     assert any("[features] 必须是表对象" in e for e in errs2)
     assert any("[agents] 必须是表对象" in e for e in errs2)
 
+    # Empty string base_url present in provider must be rejected, while omitted base_url is accepted
+    doc_empty_url = cd.build_codex_config()
+    doc_empty_url["model_providers"]["codex_tg"]["base_url"] = ""
+    assert any("base_url 无效" in e for e in cd.validate_codex_config(doc_empty_url))
+
+    # Context window / compact token limit single-field and negative int edge cases
+    assert cd.validate_codex_config(cd.build_codex_config(cd.CodexTemplateOptions(context_window=272_000))) == []
+    assert cd.validate_codex_config(
+        cd.build_codex_config(cd.CodexTemplateOptions(auto_compact_token_limit=220_000))
+    ) == []
+    doc_neg_ctx = cd.build_codex_config()
+    doc_neg_ctx["model_context_window"] = 0
+    doc_neg_ctx["model_auto_compact_token_limit"] = -10
+    errs_limits = cd.validate_codex_config(doc_neg_ctx)
+    assert any("model_context_window 必须是正整数" in e for e in errs_limits)
+    assert any("model_auto_compact_token_limit 必须是正整数" in e for e in errs_limits)
+
+    # New [agents] scalar fields validation branches
+    doc_bad_agents = cd.build_codex_config()
+    doc_bad_agents["agents"]["default_subagent_model"] = "../bad"
+    doc_bad_agents["agents"]["default_subagent_reasoning_effort"] = "invalid"
+    doc_bad_agents["agents"]["interrupt_message"] = 1
+    errs_agents = cd.validate_codex_config(doc_bad_agents)
+    assert any("[agents].default_subagent_model 无效" in e for e in errs_agents)
+    assert any("[agents].default_subagent_reasoning_effort=" in e for e in errs_agents)
+    assert any("[agents].interrupt_message 必须是布尔值" in e for e in errs_agents)
+
 
 def test_config_defaults_claude_validation_and_template_text_errors() -> None:
     cfg_with_mcp = cd.build_claude_settings(

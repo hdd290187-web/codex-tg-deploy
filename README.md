@@ -39,7 +39,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 │   └─ 直连官方 Anthropic GCS 校验 SHA-256 安装 Claude Code 原生二进制         │
 │                                                                            │
 │  codex-tg.service (Gateway 运行时)  +  codex-tg-update@.service (独立升级器) │
-│   ├─ CodexEngine (0.173.0+ app-server, HTTP SSE / 可选 WebSocket, goals/memories/multi_agent_v2)
+│   ├─ CodexEngine (0.174.0+ app-server, HTTP SSE / 可选 WebSocket, goals/memories/multi_agent_v2)
 │   ├─ ClaudeEngine (2.1.332+ stream-json, bypassPermissions, 5 档 effort)   │
 │   ├─ Per-cwd 私聊隔离 + 私密群组 Topics 多工作区并发调度                     │
 │   ├─ 原地刷新进度看板 + 子代理聚合 + Token 占用 + Reply/steer 实时纠偏        │
@@ -63,12 +63,12 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 
 | 维度 | Codex 引擎 | Claude Code 引擎 |
 | :--- | :--- | :--- |
-| 官方基线版本 | `openai-codex==0.173.0` + `openai-codex-cli-bin==0.173.0`（PyPI 官方源 + SHA-256 校验） | `stable 2.1.332`（Anthropic GCS 官方通道 + SHA-256 校验） |
+| 官方基线版本 | `openai-codex==0.174.0` + `openai-codex-cli-bin==0.174.0`（PyPI 官方源 + SHA-256 校验） | `stable 2.1.332`（Anthropic GCS 官方通道 + SHA-256 校验） |
 | 传输与协议 | `wire_api = "responses"`，默认走稳定 HTTP SSE（中转站确认支持时可按需启用 `supports_websockets = true`） | 双向 `stream-json`，开启 `--autocompact` 与 `--forward-subagent-text` |
 | 全权执行基线 | `approval_policy = "never"`、`sandbox_mode = "danger-full-access"`、`web_search = "live"` | `permissions.defaultMode = "bypassPermissions"` + `--dangerously-skip-permissions` |
-| 默认模型与 Effort | `gpt-5.6-sol` · `xhigh`（支持 `none/minimal/low/medium/high/xhigh/max/ultra` 及独立 Plan Effort） | `sonnet` · `high`（支持 5 档：`low/medium/high/xhigh/max`） |
-| 生态与特性开关 | `[features]` 启用 `goals`、`memories`、`multi_agent_v2`、`plugins`、`skill_search`、`hooks`；`[agents]` `max_threads = 6` | `--setting-sources` 完整加载用户与项目级 `CLAUDE.md`、`AGENTS.md`、Skills、Plugins、Hooks；`autoCompactEnabled` / `autoMemoryEnabled` / `fileCheckpointingEnabled` / `showThinkingSummaries` |
-| 上下文管理 | 窗口 `1,050,000` / 自动压缩阈值 `850,000`，支持 `/compact` 原生压缩 | 自动压缩开启，`/compact` 诚实汇报 `--autocompact` 状态与实时 Token 占用 |
+| 默认模型与 Effort | `gpt-6.2-sol` · `high`（支持 `none/minimal/low/medium/high/xhigh/max/ultra` 及独立 Plan Effort） | `sonnet` · `high`（支持 5 档：`low/medium/high/xhigh/max`） |
+| 生态与特性开关 | `[features]` 启用 `memories`、`multi_agent_v2`；`[agents]` `max_threads = 6` | `--setting-sources` 完整加载用户与项目级 `CLAUDE.md`、`AGENTS.md`、Skills、Plugins、Hooks；`autoCompactEnabled` / `autoMemoryEnabled` / `fileCheckpointingEnabled` / `showThinkingSummaries` |
+| 上下文管理 | 上下文窗口与自动压缩阈值默认由 Codex Runtime 按所选模型自适应（可按需手动覆写），支持 `/compact` 原生压缩 | 自动压缩开启，`/compact` 诚实汇报 `--autocompact` 状态与实时 Token 占用 |
 
 ---
 

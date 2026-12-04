@@ -1,4 +1,4 @@
-"""Codex 0.173.0 AgentEngine implementation over native openai_codex SDK.
+"""Codex 0.174.0 AgentEngine implementation over native openai_codex SDK.
 
 Composed from:
 - :mod:`codex_tg.engine.codex_events`: pure Notification -> AgentEvent mapping,
@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 
 
 class CodexEngine:
-    """Unified :class:`AgentEngine` implementation backed by ``openai_codex`` 0.173.0."""
+    """Unified :class:`AgentEngine` implementation backed by ``openai_codex`` 0.174.0."""
 
     def __init__(
         self,

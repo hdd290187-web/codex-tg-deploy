@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from codex_tg.activity import acquire_activity
 from codex_tg.config_defaults import (
     CLAUDE_EFFORT_LEVELS,
+    ClaudeTemplateOptions,
     CodexTemplateOptions,
     render_claude_settings,
     render_codex_config,
@@ -57,6 +58,7 @@ from codex_tg.updater import (
     wait_healthy,
     write_update_status,
 )
+from codex_tg.updater.config_init import build_env_file_content
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -1052,15 +1054,35 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
             )
         )
         assert merged_claude["effortLevel"] == effort
-        assert merged_claude["modelSettings"] == {}
+        assert "modelSettings" not in merged_claude
         assert merged_claude["permissions"]["defaultMode"] == "bypassPermissions"
+
+    # Legacy modelSettings.effortLevel cleanup preserves sibling model-scoped entries when present
+    merged_with_nested = json.loads(
+        render_and_merge_claude_settings(
+            {
+                "claude_config_template": json.dumps(
+                    {
+                        "model": "opus[1m]",
+                        "modelSettings": {
+                            "effortLevel": "high",
+                            "opus": {"effortLevel": "max"},
+                        },
+                    }
+                )
+            }
+        )
+    )
+    assert merged_with_nested["model"] == "opus[1m]"
+    assert merged_with_nested["effortLevel"] == "high"
+    assert merged_with_nested["modelSettings"] == {"opus": {"effortLevel": "max"}}
 
     claim = {
         "telegram_bot_token": "123456:" + "B" * 30,
         "allowed_user_id": 1001,
         "allowed_chat_id": 2002,
-        "model": "gpt-5.6-sol",
-        "reasoning_effort": "xhigh",
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "high",
         "plan_reasoning_effort": "max",
         "gateway_version": "3.0.0",
         "release_base_url": "https://center.invalid/releases",
@@ -1085,7 +1107,7 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
 
     codex_cfg = tomllib.loads((paths.codex_home / "config.toml").read_text(encoding="utf-8"))
     assert codex_cfg["model_provider"] == "codex_tg"
-    assert codex_cfg["model"] == "gpt-5.6-sol"
+    assert codex_cfg["model"] == "gpt-6.2-sol"
     assert codex_cfg["plan_mode_reasoning_effort"] == "max"
     assert "supports_websockets" not in codex_cfg["model_providers"]["codex_tg"]
     assert codex_cfg["model_providers"]["codex_tg"]["wire_api"] == "responses"
@@ -1160,6 +1182,120 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
         render_and_merge_codex_config({**claim, "codex_config_template": "not = [valid toml"})
     with pytest.raises(ValueError, match="Claude effortLevel"):
         render_and_merge_claude_settings({**claim, "claude_effort": "bogus"})
+
+
+def test_config_init_blank_claim_inherits_custom_templates_and_omits_placeholder_base_url(
+    tmp_path: Path,
+) -> None:
+    paths = UpdaterPaths(
+        root=tmp_path / "root",
+        release_public_key=tmp_path / "release.pub",
+        config_public_key=tmp_path / "config.pub",
+        service_unit=tmp_path / "codex-tg.service",
+        update_unit=tmp_path / "codex-tg-update@.service",
+        updater_bin=tmp_path / "codex-tg-updater",
+        cli_wrapper=tmp_path / "local-bin" / "codex",
+        codex_home=tmp_path / "codex-home",
+        env_file=tmp_path / "codex-tg.env",
+    )
+
+    custom_codex_tpl = render_codex_config(
+        CodexTemplateOptions(
+            model="gpt-6.2-astra",
+            effort="medium",
+            plan_effort="ultra",
+            verbosity="low",
+        )
+    )
+    custom_claude_tpl = render_claude_settings(
+        ClaudeTemplateOptions(model="opus[1m]", effort="max")
+    )
+
+    # 1. Blank/omitted/None model & effort & base_url fields inherit authoritative custom templates cleanly
+    blank_claim: dict[str, Any] = {
+        "telegram_bot_token": "123456:" + "D" * 30,
+        "allowed_user_id": 1001,
+        "allowed_chat_id": 2002,
+        "model": "",
+        "reasoning_effort": None,
+        "plan_reasoning_effort": "",
+        "claude_model": None,
+        "claude_effort": "",
+        "base_url": "",
+        "gateway_version": "3.0.4",
+        "release_base_url": "https://center.invalid/releases",
+        "codex_config_template": custom_codex_tpl,
+        "codex_config_template_version": 5,
+        "claude_config_template": custom_claude_tpl,
+        "claude_config_template_version": 6,
+    }
+    summary = initialize_configurations(blank_claim, paths=paths)
+    assert summary["codex_config_written"] is True
+    assert summary["claude_settings_written"] is True
+
+    codex_raw = (paths.codex_home / "config.toml").read_text(encoding="utf-8")
+    assert "https://api.openai.com/v1" not in codex_raw
+    codex_cfg = tomllib.loads(codex_raw)
+    assert codex_cfg["model"] == "gpt-6.2-astra"
+    assert codex_cfg["model_reasoning_effort"] == "medium"
+    assert codex_cfg["plan_mode_reasoning_effort"] == "ultra"
+    assert "base_url" not in codex_cfg["model_providers"]["codex_tg"]
+
+    claude_cfg = json.loads(paths.claude_settings_path.read_text(encoding="utf-8"))
+    assert claude_cfg["model"] == "opus[1m]"
+    assert claude_cfg["effortLevel"] == "max"
+    assert "modelSettings" not in claude_cfg
+    assert "mcpServers" not in claude_cfg
+
+    env_text = paths.env_file.read_text(encoding="utf-8")
+    assert 'CODEX_TG_MODEL="gpt-6.2-astra"' in env_text
+    assert 'CODEX_TG_REASONING_EFFORT="medium"' in env_text
+    assert 'CODEX_TG_PLAN_REASONING_EFFORT="ultra"' in env_text
+    assert 'CLAUDE_CODE_MODEL="opus[1m]"' in env_text
+    assert 'CLAUDE_CODE_EFFORT="max"' in env_text
+
+    # 2. Explicit claim overrides take precedence over template; explicit effort without plan follows effort
+    override_claim = {
+        **blank_claim,
+        "model": "gpt-6.2-sol",
+        "reasoning_effort": "xhigh",
+        "plan_reasoning_effort": "",
+        "claude_model": "sonnet[1m]",
+        "claude_effort": "high",
+        "base_url": "https://override.relay.invalid/v1",
+    }
+    merged_codex = tomllib.loads(render_and_merge_codex_config(override_claim))
+    assert merged_codex["model"] == "gpt-6.2-sol"
+    assert merged_codex["model_reasoning_effort"] == "xhigh"
+    assert merged_codex["plan_mode_reasoning_effort"] == "xhigh"
+    assert merged_codex["model_providers"]["codex_tg"]["base_url"] == "https://override.relay.invalid/v1"
+
+    merged_claude = json.loads(render_and_merge_claude_settings(override_claim))
+    assert merged_claude["model"] == "sonnet[1m]"
+    assert merged_claude["effortLevel"] == "high"
+    assert "modelSettings" not in merged_claude
+
+    override_env = build_env_file_content(override_claim, paths=paths)
+    assert 'CODEX_TG_MODEL="gpt-6.2-sol"' in override_env
+    assert 'CODEX_TG_REASONING_EFFORT="xhigh"' in override_env
+    assert 'CODEX_TG_PLAN_REASONING_EFFORT="xhigh"' in override_env
+    assert 'CLAUDE_CODE_MODEL="sonnet[1m]"' in override_env
+    assert 'CLAUDE_CODE_EFFORT="high"' in override_env
+
+    # 3. Missing keys entirely in claim without templates fall back cleanly to single-source defaults (no KeyError)
+    minimal_claim = {
+        "telegram_bot_token": "123456:" + "E" * 30,
+        "allowed_user_id": 1001,
+        "allowed_chat_id": 2002,
+        "gateway_version": "3.0.4",
+        "release_base_url": "https://center.invalid/releases",
+    }
+    minimal_env = build_env_file_content(minimal_claim, paths=paths)
+    assert 'CODEX_TG_MODEL="gpt-6.2-sol"' in minimal_env
+    assert 'CODEX_TG_REASONING_EFFORT="high"' in minimal_env
+    assert 'CODEX_TG_PLAN_REASONING_EFFORT="high"' in minimal_env
+    assert 'CLAUDE_CODE_MODEL="sonnet"' in minimal_env
+    assert 'CLAUDE_CODE_EFFORT="high"' in minimal_env
 
 
 # ---------------------------------------------------------------------------
@@ -1418,7 +1554,7 @@ def test_config_init_and_install_helper_clis(tmp_path: Path) -> None:
                 "telegram_bot_token": "555666:" + "C" * 30,
                 "allowed_user_id": 1001,
                 "allowed_chat_id": 2002,
-                "model": "gpt-5.6-sol",
+                "model": "gpt-6.2-sol",
                 "reasoning_effort": "high",
                 "plan_reasoning_effort": "xhigh",
                 "gateway_version": "3.0.4",

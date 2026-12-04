@@ -552,14 +552,26 @@ install_gateway_and_codex() {
             https://*)
                 pip_env+=("PIP_INDEX_URL=${CODEX_TG_TEST_PIP_INDEX_URL}")
                 ;;
-            http://127.0.0.1*|http://localhost*|http://\[::1\]*)
+            http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|http://localhost|http://localhost:*|http://localhost/*|http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*)
                 [ "${CODEX_TG_ALLOW_INSECURE_TEST_URLS:-0}" = "1" ] \
                     || die "明文回环测试 PyPI 源需要显式启用 CODEX_TG_ALLOW_INSECURE_TEST_URLS=1"
+                local pip_authority="${CODEX_TG_TEST_PIP_INDEX_URL#http://}"
+                pip_authority="${pip_authority%%/*}"
+                pip_authority="${pip_authority%%\?*}"
+                pip_authority="${pip_authority%%#*}"
+                case "${pip_authority}" in
+                    *@*)
+                        die "CODEX_TG_TEST_PIP_INDEX_URL 禁止包含 userinfo (@)"
+                        ;;
+                esac
+                if [[ ! "${pip_authority}" =~ ^(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?$ ]]; then
+                    die "CODEX_TG_TEST_PIP_INDEX_URL 仅允许标准回环主机名与数字端口"
+                fi
                 pip_env+=("PIP_INDEX_URL=${CODEX_TG_TEST_PIP_INDEX_URL}")
                 case "${CODEX_TG_TEST_PIP_INDEX_URL}" in
-                    http://127.0.0.1*) pip_env+=("PIP_TRUSTED_HOST=127.0.0.1") ;;
-                    http://localhost*) pip_env+=("PIP_TRUSTED_HOST=localhost") ;;
-                    http://\[::1\]*) pip_env+=("PIP_TRUSTED_HOST=::1") ;;
+                    http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*) pip_env+=("PIP_TRUSTED_HOST=127.0.0.1") ;;
+                    http://localhost|http://localhost:*|http://localhost/*) pip_env+=("PIP_TRUSTED_HOST=localhost") ;;
+                    http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*) pip_env+=("PIP_TRUSTED_HOST=::1") ;;
                 esac
                 ;;
             *)

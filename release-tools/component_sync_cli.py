@@ -93,27 +93,51 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--pypi-base", default=DEFAULT_PYPI_BASE)
     parser.add_argument("--claude-base", default=DEFAULT_CLAUDE_RELEASES_URL)
-    parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--json", action="store_true", dest="as_json", default=False)
+
+    # Allow --json either before or after the subcommand without clobbering a leading --json.
+    json_parent = argparse.ArgumentParser(add_help=False)
+    json_parent.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    sync_cmd = subparsers.add_parser("sync", help="Drain queued jobs, or run upstream check if queue is empty")
+    sync_cmd = subparsers.add_parser(
+        "sync",
+        parents=[json_parent],
+        help="Drain queued jobs, or run upstream check if queue is empty",
+    )
     sync_cmd.add_argument("--no-empty-check", action="store_true")
 
-    check_cmd = subparsers.add_parser("check", help="Run an immediate upstream check and sandbox verification")
+    check_cmd = subparsers.add_parser(
+        "check",
+        parents=[json_parent],
+        help="Run an immediate upstream check and sandbox verification",
+    )
     check_cmd.add_argument("--force", action="store_true")
     check_cmd.add_argument("--codex-version", default=None)
     check_cmd.add_argument("--claude-version", default=None)
 
-    rollback_cmd = subparsers.add_parser("rollback", help="Verify and atomically roll back to a historical snapshot")
+    rollback_cmd = subparsers.add_parser(
+        "rollback",
+        parents=[json_parent],
+        help="Verify and atomically roll back to a historical snapshot",
+    )
     rollback_cmd.add_argument("--release-id", required=True)
 
-    boot_cmd = subparsers.add_parser("bootstrap", help="Verify and sign the initial baseline components.json(.sig)")
+    boot_cmd = subparsers.add_parser(
+        "bootstrap",
+        parents=[json_parent],
+        help="Verify and sign the initial baseline components.json(.sig)",
+    )
     boot_cmd.add_argument("--codex-version", default=CODEX_BASELINE_VERSION)
     boot_cmd.add_argument("--claude-version", default=CLAUDE_BASELINE_VERSION)
     boot_cmd.add_argument("--force", action="store_true")
 
-    subparsers.add_parser("verify", help="Verify live releases/components.json against release-public.pem")
+    subparsers.add_parser(
+        "verify",
+        parents=[json_parent],
+        help="Verify live releases/components.json against release-public.pem",
+    )
     return parser
 
 

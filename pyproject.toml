@@ -1,6 +1,6 @@
 [project]
 name = "codex-tg-deploy"
-version = "3.0.0-dev"
+version = "3.0.0"
 description = "Dual-engine Codex & Claude Code Telegram Gateway and Deployment Center"
 requires-python = ">=3.10"
 
@@ -33,6 +33,7 @@ extend-immutable-calls = [
 
 [tool.mypy]
 python_version = "3.12"
+files = ["gateway/codex_tg", "deployment-center/codex_deploy", "release-tools"]
 mypy_path = ["gateway", "deployment-center", "release-tools"]
 explicit_package_bases = true
 namespace_packages = true
@@ -69,6 +70,7 @@ source = ["gateway/codex_tg", "deployment-center/codex_deploy"]
 omit = ["*/__pycache__/*", "tests/*"]
 
 [tool.coverage.report]
+fail_under = 80
 show_missing = true
 skip_covered = false
 exclude_lines = [

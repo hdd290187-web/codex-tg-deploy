@@ -1,0 +1,500 @@
+"""Unit tests for CallbackRouter, _command_helpers, OpsMenuService, _ops_actions, and diagnostics."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from _commander_doubles import (
+    FakeEngine,
+    FakeModelCatalog,
+    FakeTelegram,
+    make_callback,
+    make_message,
+    make_test_config,
+)
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from codex_tg import diagnostics
+from codex_tg.app import Gateway
+from codex_tg.engine import CompactOutcome, GoalSpec, GoalStatus
+from codex_tg.models import ProviderModel
+from codex_tg.router._command_helpers import (
+    clear_workspace_goal,
+    parse_goal_arguments,
+    pause_workspace_goal,
+    render_status_text,
+)
+from codex_tg.router._ops_actions import default_update_launcher
+
+
+async def _make_gw(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    launcher_rc: int = 0,
+    launcher_error: Exception | None = None,
+) -> tuple[Gateway, FakeEngine, FakeEngine, FakeTelegram]:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir(exist_ok=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    cfg = make_test_config(tmp_path)
+    tg = FakeTelegram()
+    catalog = FakeModelCatalog(
+        {
+            "codex": [ProviderModel("gpt-5.6-sol", "GPT 5.6")],
+            "claude": [ProviderModel("sonnet", "Sonnet")],
+        }
+    )
+    codex = FakeEngine("codex", display_name="Codex", compact_outcome=CompactOutcome.COMPACTED, codex_home=codex_home)
+    claude = FakeEngine("claude", display_name="Claude Code", compact_outcome=CompactOutcome.AUTO_MANAGED)
+
+    async def _launcher(_mode: str) -> int:
+        if launcher_error is not None:
+            raise launcher_error
+        return launcher_rc
+
+    gw = Gateway(
+        cfg,
+        engines=[codex, claude],
+        telegram=tg,
+        model_catalog=catalog,
+        default_cwd=str(tmp_path),
+        update_launcher=_launcher,
+        board_min_edit_interval=0.0,
+    )
+    codex.goal_store = gw.storage.goals
+    claude.goal_store = gw.storage.goals
+    gw.credentials.save("codex", "https://codex.relay.invalid/v1", "sk-codex-1234567890abcd")
+    gw.credentials.save("claude", "https://claude.relay.invalid/v1", "sk-ant-abcdef1234567890")
+    await gw.start()
+    return gw, codex, claude, tg
+
+
+# ---------------------------------------------------------------------------
+# _command_helpers.py: parse_goal_arguments, pause/clear goal, render_status_text
+# ---------------------------------------------------------------------------
+
+
+def test_parse_goal_arguments_all_flags_and_errors() -> None:
+    spec = parse_goal_arguments(
+        "重构模块 --max-turns 8 --token-budget=150000 --max-budget-usd 3.5 --max-runtime-seconds=900 --custom=keep"
+    )
+    assert spec == GoalSpec(
+        objective="重构模块 --custom=keep",
+        max_turns=8,
+        token_budget=150000,
+        max_budget_usd=3.5,
+        max_runtime_seconds=900,
+    )
+
+    spec_eq = parse_goal_arguments("--max-turns=4 --token-budget 5000 --max-budget-usd=1.25 --max-runtime-seconds 60 fix")
+    assert spec_eq.objective == "fix"
+    assert spec_eq.max_turns == 4
+    assert spec_eq.token_budget == 5000
+    assert spec_eq.max_budget_usd == 1.25
+    assert spec_eq.max_runtime_seconds == 60
+
+    for bad_arg, expected_msg in (
+        ("--max-turns", "缺少数值"),
+        ("obj --max-turns abc", "正整数"),
+        ("obj --max-turns 0", "正整数"),
+        ("obj --token-budget nope", "正整数"),
+        ("obj --token-budget -5", "正整数"),
+        ("obj --max-budget-usd nope", "正数"),
+        ("obj --max-budget-usd 0", "正数"),
+        ("obj --max-runtime-seconds nope", "正整数"),
+        ("obj --max-runtime-seconds -1", "正整数"),
+        ("--max-turns 3", "请提供目标描述"),
+    ):
+        with pytest.raises(ValueError, match=expected_msg):
+            parse_goal_arguments(bad_arg)
+
+
+@pytest.mark.asyncio
+async def test_goal_pause_clear_and_status_render_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw, codex, _claude, tg = await _make_gw(tmp_path, monkeypatch)
+    try:
+        ws = gw.workspace_manager.resolve_workspace(gw.config.allowed_chat_id)
+        assert "没有正在进行的 Goal" in await pause_workspace_goal(gw.router_ctx, ws)
+        assert "没有活跃或已暂停的 Goal" in await clear_workspace_goal(gw.router_ctx, ws)
+
+        # Create active goal in storage and pause / clear it
+        goal = await gw.storage.goals.aupsert_goal(
+            goal_id="goal-test-1",
+            workspace_key=ws.workspace_key,
+            chat_id=gw.config.allowed_chat_id,
+            engine="codex",
+            session_id="sess-g1",
+            objective="Finish stage 6",
+            max_turns=5,
+        )
+        assert "已暂停" in await pause_workspace_goal(gw.router_ctx, ws)
+        refreshed = await gw.storage.goals.aget_goal(goal.goal_id)
+        assert refreshed is not None and refreshed.status == GoalStatus.PAUSED
+
+        assert "已清除" in await clear_workspace_goal(gw.router_ctx, ws)
+        cleared = await gw.storage.goals.aget_goal(goal.goal_id)
+        assert cleared is not None and cleared.status == GoalStatus.CLEARED
+
+        # render_status_text tolerates network_status() raising
+        async def broken_net() -> dict[str, str]:
+            raise RuntimeError("net fail")
+
+        monkeypatch.setattr(tg, "network_status", broken_net)
+        status_text = await render_status_text(gw.router_ctx, ws)
+        assert "Telegram 网络：UNKNOWN" in status_text
+        assert "当前 Goal：无" in status_text
+    finally:
+        await gw.close()
+
+
+# ---------------------------------------------------------------------------
+# callbacks.py: empty/unknown/steer/goal/queue/session/task callbacks
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_callback_router_edge_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw, codex, _claude, tg = await _make_gw(tmp_path, monkeypatch)
+    try:
+        ws = gw.workspace_manager.resolve_workspace(gw.config.allowed_chat_id)
+
+        # Empty callback data & unknown prefix
+        await gw.callback_router.handle({"id": "c0", "data": ""}, ws, chat_id=2002, topic_id=None, sender_id=1001)
+        assert tg.answers[-1]["text"] == "无效按钮" and tg.answers[-1]["show_alert"] is True
+
+        await gw.callback_router.handle({"id": "c1", "data": "bogus:1"}, ws, chat_id=2002, topic_id=None, sender_id=1001)
+        assert "已过期或不支持" in tg.answers[-1]["text"]
+
+        # steer: bad action + missing token with message_id=0 (uses send)
+        await gw.callback_router.handle({"id": "c2", "data": "steer:bad:tok"}, ws, chat_id=2002, topic_id=None, sender_id=1001)
+        assert "无效纠偏按钮" in tg.answers[-1]["text"]
+
+        await gw.callback_router.handle(
+            {"id": "c3", "data": "steer:queue:expired-tok"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert tg.sent[-1]["text"].startswith("⚠️ ")
+
+        # goal: pause, clear, unknown (with message_id=0 and message_id>0)
+        await gw.callback_router.handle(
+            {"id": "c4", "data": "goal:pause"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert "没有正在进行的 Goal" in tg.sent[-1]["text"]
+
+        await gw.callback_router.handle(
+            make_callback("goal:clear", callback_id="c5", message_id=77),
+            ws,
+            chat_id=2002,
+            topic_id=None,
+            sender_id=1001,
+        )
+        assert "没有活跃或已暂停的 Goal" in tg.edits[-1]["text"]
+
+        await gw.callback_router.handle(
+            {"id": "c6", "data": "goal:weird"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert "未知 Goal 操作" in tg.answers[-1]["text"]
+
+        # q: refresh, clear, unknown
+        await gw.callback_router.handle(
+            make_callback("q:refresh", callback_id="c7", message_id=78),
+            ws,
+            chat_id=2002,
+            topic_id=None,
+            sender_id=1001,
+        )
+        assert tg.answers[-1]["text"] == "已刷新"
+
+        await gw.callback_router.handle(
+            make_callback("q:clear", callback_id="c8", message_id=78),
+            ws,
+            chat_id=2002,
+            topic_id=None,
+            sender_id=1001,
+        )
+        assert "已清空" in tg.answers[-1]["text"]
+
+        await gw.callback_router.handle(
+            {"id": "c9", "data": "q:bad"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert "未知队列操作" in tg.answers[-1]["text"]
+
+        # sess: malformed, unknown, busy rejection, select_session error, select_session ok (message_id=0)
+        await gw.callback_router.handle(
+            {"id": "s1", "data": "sess:only"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert "无效会话按钮" in tg.answers[-1]["text"]
+
+        await gw.callback_router.handle(
+            {"id": "s2", "data": "sess:other:1"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert "未知会话操作" in tg.answers[-1]["text"]
+
+        monkeypatch.setattr(gw.router_ctx, "is_workspace_busy", lambda _k: True)
+        await gw.callback_router.handle(
+            {"id": "s3", "data": "sess:sel:abc123"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert "暂时不能切换会话" in tg.answers[-1]["text"]
+        monkeypatch.setattr(gw.router_ctx, "is_workspace_busy", lambda _k: False)
+
+        # select_session raises
+        async def fail_select(*_a: Any, **_k: Any) -> Any:
+            raise RuntimeError("session not found")
+
+        monkeypatch.setattr(gw.workspace_manager, "select_session", fail_select)
+        await gw.callback_router.handle(
+            {"id": "s4", "data": "sess:sel:missing"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert tg.answers[-1]["show_alert"] is True
+        monkeypatch.undo()
+
+        # select_session succeeds with message_id=0 (uses send)
+        created = await codex.create_session(
+            cwd=ws.cwd, model=ws.model, effort=ws.effort, workspace_key=ws.workspace_key
+        )
+        await gw.callback_router.handle(
+            {"id": "s5", "data": f"sess:sel:{created.session_id}"},
+            ws,
+            chat_id=2002,
+            topic_id=None,
+            sender_id=1001,
+        )
+        assert "已切换至" in tg.sent[-1]["text"]
+
+        # task: routed through CallbackRouter
+        await gw.callback_router.handle(
+            {"id": "t0", "data": "task:bad"}, ws, chat_id=2002, topic_id=None, sender_id=1001
+        )
+        assert "无效的任务按钮" in tg.answers[-1]["text"]
+    finally:
+        await gw.close()
+
+
+# ---------------------------------------------------------------------------
+# ops_menu.py & _ops_actions.py
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ops_menu_files_tasks_backup_syncconfig_update_and_diagnose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw, _codex, _claude, tg = await _make_gw(tmp_path, monkeypatch, launcher_rc=1)
+    try:
+        ws = gw.workspace_manager.resolve_workspace(gw.config.allowed_chat_id)
+
+        # /sendfile empty & nonexistent error & valid file
+        await gw.handle_message(make_message("/sendfile", message_id=1))
+        assert "用法：/sendfile" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message(f"/sendfile {tmp_path / 'nope.bin'}", message_id=2))
+        assert "文件发送登记失败" in tg.sent[-1]["text"]
+
+        sample = tmp_path / "deliverable.txt"
+        sample.write_text("deliverable body", encoding="utf-8")
+        await gw.handle_message(make_message(f"/sendfile {sample}", message_id=3))
+        assert "已加入后台发送队列" in tg.sent[-1]["text"]
+
+        # Artifact resend branches: missing, READY (already queued), FAILED (immediate), UNKNOWN (confirm)
+        await gw.ops_menu._handle_file_resend(ws, 2002, 9999)
+        assert "未找到成品 F9999" in tg.sent[-1]["text"]
+
+        artifacts = await gw.storage.artifacts.alist_artifacts(2002, 5)
+        aid = int(artifacts[0]["id"])
+        await gw.ops_menu._handle_file_resend(ws, 2002, aid)
+        assert "已在发送队列中" in tg.sent[-1]["text"]
+
+        await gw.storage.artifacts.aset_state(aid, "FAILED", error="net")
+        await gw.ops_menu._handle_file_resend(ws, 2002, aid)
+        assert "已加入重发队列" in tg.sent[-1]["text"]
+
+        await gw.storage.artifacts.aset_state(aid, "UNKNOWN", error="ambiguous")
+        await gw.ops_menu._handle_file_resend(ws, 2002, aid)
+        confirm_cb = tg.keyboards[-1]["keyboard"][0][0]["callback_data"]
+        await gw.handle_callback(make_callback(confirm_cb, callback_id="f-ok", message_id=200))
+        assert "已确认加入重发队列" in tg.edits[-1]["text"]
+
+        # Replaying same confirm token reports expired
+        await gw.handle_callback(make_callback(confirm_cb, callback_id="f-exp", message_id=200))
+        assert "已过期" in tg.answers[-1]["text"]
+
+        # /tasks empty, invalid ID, missing detail, retryable & non-retryable, task card callbacks
+        await gw.handle_message(make_message("/tasks", message_id=4))
+        assert "暂无任务历史记录" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message("/tasks notanid", message_id=5))
+        assert "用法：/tasks" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message("/tasks 999", message_id=6))
+        assert "未找到任务 #999" in tg.sent[-1]["text"]
+
+        tid, _pos, _total = gw.storage.tasks.enqueue(
+            user_id=1001,
+            chat_id=2002,
+            thread_id="thr-retry",
+            text="retry me",
+            attachments=[],
+            cwd=str(tmp_path),
+            engine="codex",
+            workspace_key=ws.workspace_key,
+        )
+        # Non-retryable while QUEUED
+        await gw.handle_callback(make_callback(f"ops:retry:{tid}", callback_id="r-no", message_id=201))
+        assert "不可手动重试" in tg.answers[-1]["text"]
+
+        gw.storage.tasks.fail(tid, "boom")
+        await gw.handle_message(make_message(f"/tasks #{tid}", message_id=7))
+        assert f"任务 #{tid}" in tg.keyboards[-1]["text"]
+
+        # task:detail, task:stop (not running), task:unknown
+        await gw.ops_menu.handle_task_card_callback("td1", f"task:detail:{tid}", 2002)
+        await gw.ops_menu.handle_task_card_callback("ts1", f"task:stop:{tid}", 2002)
+        assert "已不在运行" in tg.answers[-1]["text"]
+        await gw.ops_menu.handle_task_card_callback("tu1", f"task:other:{tid}", 2002)
+        assert "未知任务操作" in tg.answers[-1]["text"]
+
+        # ops:cancel, ops:unknown, ops:repair + confirm
+        await gw.handle_callback(make_callback("ops:cancel", callback_id="oc1", message_id=202))
+        assert "操作已取消" in tg.edits[-1]["text"]
+        await gw.handle_callback(make_callback("ops:wat", callback_id="ow1", message_id=202))
+        assert "未知运维操作" in tg.answers[-1]["text"]
+
+        await gw.handle_callback(make_callback("ops:repair", callback_id="or1", message_id=203))
+        repair_confirm = tg.keyboards[-1]["keyboard"][0][0]["callback_data"]
+        await gw.handle_callback(make_callback(repair_confirm, callback_id="or2", message_id=204))
+        assert "已修复" in tg.edits[-1]["text"]
+
+        # /syncconfig invalid arg & busy guard
+        await gw.handle_message(make_message("/syncconfig bogus", message_id=8))
+        assert "用法：/syncconfig" in tg.sent[-1]["text"]
+        monkeypatch.setattr(gw.router_ctx, "is_any_busy", lambda: True)
+        await gw.handle_message(make_message("/syncconfig run", message_id=9))
+        assert "请空闲后再执行" in tg.sent[-1]["text"]
+        monkeypatch.setattr(gw.router_ctx, "is_any_busy", lambda: False)
+
+        # /backup empty list + empty menu + bkp:create + failure
+        for existing_bkp in gw.backups.list():
+            existing_bkp.unlink()
+        await gw.handle_message(make_message("/backup list", message_id=10))
+        assert "暂无加密配置备份" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message("/backup", message_id=13))
+        assert "暂无历史备份" in tg.keyboards[-1]["text"]
+        await gw.handle_callback(make_callback("bkp:create", callback_id="bc1", message_id=205))
+        assert "加密配置备份已创建" in tg.sent[-1]["text"]
+
+        # /update invalid mode & launcher exit!=0
+        await gw.handle_message(make_message("/update invalidmode", message_id=11))
+        assert "更新模式无效" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message("/update normal", message_id=12))
+        assert "无法启动独立 updater 服务" in tg.sent[-1]["text"]
+
+        # /diagnose with repairable=True and exception path
+        async def fake_diag_repair(_ctx: Any) -> tuple[str, bool]:
+            return "diag report", True
+
+        monkeypatch.setattr("codex_tg.router.ops_menu.diagnose", fake_diag_repair)
+        await gw.ops_menu.handle_diagnose(2002)
+        await asyncio.sleep(0.05)
+        assert any("修复目录权限" in str(k["keyboard"]) for k in tg.keyboards)
+
+        async def fake_diag_fail(_ctx: Any) -> tuple[str, bool]:
+            raise RuntimeError("diag crash")
+
+        monkeypatch.setattr("codex_tg.router.ops_menu.diagnose", fake_diag_fail)
+        await gw.ops_menu.handle_diagnose(2002)
+        await asyncio.sleep(0.05)
+        assert any("一键诊断失败" in m["text"] for m in tg.sent)
+    finally:
+        await gw.close()
+
+
+# ---------------------------------------------------------------------------
+# diagnostics.py & default_update_launcher
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_systemd_release_verify_and_error_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # systemd_state: active, timeout, OSError
+    class _FakeProc:
+        def __init__(self, out: bytes = b"active\n", hang: bool = False) -> None:
+            self._out = out
+            self._hang = hang
+            self.killed = False
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            if self._hang:
+                await asyncio.sleep(10)
+            return self._out, b""
+
+        def kill(self) -> None:
+            self.killed = True
+
+        async def wait(self) -> int:
+            return 0
+
+    async def fake_exec_ok(*_a: Any, **_k: Any) -> _FakeProc:
+        return _FakeProc(b"active\n")
+
+    monkeypatch.setattr(diagnostics.asyncio, "create_subprocess_exec", fake_exec_ok)
+    assert await diagnostics.systemd_state("codex-tg.service") == "active"
+
+    # default_update_launcher
+    monkeypatch.setattr("codex_tg.router._ops_actions.asyncio.create_subprocess_exec", fake_exec_ok)
+    assert await default_update_launcher("normal") == 0
+
+    async def fake_exec_oserr(*_a: Any, **_k: Any) -> Any:
+        raise FileNotFoundError("no systemctl")
+
+    monkeypatch.setattr(diagnostics.asyncio, "create_subprocess_exec", fake_exec_oserr)
+    assert await diagnostics.systemd_state("codex-tg.service") == "systemctl 不可用"
+
+    # Full diagnose() covering Ed25519 release verification, telegram failure, artifact status, backup read failure
+    gw, _codex, _claude, tg = await _make_gw(tmp_path, monkeypatch)
+    try:
+        priv = Ed25519PrivateKey.generate()
+        gw.config.release_public_key_path.write_bytes(
+            priv.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+        )
+        manifest_bytes = json.dumps({"version": "3.0.0"}).encode()
+        sig_bytes = priv.sign(manifest_bytes)
+
+        def rel_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/latest.json"):
+                return httpx.Response(200, content=manifest_bytes)
+            if req.url.path.endswith("/latest.json.sig"):
+                return httpx.Response(200, content=sig_bytes)
+            return httpx.Response(404)
+
+        real_async = httpx.AsyncClient
+        monkeypatch.setattr(
+            diagnostics.httpx,
+            "AsyncClient",
+            lambda **_kw: real_async(transport=httpx.MockTransport(rel_handler)),
+        )
+        monkeypatch.setattr(tg, "get_me", lambda: (_ for _ in ()).throw(RuntimeError("tg unreachable")))
+
+        # Corrupt the latest backup so decrypt check reports failure + add an artifact row
+        latest_bkp = gw.backups.list()[0]
+        latest_bkp.write_bytes(b"corrupted-backup")
+        sample = tmp_path / "a.txt"
+        sample.write_text("hi", encoding="utf-8")
+        await gw.delivery.register_manual_file(sample, 2002, workspace_key="dm:2002:/tmp")
+
+        report, _repairable = await diagnostics.diagnose(gw.router_ctx)
+        assert "最新 3.0.0 / Ed25519 验签通过" in report
+        assert "Telegram Bot API：异常" in report
+        assert "解密校验失败" in report
+        assert "最近文件 a.txt" in report
+    finally:
+        await gw.close()

@@ -47,6 +47,58 @@ def test_installer_direct_install_and_no_global_proxy() -> None:
     assert "export HTTPS_PROXY" not in installer
 
 
+def test_installer_loopback_test_pip_url_rejects_subdomain_and_userinfo_bypass() -> None:
+    """Loopback test PyPI URL check in install.sh must block lookalike hostnames and @ userinfo."""
+    installer = (ROOT / "installer/install.sh").read_text("utf-8")
+    assert "http://127.0.0.1*|http://localhost*" not in installer
+    assert "http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*" in installer
+    assert "*@*)" in installer
+
+    # Extract the exact case block from install_gateway_and_codex and execute it under bash.
+    start = installer.index('if [ -n "${CODEX_TG_TEST_PIP_INDEX_URL:-}" ]; then')
+    end = installer.index("    if [ -n \"${CODEX_TG_TEST_PIP_FIND_LINKS:-}\" ]; then", start)
+    snippet = installer[start:end]
+    harness = (
+        "set -euo pipefail\n"
+        "die() { printf 'DIE:%s\\n' \"$*\" >&2; exit 1; }\n"
+        "probe() {\n"
+        "    local pip_env=()\n"
+        "    local CODEX_TG_TEST_PIP_INDEX_URL=\"$1\"\n"
+        "    local CODEX_TG_ALLOW_INSECURE_TEST_URLS=1\n"
+        f"{snippet}\n"
+        "    printf 'OK:%s\\n' \"${pip_env[*]}\"\n"
+        "}\n"
+        'probe "$1"\n'
+    )
+    bash = _resolve_bash()
+
+    for allowed_url, expected_host in (
+        ("http://127.0.0.1", "127.0.0.1"),
+        ("http://127.0.0.1/simple", "127.0.0.1"),
+        ("http://127.0.0.1:8080/simple", "127.0.0.1"),
+        ("http://localhost:9000/simple", "localhost"),
+        ("http://[::1]:8080/simple", "::1"),
+        ("http://[::1]/simple", "::1"),
+    ):
+        proc = subprocess.run([bash, "-c", harness, "_", allowed_url], capture_output=True, text=True)
+        assert proc.returncode == 0, f"should allow {allowed_url}: {proc.stderr}"
+        assert f"PIP_TRUSTED_HOST={expected_host}" in proc.stdout
+
+    for rejected_url in (
+        "http://127.0.0.1.evil.com/simple",
+        "http://localhost.evil.com/simple",
+        "http://127.0.0.1@evil.com/simple",
+        "http://127.0.0.1:pass@evil.com/simple",
+        "http://localhost:pass@evil.com/simple",
+        "http://[::1]:pass@evil.com/simple",
+        "http://127.0.0.1:notaport/simple",
+        "http://[::1].evil.com/simple",
+        "http://example.com/simple",
+    ):
+        proc = subprocess.run([bash, "-c", harness, "_", rejected_url], capture_output=True, text=True)
+        assert proc.returncode != 0, f"must reject {rejected_url}, got stdout={proc.stdout!r}"
+
+
 def test_updater_never_assumes_a_venv_pip_executable_exists() -> None:
     updater_files = [
         ROOT / "gateway/bin/codex-tg-updater",

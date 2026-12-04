@@ -368,23 +368,15 @@ def test_nginx_and_systemd_privilege_isolation_static_regression() -> None:
 
     web_unit = (systemd_dir / "codex-deploy.service").read_text(encoding="utf-8")
     root_unit_path = ROOT / "deployment-center" / "codex-deploy.service"
-    assert root_unit_path.is_file(), "synchronized root unit deployment-center/codex-deploy.service must exist"
-    root_unit = root_unit_path.read_text(encoding="utf-8")
+    assert not root_unit_path.exists(), "duplicate root deployment-center/codex-deploy.service must be removed"
 
-    # Root synchronized copy must match canonical systemd unit body (ignoring leading comments).
-    def _strip_comments(text: str) -> list[str]:
-        return [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
-
-    assert _strip_comments(root_unit) == _strip_comments(web_unit)
-
-    for unit_text in (web_unit, root_unit):
-        assert "User=codex-deploy" in unit_text
-        assert "ProtectSystem=strict" in unit_text
-        assert "UMask=0007" in unit_text
-        assert "InaccessiblePaths=/opt/codex-deploy/keys/release-private.pem" in unit_text
-        rw_line = next((line for line in unit_text.splitlines() if line.startswith("ReadWritePaths=")), "")
-        assert "/opt/codex-deploy/data" in rw_line
-        assert "/opt/codex-deploy/releases" not in rw_line
+    assert "User=codex-deploy" in web_unit
+    assert "ProtectSystem=strict" in web_unit
+    assert "UMask=0007" in web_unit
+    assert "InaccessiblePaths=/opt/codex-deploy/keys/release-private.pem" in web_unit
+    rw_line = next((line for line in web_unit.splitlines() if line.startswith("ReadWritePaths=")), "")
+    assert "/opt/codex-deploy/data" in rw_line
+    assert "/opt/codex-deploy/releases" not in rw_line
 
     sync_unit = (systemd_dir / "codex-deploy-component-sync.service").read_text(encoding="utf-8")
     assert "Type=oneshot" in sync_unit

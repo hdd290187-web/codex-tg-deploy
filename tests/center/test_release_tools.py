@@ -207,11 +207,29 @@ def test_component_sync_cli_bootstrap_verify_sync_and_rollback(
     assert rb_out["status"] == "SUCCEEDED"
     assert rb_out["release_id"] == v1_release_id
 
-    # 5) verify confirms v1 is active and signed
+    # 5) verify confirms v1 is active and signed (both leading --json and trailing --json work)
     assert component_sync_cli.main([*common, "verify"]) == 0
     verify_after = json.loads(capsys.readouterr().out)
     assert verify_after["release_id"] == v1_release_id
     assert verify_after["codex_version"] == "0.173.0"
+
+    common_no_json = [arg for arg in common if arg != "--json"]
+    assert component_sync_cli.main([*common_no_json, "verify", "--json"]) == 0
+    verify_trailing = json.loads(capsys.readouterr().out)
+    assert verify_trailing["present"] is True
+    assert verify_trailing["signature_valid"] is True
+    assert verify_trailing["release_id"] == v1_release_id
+
+    assert component_sync_cli.main([*common_no_json, "sync", "--no-empty-check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+    # Verify leading --json is never clobbered by subcommand defaults.
+    parsed_leading = component_sync_cli.build_parser().parse_args(["--json", "check"])
+    parsed_trailing = component_sync_cli.build_parser().parse_args(["check", "--json"])
+    parsed_plain = component_sync_cli.build_parser().parse_args(["check"])
+    assert parsed_leading.as_json is True
+    assert parsed_trailing.as_json is True
+    assert parsed_plain.as_json is False
 
 
 def test_prune_releases_protects_latest_and_active_component_snapshot(tmp_path: Path) -> None:

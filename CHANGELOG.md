@@ -1,10 +1,41 @@
 # Changelog
 
-## 3.0.0 - In Progress
+All notable changes to this project are documented in this file.
 
-- Streamline architecture for overseas Linux VPS deployments with direct official upstream installations (`openai-codex==0.173.0` from PyPI and Claude Code `stable 2.1.332` from Anthropic official channel).
-- Remove legacy proxy tooling, offline dependency archives, standalone search bridge, and local HTTP request-rewriting shim; restore native WebSocket transport for Codex and full project/user settings loading for Claude Code.
-- Establish unified engineering quality gates (`pyproject.toml` with `ruff`, strict `mypy` on core modules, `pytest` + coverage) and clean dependency manifests.
-- Establish a single authoritative configuration template source and unified `AgentEngine` protocol contract.
+## 3.0.0
+
+### Architecture & Positioning
+- **Pure Overseas Linux VPS Direct-Install Architecture**: Completely decoupled the control plane (Deployment Center) from the runtime plane (autonomous VPS Gateway) with zero persistent tunnel or agent callback.
+- **Legacy Proxy & Offline Bloat Removed**: Removed legacy Mihomo/PySocks proxy tooling, multi-arch offline Wheelhouse packaging, standalone Tavily search bridge, local HTTP request-rewriting shim (`ResponsesAdapter`), and obsolete v2 helper/audit scripts.
+- **Lightweight Ed25519 Signed Releases**: `release-tools/release.py` now builds deterministic ~100–250 KB Gateway source tarballs signed with Ed25519 (`codex-tg-<ver>.tar.gz`, `latest.json(.sig)`), while VPS hosts install official upstream packages directly with strict SHA-256 verification.
+- **Single Authoritative Config Source**: Consolidated Codex (`0.173.0+`) and Claude Code (`2.1.332+`) default templates and structural validators into `gateway/codex_tg/config_defaults.py`, shared across Gateway, Deployment Center, and installer.
+
+### Dual-Engine Full-Capability Baseline
+- **Codex Engine (`openai-codex==0.173.0` + `openai-codex-cli-bin==0.173.0`)**:
+  - Restored native WebSocket transport (`supports_websockets = true`), `approval_policy = "never"`, `sandbox_mode = "danger-full-access"`, and `web_search = "live"`.
+  - Enabled stable v3.0 features (`goals`, `memories`, `multi_agent_v2`, `plugins`, `skill_search`, `hooks`) and `[agents]` concurrency defaults (`max_threads = 6`).
+  - Added native `/goal` lifecycle, live `/steer` injection, native `/compact`, plan steps, and sub-agent activity streaming.
+- **Claude Code Engine (`stable 2.1.332`)**:
+  - Enabled bidirectional `stream-json` transport, `permissions.defaultMode = "bypassPermissions"` + `--dangerously-skip-permissions`, `--autocompact`, `--forward-subagent-text`, and `--setting-sources` so user/project `CLAUDE.md`, `AGENTS.md`, Skills, Plugins, and Hooks load natively.
+  - Added full 5-level effort support (`low`, `medium`, `high`, `xhigh`, `max`) and honest `/compact` status reporting.
+- **Unified `AgentEngine` Protocol Contract**: Standardized engine capabilities, sessions, turns, steer, goals, compaction, token usage, and health checks across both engines.
+
+### Telegram Commander UX & Reliability
+- **Multi-Workspace Isolation**: Automatic per-`cwd` session isolation and restoration in private chats (`/cd`), plus authorized private supergroup Topics (`/bindgroup`) with independent directories, sessions, and concurrent execution queues.
+- **Live Progress Board & Real-Time Steering**: Single-message in-place progress cards aggregating tool calls, plan steps, concurrent sub-agents, and live Token usage; support replying directly to progress cards or running `/steer <instruction>`.
+- **Streamlined Command Set**: Standardized 15 Telegram menu commands (`/goal`, `/steer`, `/stop`, `/compact`, `/new`, `/sessions`, `/cd`, `/queue`, `/batch`, `/files`, `/tasks`, `/status`, `/settings`, `/syncconfig`, `/update`) plus 7 auxiliary commands (`/start`, `/bindgroup`, `/run`, `/cancel`, `/sendfile`, `/diagnose`, `/backup`), consolidating all configuration into a ≤ 2-level `/settings` inline menu.
+- **Durable & Secure Foundations**: AES-256-GCM durable inbound buffering, album/burst/manual `/batch` upload aggregation, Stdio MCP secure file delivery (symlink/hardlink/path/secret/ZIP guards + >48 MB splitting with `.merge.json`/`.merge.py`), `tomlkit` AST 3-way config template merge (`/syncconfig`), and AES-256-GCM encrypted config backups (`/backup`).
+
+### Deployment Center & Component Auto-Tracking
+- **Upstream Component Auto-Tracking & Isolated Sandbox Verification**:
+  - Modularized `deployment-center/codex_deploy/services/component_sync/` (`models`, `upstream`, `probes`, `sandbox`, `signing`, `facade`, `service`).
+  - Automated daily check (`codex-deploy-component-sync.timer`) and instant trigger (`codex-deploy-component-sync.path`) running in an isolated privileged oneshot worker (`codex-deploy-component-sync.service`) while `codex-deploy.service` stays unprivileged (`InaccessiblePaths=/opt/codex-deploy/keys/release-private.pem`, read-only `releases/`).
+  - Zero-API-key sandbox smoke checks validate Codex SDK/CLI pairing, protocol symbols, `codex app-server` config audit, Claude SHA-256, `--version`, all 8 required v3.0 CLI flags, and 5-level effort settings before atomic Ed25519 signing and history archiving; breaking candidates are blocked with redacted alerts without touching the live baseline, and historical snapshots support verified one-click rollback.
+- **Static Serving & Atomic Template Cache**: Added Nginx `alias` + `sendfile` static delivery for `/codex-deploy/releases/` and atomic Ed25519 signed caching for `/codex-deploy/config-templates/latest.json(.sig)`.
+- **Lossless v2.4.1 Upgrade Path**: Automatic SQLite schema migration preserving v2.4.1 audit history and legacy config templates for diff inspection, plus installer-level user data preservation, legacy proxy cleanup, and automatic failure rollback.
+- **Security Hardening**: Tightened loopback test PyPI URL delimiters and `@` userinfo rejection in `installer/install.sh`, removed duplicate root `deployment-center/codex-deploy.service` in favor of the single canonical `deployment-center/systemd/codex-deploy.service`, and enforced multi-tab CSRF / Argon2id / claim-once secret destruction.
+
+### Engineering & Quality Gates
+- Established unified `pyproject.toml` quality gates: `ruff`, `mypy` (Python 3.12 & 3.10, `--strict` on core modules), `compileall`, `bash -n` / `shellcheck`, `pip-audit`, `scripts/secret_scan.py`, `pytest --cov --cov-fail-under=80`, Playwright browser E2E smoke tests, and 3-OS × 4-scenario Docker installer verification matrix.
 
 > Earlier v1.x and v2.x release histories remain preserved in Git history (see tags `baseline-v2.3.4`, `v2.4.0`, and `v2.4.1`).

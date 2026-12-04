@@ -4,12 +4,16 @@ import json
 import os
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 from typing import Any
 
 import pytest
 from codex_cli_bin import bundled_codex_path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 compatibility
+    import tomli as tomllib
 
 from codex_deploy.app import ConfigTemplateBody, default_config_template
 from codex_tg.config_audit import (

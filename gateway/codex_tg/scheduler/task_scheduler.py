@@ -608,8 +608,12 @@ class TaskScheduler:
                     await self._run_deferred_compact(workspace_key, int(task["chat_id"]), topic_id)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("Workspace worker crashed for %s", workspace_key)
+        except Exception as exc:
+            logger.error(
+                "Workspace worker crashed for %s: %s",
+                workspace_key,
+                self.sanitizer.sanitize(str(exc) or type(exc).__name__),
+            )
         finally:
             if self._workers.get(workspace_key) is asyncio.current_task():
                 self._workers.pop(workspace_key, None)

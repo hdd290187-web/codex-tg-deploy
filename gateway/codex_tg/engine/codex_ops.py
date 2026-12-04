@@ -50,6 +50,7 @@ from ..config_defaults import (
 from ..credentials import clean_environment, validate_key, validate_url
 from ..pre_instructions import PromptStore
 from ..storage.goals import GoalStore
+from ..storage.sanitize import redact_secret_patterns, sanitize_engine_goal_metadata
 from .codex_events import (
     TERMINAL_GOAL_STATUSES,
     MappedNotification,
@@ -87,6 +88,30 @@ from .protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _scrub_runtime_text(
+    text: str,
+    *direct_secrets: str | None,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Redact known runtime API keys and credential patterns from engine errors/logs."""
+    found: list[str] = []
+    for item in direct_secrets:
+        if isinstance(item, str) and len(item) >= 6 and item not in found:
+            found.append(item)
+    if metadata:
+        endpoint = metadata.get("endpoint")
+        if isinstance(endpoint, Mapping):
+            for key in ("api_key", "auth_token", "token"):
+                val = endpoint.get(key)
+                if isinstance(val, str) and len(val) >= 6 and val not in found:
+                    found.append(val)
+    cleaned = text
+    for secret in sorted(found, key=len, reverse=True):
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return redact_secret_patterns(cleaned)
 
 
 @dataclass(slots=True)
@@ -562,10 +587,15 @@ async def execute_turn(
             if isinstance(payload, TurnCompletedNotification):
                 turn_status = map_turn_status(payload.turn.status)
                 if payload.turn.status == SdkTurnStatus.failed:
-                    error_message = (
+                    raw_error = (
                         payload.turn.error.message
                         if payload.turn.error is not None
                         else "Codex turn failed"
+                    )
+                    error_message = _scrub_runtime_text(
+                        raw_error,
+                        runtime.config.endpoint_api_key,
+                        metadata=request.metadata,
                     )
                     await dispatch_event(
                         on_event,
@@ -596,7 +626,11 @@ async def execute_turn(
                 await dispatch_event(on_event, event)
     except Exception as exc:
         turn_status = TurnStatus.FAILED
-        error_message = str(exc) or type(exc).__name__
+        error_message = _scrub_runtime_text(
+            str(exc) or type(exc).__name__,
+            runtime.config.endpoint_api_key,
+            metadata=request.metadata,
+        )
         await dispatch_event(
             on_event,
             ErrorEvent(
@@ -648,19 +682,19 @@ async def _stop_goal_for_guardrail(
         try:
             await cancel_fn(goal_state)
             return
-        except Exception:
+        except Exception as exc:
             logger.warning(
-                "cancel_goal_operation failed during guardrail stop for %s",
+                "cancel_goal_operation failed during guardrail stop for %s: %s",
                 session_id,
-                exc_info=True,
+                redact_secret_patterns(str(exc) or type(exc).__name__),
             )
     try:
         await raw_client.pause_goal(session_id)
-    except Exception:
+    except Exception as exc:
         logger.warning(
-            "pause_goal failed during guardrail stop for %s",
+            "pause_goal failed during guardrail stop for %s: %s",
             session_id,
-            exc_info=True,
+            redact_secret_patterns(str(exc) or type(exc).__name__),
         )
 
 
@@ -746,6 +780,7 @@ async def execute_goal(
     entry.goal_id = goal_id
 
     if runtime.goal_store is not None:
+        safe_metadata = sanitize_engine_goal_metadata(request.metadata)
         await runtime.goal_store.aupsert_goal(
             goal_id=goal_id,
             workspace_key=workspace_key,
@@ -759,7 +794,7 @@ async def execute_goal(
             max_turns=goal_spec.max_turns,
             max_budget_usd=goal_spec.max_budget_usd,
             max_runtime_seconds=goal_spec.max_runtime_seconds,
-            metadata=dict(request.metadata) if request.metadata else None,
+            metadata=safe_metadata,
         )
 
     goal_state: Any | None = None
@@ -788,7 +823,11 @@ async def execute_goal(
                 _cleanup_goal_state(raw_client, goal_state)
         if isinstance(exc, asyncio.CancelledError) or not isinstance(exc, Exception):
             raise
-        error_detail = str(exc) or type(exc).__name__
+        error_detail = _scrub_runtime_text(
+            str(exc) or type(exc).__name__,
+            runtime.config.endpoint_api_key,
+            metadata=request.metadata,
+        )
         if runtime.goal_store is not None:
             await runtime.goal_store.aupdate_progress(
                 goal_id, status=GoalStatus.FAILED, detail=error_detail
@@ -962,10 +1001,15 @@ async def execute_goal(
                 active_run.current_turn_id = None
                 final_turn_status = map_turn_status(payload.turn.status)
                 if payload.turn.status == SdkTurnStatus.failed:
-                    last_error = (
+                    raw_goal_err = (
                         payload.turn.error.message
                         if payload.turn.error is not None
                         else "Codex goal turn failed"
+                    )
+                    last_error = _scrub_runtime_text(
+                        raw_goal_err,
+                        runtime.config.endpoint_api_key,
+                        metadata=request.metadata,
                     )
                     await dispatch_event(
                         on_event,
@@ -1018,11 +1062,15 @@ async def execute_goal(
                     )
                     try:
                         await raw_client.pause_goal(session_id)
-                    except Exception:
+                    except Exception as exc:
                         logger.warning(
-                            "Failed to pause Codex goal %s after reaching max_turns",
+                            "Failed to pause Codex goal %s after reaching max_turns: %s",
                             session_id,
-                            exc_info=True,
+                            _scrub_runtime_text(
+                                str(exc) or type(exc).__name__,
+                                runtime.config.endpoint_api_key,
+                                metadata=request.metadata,
+                            ),
                         )
                     goal_status = GoalStatus.PAUSED
                     await _emit_paused_goal(
@@ -1072,7 +1120,11 @@ async def execute_goal(
     except Exception as exc:
         final_turn_status = TurnStatus.FAILED
         goal_status = GoalStatus.FAILED
-        last_error = str(exc) or type(exc).__name__
+        last_error = _scrub_runtime_text(
+            str(exc) or type(exc).__name__,
+            runtime.config.endpoint_api_key,
+            metadata=request.metadata,
+        )
         await dispatch_event(
             on_event,
             ErrorEvent(
@@ -1703,8 +1755,11 @@ async def list_codex_sessions(
                 if not next_cursor:
                     return empty
                 cursor = str(next_cursor)
-    except Exception:
-        logger.warning("Codex thread_list failed; degrading to empty session page", exc_info=True)
+    except Exception as exc:
+        logger.warning(
+            "Codex thread_list failed; degrading to empty session page: %s",
+            _scrub_runtime_text(str(exc) or type(exc).__name__, config.endpoint_api_key),
+        )
         return {
             "items": [],
             "page": safe_page,
@@ -1737,7 +1792,7 @@ async def list_codex_sessions(
 
 def _scrub_probe_text(text: str, secret: str) -> str:
     cleaned = text.replace(secret, "[REDACTED]") if secret else text
-    return cleaned.strip()[:400]
+    return redact_secret_patterns(cleaned).strip()[:400]
 
 
 async def probe_codex_endpoint(

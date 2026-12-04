@@ -25,6 +25,15 @@ from .migrations import (
     get_applied_migrations,
     get_schema_version,
 )
+from .sanitize import (
+    SAFE_ENGINE_GOAL_METADATA_KEYS,
+    is_sensitive_metadata_key,
+    redact_secret_patterns,
+    sanitize_engine_goal_metadata,
+    sanitize_goal_detail,
+    sanitize_metadata,
+    sanitize_metadata_json,
+)
 from .sessions import (
     AuthorizedGroupRecord,
     ChatSettingsRecord,
@@ -163,6 +172,7 @@ __all__ = [
     "MIGRATIONS",
     "Migration",
     "MigrationRecord",
+    "SAFE_ENGINE_GOAL_METADATA_KEYS",
     "SchemaMigrationError",
     "SessionStore",
     "StorageDB",
@@ -175,6 +185,12 @@ __all__ = [
     "compute_migration_checksum",
     "get_applied_migrations",
     "get_schema_version",
+    "is_sensitive_metadata_key",
     "make_dm_workspace_key",
     "make_topic_workspace_key",
+    "redact_secret_patterns",
+    "sanitize_engine_goal_metadata",
+    "sanitize_goal_detail",
+    "sanitize_metadata",
+    "sanitize_metadata_json",
 ]

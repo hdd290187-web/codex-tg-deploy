@@ -823,3 +823,62 @@ def test_backups_security_rejections_and_automatic_rollback(
         assert storage.sessions.chat_settings(9).model == "live-v2"
     # Confirm a before-restore snapshot was created
     assert any(backups.read(p.name).get("reason") == "before-restore" for p in backups.list() if p.name not in {tampered_copy.name, bad_magic.name, broken_name})
+
+
+def test_backup_restore_sanitizes_legacy_dirty_goal_metadata(tmp_path: Path) -> None:
+    """SEC-P8-01: Restoring a pre-v3.0.4 encrypted backup must never re-introduce plaintext keys into goals."""
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    codex_home = tmp_path / "codex_home"
+    env_file = tmp_path / "codex-tg.env"
+    _seed_full_state(data_dir, codex_home, env_file)
+
+    backups = Backups(data_dir, env_file, codex_home=codex_home)
+    snap = backups.create("clean-base")
+    saved = backups.read(snap.name)
+    key = backups.key_file.read_bytes()
+
+    sentinel_key = "sk-proj-" + "backupgoal" + "_" + "0123456789" * 3
+    sentinel_opaque = "opaque-backup-relay-secret-42"
+
+    # Inject a simulated pre-v3.0.4 dirty goals row into the encrypted snapshot payload.
+    assert isinstance(saved["tables"]["goals"], list) and saved["tables"]["goals"]
+    saved["tables"]["goals"][0]["metadata_json"] = json.dumps(
+        {
+            "chat_id": 9,
+            "cwd": "/srv/app",
+            "model": "gpt-5.4",
+            "endpoint": {
+                "base_url": "https://relay.example.invalid/v1",
+                "api_key": sentinel_key,
+                "auth_token": sentinel_opaque,
+            },
+        },
+        ensure_ascii=False,
+    )
+    saved["tables"]["goals"][0]["detail"] = f"Legacy failure with {sentinel_key}"
+
+    legacy_name = "20260101-030303-44444444.ctgbackup"
+    nonce = os.urandom(12)
+    (backups.directory / legacy_name).write_bytes(
+        MAGIC + nonce + AESGCM(key).encrypt(nonce, json.dumps(saved).encode("utf-8"), MAGIC)
+    )
+
+    backups.restore(legacy_name, 9, 7)
+
+    with UnifiedStorage(data_dir / "gateway.db") as storage, storage.db.connect() as conn:
+        row = conn.execute(
+            "SELECT metadata_json, detail FROM goals WHERE goal_id=?",
+            (saved["tables"]["goals"][0]["goal_id"],),
+        ).fetchone()
+    assert row is not None
+    assert sentinel_key not in str(row["metadata_json"])
+    assert sentinel_opaque not in str(row["metadata_json"])
+    assert '"endpoint"' not in str(row["metadata_json"])
+    assert json.loads(str(row["metadata_json"])) == {
+        "chat_id": 9,
+        "cwd": "/srv/app",
+        "model": "gpt-5.4",
+    }
+    assert row["detail"] == "Legacy failure with [REDACTED_API_KEY]"
+

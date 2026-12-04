@@ -1986,5 +1986,168 @@ async def test_terminate_process_posix_killpg_isolation_and_fallback(
     assert real_like.terminated is True
 
 
+@pytest.mark.asyncio
+async def test_run_goal_strips_endpoint_and_secrets_while_preserving_runtime_endpoint_override(
+    tmp_path: Path,
+) -> None:
+    """SEC-P8-01: ClaudeEngine.run_goal keeps in-memory endpoint override working while never persisting secrets."""
+    import sqlite3
+
+    sentinel_key = "sk-ant-" + "claudegoal" + "_" + "abcdefghij" * 3
+    sentinel_opaque = "opaque-claude-auth-token-556677"
+    sentinel_header_tok = "bearer-claude-hdr-9988776655"
+
+    db_path = tmp_path / "claude_goal_sec.db"
+    db = StorageDB(db_path)
+    goal_store = GoalStore(db)
+    spawned_envs: list[dict[str, str]] = []
+    should_fail = False
+
+    try:
+        async def fake_factory(*args: str, **kwargs: Any) -> FakeSubprocess:
+            spawned_envs.append(dict(kwargs.get("env") or {}))
+            sid = (
+                args[args.index("--session-id") + 1]
+                if "--session-id" in args
+                else args[args.index("--resume") + 1]
+            )
+            if should_fail:
+                return FakeSubprocess(
+                    stdout_lines=[],
+                    stderr_bytes=f"Upstream auth failed for {sentinel_key} / {sentinel_opaque}".encode(),
+                    returncode=1,
+                )
+            return FakeSubprocess(
+                stdout_lines=_make_ndjson(
+                    _make_turn_events(
+                        sid,
+                        final_text=f"Secure goal done. {GOAL_COMPLETE_MARKER}",
+                        input_tokens=300,
+                        output_tokens=80,
+                        cost_usd=0.01,
+                    )
+                )
+            )
+
+        engine = ClaudeEngine(
+            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            goal_store=goal_store,
+            process_factory=fake_factory,
+        )
+        session = await engine.create_session(cwd=str(tmp_path), workspace_key="topic:-1008:9")
+
+        request_metadata: dict[str, Any] = {
+            "chat_id": -1008,
+            "topic_id": 9,
+            "task_id": 808,
+            "cwd": str(tmp_path),
+            "model": "sonnet",
+            "effort": "high",
+            "thread_id": "thr-claude-sec",
+            "session_id": session.session_id,
+            "endpoint": {
+                "engine": "claude",
+                "base_url": "https://claude-relay.example.invalid",
+                "api_key": sentinel_key,
+                "auth": "bearer",
+                "auth_token": sentinel_opaque,
+                "headers": {"Authorization": f"Bearer {sentinel_header_tok}"},
+            },
+            "api_key": sentinel_key,
+            "auth_token": sentinel_opaque,
+            "headers": {"X-API-Key": sentinel_key},
+            "secret": "opaque-claude-secret-1",
+            "password": "opaque-claude-password-1",
+            "cookie": "sid=opaque-claude-cookie-1",
+        }
+
+        result = await engine.run_goal(
+            TurnRequest(
+                session=session,
+                prompt="Run secure Claude goal",
+                workspace_key="topic:-1008:9",
+                model="sonnet",
+                effort="high",
+                goal=GoalSpec(
+                    objective="Run secure Claude goal",
+                    max_turns=3,
+                    goal_id="goal-claude-sec-1",
+                ),
+                metadata=request_metadata,
+            )
+        )
+        assert result.status == TurnStatus.COMPLETED
+        assert result.goal_status == GoalStatus.COMPLETED
+
+        # Runtime in-memory endpoint override MUST still reach the Claude subprocess env!
+        assert len(spawned_envs) == 1
+        assert spawned_envs[0].get("ANTHROPIC_BASE_URL") == "https://claude-relay.example.invalid"
+        assert spawned_envs[0].get("ANTHROPIC_AUTH_TOKEN") == sentinel_key
+
+        # Inspect raw SQLite row directly: zero 'endpoint' key and zero sentinel fragments.
+        raw_conn = sqlite3.connect(db_path)
+        try:
+            row = raw_conn.execute(
+                "SELECT * FROM goals WHERE goal_id=?",
+                ("goal-claude-sec-1",),
+            ).fetchone()
+            col_names = [desc[0] for desc in raw_conn.execute("SELECT * FROM goals LIMIT 0").description]
+        finally:
+            raw_conn.close()
+        assert row is not None
+        row_map = dict(zip(col_names, row, strict=True))
+        full_row_text = json.dumps(row_map, ensure_ascii=False)
+        for forbidden in (
+            '"endpoint"',
+            sentinel_key,
+            sentinel_opaque,
+            sentinel_header_tok,
+            "opaque-claude-secret-1",
+            "opaque-claude-password-1",
+            "opaque-claude-cookie-1",
+        ):
+            assert forbidden not in full_row_text
+
+        persisted_meta = json.loads(str(row_map["metadata_json"]))
+        assert "endpoint" not in persisted_meta
+        assert persisted_meta == {
+            "chat_id": -1008,
+            "topic_id": 9,
+            "task_id": 808,
+            "cwd": str(tmp_path),
+            "model": "sonnet",
+            "effort": "high",
+            "thread_id": "thr-claude-sec",
+            "session_id": session.session_id,
+        }
+
+        # Failing Claude goal whose stderr echoes sentinel keys scrubs both TurnResult.error and goals.detail.
+        should_fail = True
+        failed = await engine.run_goal(
+            TurnRequest(
+                session=session,
+                prompt="Trigger Claude stderr scrub",
+                workspace_key="topic:-1008:9",
+                goal=GoalSpec(
+                    objective="Trigger Claude stderr scrub",
+                    max_turns=2,
+                    goal_id="goal-claude-sec-err",
+                ),
+                metadata=request_metadata,
+            )
+        )
+        assert failed.status == TurnStatus.FAILED
+        assert failed.error is not None
+        assert sentinel_key not in failed.error
+        assert sentinel_opaque not in failed.error
+        err_rec = goal_store.get_goal("goal-claude-sec-err")
+        assert err_rec is not None and err_rec.detail is not None
+        assert sentinel_key not in err_rec.detail
+        assert sentinel_opaque not in err_rec.detail
+    finally:
+        db.close()
+
+
+
 
 

@@ -14,6 +14,8 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+from .sanitize import sanitize_goal_detail, sanitize_metadata_json
+
 
 class SchemaMigrationError(RuntimeError):
     """Raised when schema migrations fail validation, ordering, or integrity checks."""
@@ -388,6 +390,39 @@ def _apply_v3_goals_and_runtime_indexes(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
+# ---------------------------------------------------------------------------
+# Version 4: Scrub persisted sensitive keys/secrets from goals metadata/detail
+# ---------------------------------------------------------------------------
+
+_V4_SEED_MARKER = "v4_sanitize_goal_metadata:goals.metadata_json+detail"
+
+
+def _apply_v4_sanitize_goal_metadata(conn: sqlite3.Connection) -> None:
+    table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='goals'"
+    ).fetchone()
+    if table_exists is None:
+        return
+    rows = conn.execute(
+        "SELECT goal_id, metadata_json, detail FROM goals"
+    ).fetchall()
+    for row in rows:
+        goal_id = str(row[0])
+        raw_meta = row[1]
+        raw_detail = row[2]
+        cleaned_meta = sanitize_metadata_json(raw_meta)
+        cleaned_detail = (
+            sanitize_goal_detail(str(raw_detail))
+            if raw_detail is not None
+            else None
+        )
+        if cleaned_meta != raw_meta or cleaned_detail != raw_detail:
+            conn.execute(
+                "UPDATE goals SET metadata_json = ?, detail = ? WHERE goal_id = ?",
+                (cleaned_meta, cleaned_detail, goal_id),
+            )
+
+
 def _build_seed(*parts: object) -> str:
     return "\n---\n".join(str(part).replace("\r\n", "\n").strip() for part in parts)
 
@@ -422,6 +457,13 @@ MIGRATIONS: tuple[Migration, ...] = (
         description="Add goals persistence table and runtime lookup indexes.",
         apply=_apply_v3_goals_and_runtime_indexes,
         checksum_seed=_build_seed(_V3_STATEMENTS),
+    ),
+    Migration(
+        version=4,
+        name="v4_sanitize_goal_metadata",
+        description="Strip persisted sensitive keys and redact secret patterns from goals metadata and detail.",
+        apply=_apply_v4_sanitize_goal_metadata,
+        checksum_seed=_build_seed(_V4_SEED_MARKER),
     ),
 )
 

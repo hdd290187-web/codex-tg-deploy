@@ -34,14 +34,15 @@ def test_fresh_database_pragmas_schema_and_idempotent_migrations(tmp_path: Path)
     db_path = tmp_path / "gateway.db"
     with UnifiedStorage(db_path, busy_timeout_ms=7500) as storage:
         assert storage.healthy() is True
-        assert storage.schema_version() == LATEST_SCHEMA_VERSION == 3
+        assert storage.schema_version() == LATEST_SCHEMA_VERSION == 4
 
         applied = storage.applied_migrations()
-        assert [m.version for m in applied] == [1, 2, 3]
+        assert [m.version for m in applied] == [1, 2, 3, 4]
         assert [m.name for m in applied] == [
             "v1_unified_core_schema",
             "v2_workspaces_groups_dm_cwd",
             "v3_goals_and_runtime_indexes",
+            "v4_sanitize_goal_metadata",
         ]
         for record, definition in zip(applied, MIGRATIONS, strict=True):
             assert record.checksum == compute_migration_checksum(definition)
@@ -130,28 +131,32 @@ def test_incremental_target_version_and_atomic_rollback_on_failure(tmp_path: Pat
         with pytest.raises(SchemaMigrationError, match="downgrade"):
             db.migrate(target_version=1)
 
-        applied_v3 = db.migrate()
+        applied_v3 = db.migrate(target_version=3)
         assert [m.version for m in applied_v3] == [3]
         assert db.schema_version() == 3
 
-        # A failing custom migration v4 must roll back all DDL atomically.
-        def broken_v4(conn: sqlite3.Connection) -> None:
+        applied_v4 = db.migrate()
+        assert [m.version for m in applied_v4] == [4]
+        assert db.schema_version() == 4
+
+        # A failing custom migration v5 must roll back all DDL atomically.
+        def broken_v5(conn: sqlite3.Connection) -> None:
             conn.execute("CREATE TABLE temp_broken_table (id INTEGER PRIMARY KEY)")
-            raise RuntimeError("boom during v4")
+            raise RuntimeError("boom during v5")
 
         custom_catalog = (
             *MIGRATIONS,
             Migration(
-                version=4,
-                name="v4_broken",
+                version=5,
+                name="v5_broken",
                 description="Intentionally fails mid-transaction",
-                apply=broken_v4,
+                apply=broken_v5,
             ),
         )
-        with pytest.raises(RuntimeError, match="boom during v4"):
+        with pytest.raises(RuntimeError, match="boom during v5"):
             db.migrate(migrations=custom_catalog)
 
-        assert db.schema_version() == 3
+        assert db.schema_version() == 4
         with db.connect() as conn:
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_broken_table'"
@@ -225,7 +230,7 @@ def test_legacy_v241_database_upgrades_losslessly_and_guards_integrity(tmp_path:
         raw.close()
 
     with UnifiedStorage(db_path) as storage:
-        assert storage.schema_version() == 3
+        assert storage.schema_version() == 4
 
         # Legacy chat & task rows are preserved with default values for newly added columns.
         assert storage.sessions.thread_id(9) == "thr_legacy"
@@ -952,7 +957,7 @@ async def test_async_repositories_delivered_resend_and_closed_db_guard(tmp_path:
     try:
         assert await storage.ahealthy() is True
         assert await storage.aschema_version() == LATEST_SCHEMA_VERSION
-        assert len(await storage.aapplied_migrations()) == 3
+        assert len(await storage.aapplied_migrations()) == 4
 
         await storage.db.aset_meta_batch({"alpha": "1", "beta": "2"})
         assert await storage.db.aget_meta("alpha") == "1"
@@ -1018,4 +1023,510 @@ async def test_async_repositories_delivered_resend_and_closed_db_guard(tmp_path:
 
     with pytest.raises(RuntimeError, match="closed"):
         await storage.db.aget_meta("alpha")
+
+
+# ---------------------------------------------------------------------------
+# 8. SEC-P8-01 GoalStore write-boundary sanitization & migration v4 tests
+# ---------------------------------------------------------------------------
+
+
+def test_goal_store_write_boundary_strips_nested_sensitive_keys_and_redacts_patterns(
+    tmp_path: Path,
+) -> None:
+    from codex_tg.storage import (
+        is_sensitive_metadata_key,
+        redact_secret_patterns,
+        sanitize_engine_goal_metadata,
+        sanitize_metadata,
+        sanitize_metadata_json,
+    )
+
+    sentinel_sk = "sk-test-sentinel-key01"
+    sentinel_proj = "sk-proj-" + "sentinel" + "_" + "0123456789" * 3
+    sentinel_ant = "sk-ant-" + "sentinel" + "_" + "abcdefghij" * 3
+    sentinel_bearer = "bearer-sentinel-9876543210"
+    sentinel_bot = "123456789:" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    sentinel_url_pass = "superSecretPass99"
+    sentinel_pem = (
+        "-----BEGIN " + "PRIVATE KEY-----\n"
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC\n"
+        "-----END " + "PRIVATE KEY-----"
+    )
+    sentinel_gh = "ghp_" + "Z" * 32
+    sentinel_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    # Key classification edge cases: sensitive keys blocked, token metrics & structural keys kept.
+    for sensitive_key in (
+        "endpoint",
+        "EndPoint",
+        "ENDPOINT_CFG",
+        "api_key",
+        "apikey",
+        "APIKey",
+        "X-API-Key",
+        "auth_token",
+        "AuthToken",
+        "bot_token",
+        "access_token",
+        "refresh_token",
+        "token",
+        "Token",
+        "custom_token",
+        "max_auth_token",
+        "secret",
+        "clientSecret",
+        "password",
+        "passwd",
+        "passphrase",
+        "authorization",
+        "auth",
+        "headers",
+        "request_header",
+        "credentials",
+        "credential",
+        "private_key",
+        "privateKey",
+        "signing_key",
+        "key",
+        "bearer",
+        "cookie",
+        "Set-Cookie",
+    ):
+        assert is_sensitive_metadata_key(sensitive_key) is True, sensitive_key
+
+    for safe_key in (
+        "",
+        "___",
+        "token_budget",
+        "tokenBudget",
+        "tokens_used",
+        "tokensUsed",
+        "max_tokens",
+        "maxTokens",
+        "maxtokens",
+        "context_tokens",
+        "token_count",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "auto_compact_token_limit",
+        "workspace_key",
+        "cwd",
+        "model",
+        "effort",
+        "task_id",
+        "thread_id",
+        "session_id",
+        "author",
+        "authorized_groups",
+        "public_key",
+    ):
+        assert is_sensitive_metadata_key(safe_key) is False, safe_key
+
+    # Engine fail-closed helper preserves allowlisted keys only and handles empty input.
+    assert sanitize_engine_goal_metadata(None) is None
+    assert sanitize_engine_goal_metadata({}) is None
+    assert sanitize_engine_goal_metadata({"endpoint": {"api_key": sentinel_sk}}) == {}
+    assert sanitize_metadata(None) == {}
+    assert sanitize_metadata_json(None) == "{}"
+    assert sanitize_metadata_json("   ") == "{}"
+    assert redact_secret_patterns("") == ""
+    assert redact_secret_patterns("basic configuration https://relay.example.invalid/v1") == (
+        "basic configuration https://relay.example.invalid/v1"
+    )
+
+    # Deep nesting guard prevents runaway recursion.
+    deep: dict[str, object] = {"leaf": "ok"}
+    for _ in range(40):
+        deep = {"nested": deep}
+    sanitized_deep = sanitize_metadata(deep)
+    assert "[TRUNCATED]" in json.dumps(sanitized_deep)
+
+    with UnifiedStorage(tmp_path / "goal_boundary.db") as storage:
+        dirty_metadata = {
+            "chat_id": 42,
+            "topic_id": 7,
+            "task_id": 1001,
+            "workspace_key": "topic:-10042:7",
+            "cwd": "/srv/repo",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "token_budget": 500_000,
+            "tokens_used": 12_345,
+            "max_tokens": 128_000,
+            "context_tokens": 64_000,
+            "token_count": 999,
+            "endpoint": {
+                "base_url": "https://relay.example.invalid/v1",
+                "api_key": sentinel_sk,
+                "auth_token": sentinel_bearer,
+            },
+            "EndPoint": {"APIKey": sentinel_proj},
+            "Authorization": f"Bearer {sentinel_bearer}",
+            "headers": {"X-API-Key": sentinel_ant, "Cookie": "sid=opaque-cookie-1"},
+            "Credentials": {"Password": "opaque-password-1", "Passwd": "opaque-passwd-2"},
+            "PrivateKey": sentinel_pem,
+            "Token": "opaque-bare-token-1",
+            "nested_steps": [
+                {
+                    "step": "verify",
+                    "api_key": "opaque-nested-list-key",
+                    "note": f"relay {sentinel_sk} / {sentinel_proj} / {sentinel_ant}",
+                },
+                (
+                    {
+                        "BotToken": sentinel_bot,
+                        "url": f"https://admin:{sentinel_url_pass}@relay.example.invalid/v1",
+                        "pem": sentinel_pem,
+                        "bearer_line": f"Bearer {sentinel_bearer}",
+                        "bot_line": f"bot={sentinel_bot}",
+                        "gh_aws": f"{sentinel_gh} {sentinel_aws}",
+                    },
+                ),
+            ],
+        }
+
+        rec = storage.goals.upsert_goal(
+            "goal-boundary-1",
+            "topic:-10042:7",
+            -10042,
+            "codex",
+            "sess-boundary-1",
+            "Verify write boundary sanitization",
+            topic_id=7,
+            detail=(
+                f"Failed with {sentinel_sk}, Authorization: Bearer {sentinel_bearer}, "
+                f"bot {sentinel_bot}, https://u:{sentinel_url_pass}@relay.example.invalid/v1"
+            ),
+            metadata=dirty_metadata,
+        )
+
+        # Safe keys and token-accounting metrics are preserved.
+        assert rec.metadata["chat_id"] == 42
+        assert rec.metadata["task_id"] == 1001
+        assert rec.metadata["workspace_key"] == "topic:-10042:7"
+        assert rec.metadata["cwd"] == "/srv/repo"
+        assert rec.metadata["model"] == "gpt-5.4"
+        assert rec.metadata["effort"] == "high"
+        assert rec.metadata["token_budget"] == 500_000
+        assert rec.metadata["tokens_used"] == 12_345
+        assert rec.metadata["max_tokens"] == 128_000
+        assert rec.metadata["context_tokens"] == 64_000
+        assert rec.metadata["token_count"] == 999
+
+        # Sensitive keys are completely absent at every depth.
+        for dropped in (
+            "endpoint",
+            "EndPoint",
+            "Authorization",
+            "headers",
+            "Credentials",
+            "PrivateKey",
+            "Token",
+        ):
+            assert dropped not in rec.metadata
+
+        # Inspect raw SQLite row directly to verify zero plaintext leakage on disk.
+        with storage.db.connect() as conn:
+            raw_row = conn.execute(
+                "SELECT metadata_json, detail FROM goals WHERE goal_id=?",
+                ("goal-boundary-1",),
+            ).fetchone()
+        assert raw_row is not None
+        raw_blob = f"{raw_row['metadata_json']}\n{raw_row['detail']}"
+        for secret_fragment in (
+            sentinel_sk,
+            sentinel_proj,
+            sentinel_ant,
+            sentinel_bearer,
+            sentinel_bot,
+            sentinel_url_pass,
+            "MIIEvgIBADANBgkqhkiG9w0",
+            sentinel_gh,
+            sentinel_aws,
+            "opaque-cookie-1",
+            "opaque-password-1",
+            "opaque-passwd-2",
+            "opaque-bare-token-1",
+            "opaque-nested-list-key",
+        ):
+            assert secret_fragment not in raw_blob
+
+        assert "[REDACTED_API_KEY]" in str(raw_row["metadata_json"])
+        assert "[REDACTED_PRIVATE_KEY]" in str(raw_row["metadata_json"])
+        assert "[REDACTED_BOT_TOKEN]" in str(raw_row["metadata_json"])
+        assert "https://[REDACTED]@relay.example.invalid/v1" in str(raw_row["metadata_json"])
+
+        # update_progress, recover_interrupted_goals, and clear_goal also scrub metadata & detail.
+        progressed = storage.goals.update_progress(
+            "goal-boundary-1",
+            detail=f"Retry failed with X-API-Key: {sentinel_sk} and basic configuration",
+            metadata={"phase": "retry", "endpoint": {"api_key": "opaque-retry-key"}, "max_tokens": 64000},
+        )
+        assert progressed is not None
+        assert progressed.metadata == {"phase": "retry", "max_tokens": 64000}
+        assert progressed.detail is not None
+        assert sentinel_sk not in progressed.detail
+        assert "basic configuration" in progressed.detail
+
+        storage.goals.recover_interrupted_goals(reason=f"Restarted near {sentinel_sk}")
+        recovered = storage.goals.get_goal("goal-boundary-1")
+        assert recovered is not None and recovered.detail is not None
+        assert sentinel_sk not in recovered.detail
+        assert "[REDACTED_API_KEY]" in recovered.detail
+
+        storage.goals.clear_goal("sess-boundary-1", detail=f"Cleared after Bearer {sentinel_bearer}")
+        cleared = storage.goals.get_goal("goal-boundary-1")
+        assert cleared is not None and cleared.detail is not None
+        assert sentinel_bearer not in cleared.detail
+
+
+def test_migration_v4_sanitizes_legacy_goal_metadata_and_is_idempotent(tmp_path: Path) -> None:
+    from codex_tg.storage.migrations import _apply_v4_sanitize_goal_metadata
+
+    sentinel_codex_key = "sk-proj-" + "legacycodex" + "_" + "1234567890" * 3
+    sentinel_opaque_key = "opaque-legacy-relay-secret-998877"
+    sentinel_bearer = "legacy-bearer-token-abcdef123456"
+    sentinel_bot = "987654321:" + "ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210"
+    sentinel_url_pass = "legacyUrlPass42"
+
+    # Gracefully handles a DB that does not have a goals table yet.
+    no_goals_conn = sqlite3.connect(tmp_path / "no_goals.db")
+    try:
+        _apply_v4_sanitize_goal_metadata(no_goals_conn)
+    finally:
+        no_goals_conn.close()
+
+    # Initialize a simulated v3.0.0-v3.0.3 database at schema version 3.
+    db_path = tmp_path / "upgrade_v3_to_v4.db"
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        applied_v3 = apply_migrations(conn, target_version=3)
+        assert [m.version for m in applied_v3] == [1, 2, 3]
+        assert int(conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]) == 3
+
+        now = int(time.time())
+        dirty_codex_meta = json.dumps(
+            {
+                "chat_id": 100,
+                "topic_id": 5,
+                "task_id": 77,
+                "cwd": "/srv/project",
+                "model": "gpt-5.4",
+                "effort": "high",
+                "token_budget": 300_000,
+                "tokens_used": 10_000,
+                "max_tokens": 128_000,
+                "endpoint": {
+                    "engine": "codex",
+                    "base_url": "https://relay.example.invalid/v1",
+                    "api_key": sentinel_codex_key,
+                    "auth": "api_key",
+                },
+                "auth_token": sentinel_bearer,
+            },
+            ensure_ascii=False,
+        )
+        dirty_nested_meta = json.dumps(
+            {
+                "phase": "verify",
+                "items": [
+                    {"APIKey": sentinel_opaque_key, "label": "step-1"},
+                    {"note": f"bot={sentinel_bot} https://user:{sentinel_url_pass}@relay.example.invalid/v1"},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        clean_meta = json.dumps(
+            {"chat_id": 100, "cwd": "/srv/clean", "model": "sonnet", "effort": "medium"},
+            ensure_ascii=False,
+        )
+        non_dict_meta = json.dumps([sentinel_codex_key, {"api_key": sentinel_opaque_key}])
+        corrupt_meta = f'not-valid-json {{"endpoint": {{"api_key": "{sentinel_opaque_key}"'
+
+        conn.execute(
+            """
+            INSERT INTO goals(
+                goal_id, workspace_key, chat_id, topic_id, engine, session_id,
+                objective, status, detail, metadata_json, created_at, updated_at
+            ) VALUES
+                ('g-dirty-codex', 'dm:100', 100, 5, 'codex', 's-1', 'Fix leak', 'completed', ?, ?, ?, ?),
+                ('g-dirty-nested', 'dm:100', 100, NULL, 'claude', 's-2', 'Audit', 'paused', 'normal detail', ?, ?, ?),
+                ('g-clean', 'dm:100', 100, NULL, 'claude', 's-3', 'Clean', 'completed', 'All checks green', ?, ?, ?),
+                ('g-non-dict', 'dm:100', 100, NULL, 'codex', 's-4', 'NonDict', 'failed', NULL, ?, ?, ?),
+                ('g-corrupt', 'dm:100', 100, NULL, 'codex', 's-5', 'Corrupt', 'failed', NULL, ?, ?, ?)
+            """,
+            (
+                f"RPC failed: {sentinel_codex_key}",
+                dirty_codex_meta,
+                now,
+                now,
+                dirty_nested_meta,
+                now,
+                now,
+                clean_meta,
+                now,
+                now,
+                non_dict_meta,
+                now,
+                now,
+                corrupt_meta,
+                now,
+                now,
+            ),
+        )
+
+        # Upgrade smoothly from v3 -> v4.
+        applied_v4 = apply_migrations(conn)
+        assert [m.version for m in applied_v4] == [4]
+        assert applied_v4[0].name == "v4_sanitize_goal_metadata"
+        assert int(conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]) == 4
+
+        rows = {
+            str(r[0]): (str(r[1]), r[2])
+            for r in conn.execute("SELECT goal_id, metadata_json, detail FROM goals").fetchall()
+        }
+
+        # Zero sentinel fragments or 'endpoint' key anywhere across all rows.
+        all_text = "\n".join(f"{meta}\n{detail or ''}" for meta, detail in rows.values())
+        for leaked in (
+            sentinel_codex_key,
+            sentinel_opaque_key,
+            sentinel_bearer,
+            sentinel_bot,
+            sentinel_url_pass,
+            '"endpoint"',
+        ):
+            assert leaked not in all_text
+
+        # Legitimate fields preserved on dirty and clean rows alike.
+        codex_meta_after = json.loads(rows["g-dirty-codex"][0])
+        assert codex_meta_after == {
+            "chat_id": 100,
+            "topic_id": 5,
+            "task_id": 77,
+            "cwd": "/srv/project",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "token_budget": 300_000,
+            "tokens_used": 10_000,
+            "max_tokens": 128_000,
+        }
+        assert rows["g-dirty-codex"][1] == "RPC failed: [REDACTED_API_KEY]"
+
+        nested_meta_after = json.loads(rows["g-dirty-nested"][0])
+        assert nested_meta_after["phase"] == "verify"
+        assert nested_meta_after["items"][0] == {"label": "step-1"}
+        assert "[REDACTED_BOT_TOKEN]" in nested_meta_after["items"][1]["note"]
+        assert "https://[REDACTED]@relay.example.invalid/v1" in nested_meta_after["items"][1]["note"]
+        assert rows["g-dirty-nested"][1] == "normal detail"
+
+        assert json.loads(rows["g-clean"][0]) == {
+            "chat_id": 100,
+            "cwd": "/srv/clean",
+            "model": "sonnet",
+            "effort": "medium",
+        }
+        assert rows["g-clean"][1] == "All checks green"
+
+        # Non-dict JSON and malformed non-JSON normalized cleanly to '{}'.
+        assert rows["g-non-dict"][0] == "{}"
+        assert rows["g-corrupt"][0] == "{}"
+
+        # Re-running apply_migrations is strictly idempotent.
+        assert apply_migrations(conn) == []
+        rows_again = {
+            str(r[0]): (str(r[1]), r[2])
+            for r in conn.execute("SELECT goal_id, metadata_json, detail FROM goals").fetchall()
+        }
+        assert rows_again == rows
+    finally:
+        conn.close()
+
+
+def test_redact_secret_patterns_adversarial_urls_headers_pem_and_basic_auth() -> None:
+    """Adversarial redaction checks for Telegram URLs, quoted headers, truncated/repeated PEM, Basic =/==, and URL ?/#."""
+    from codex_tg.storage import redact_secret_patterns
+
+    # 1) Telegram Bot API URL embedded /bot<digits>:<token> (case-insensitive) + trailing hyphen bare token.
+    bot_tok = "123456789:" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    tg_url = f"https://api.telegram.org/bot{bot_tok}/sendMessage"
+    assert redact_secret_patterns(tg_url) == "https://api.telegram.org/bot[REDACTED_BOT_TOKEN]/sendMessage"
+    tg_url_upper = f"https://api.telegram.org/BOT{bot_tok}/getUpdates"
+    assert redact_secret_patterns(tg_url_upper) == "https://api.telegram.org/BOT[REDACTED_BOT_TOKEN]/getUpdates"
+    bare_hyphen_tok = bot_tok + "-"
+    assert redact_secret_patterns(f"tok={bare_hyphen_tok}") == "tok=[REDACTED_BOT_TOKEN]"
+
+    # 2) Quoted JSON/dict X-API-Key & Authorization headers + ApiKey scheme, plus strict idempotency.
+    header_cases = (
+        ('{"X-API-Key": "opaque-secret-01"}', '{"X-API-Key": "[REDACTED]"}'),
+        ("{'x-api-key': 'opaque-secret-02'}", "{'x-api-key': '[REDACTED]'}"),
+        ('x-api-key="opaque-secret-03"', 'x-api-key="[REDACTED]"'),
+        ("{'Authorization': 'Basic dXNlcjpwYXNz'}", "{'Authorization': 'Basic [REDACTED]'}"),
+        ("Authorization: ApiKey opaque-apikey-04", "Authorization: ApiKey [REDACTED]"),
+        ('{"authorization": "ApiKey opaque-apikey-05"}', '{"authorization": "ApiKey [REDACTED]"}'),
+    )
+    for raw_hdr, expected_hdr in header_cases:
+        once = redact_secret_patterns(raw_hdr)
+        assert once == expected_hdr, f"{raw_hdr!r} -> {once!r}"
+        assert redact_secret_patterns(once) == expected_hdr
+
+    # 3) Truncated multi-line PEM private key body scrubbed + O(N) anti-backtracking on 1500 repeated headers.
+    pem_line_1 = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC"
+    pem_line_2 = "9k3j4h5g6f7d8s9a0p1o2i3u4y5t6r7e8w9q0z1x2c3v4b5n6m"
+    truncated_pem = (
+        "key dump:\n"
+        "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+        f"{pem_line_1}\n"
+        f"{pem_line_2}\n"
+        "trailing summary line"
+    )
+    scrubbed_pem = redact_secret_patterns(truncated_pem)
+    assert pem_line_1 not in scrubbed_pem
+    assert pem_line_2 not in scrubbed_pem
+    assert "[REDACTED_PRIVATE_KEY]" in scrubbed_pem
+    assert "trailing summary line" in scrubbed_pem
+
+    repeated_headers = ("-----BEGIN " + "PRIVATE KEY-----\n") * 1500
+    t0 = time.perf_counter()
+    scrubbed_repeated = redact_secret_patterns(repeated_headers)
+    elapsed_headers = time.perf_counter() - t0
+    assert elapsed_headers < 0.2, f"PEM redaction took too long ({elapsed_headers:.3f}s)"
+    assert "PRIVATE KEY" not in scrubbed_repeated
+    assert scrubbed_repeated.count("[REDACTED_PRIVATE_KEY]") == 1500
+
+    repeated_truncated = ("-----BEGIN " + "PRIVATE KEY-----\n" + "A" * 48 + "\n") * 1500
+    t1 = time.perf_counter()
+    scrubbed_repeated_body = redact_secret_patterns(repeated_truncated)
+    elapsed_body = time.perf_counter() - t1
+    assert elapsed_body < 0.5, f"Truncated PEM redaction took too long ({elapsed_body:.3f}s)"
+    assert "A" * 16 not in scrubbed_repeated_body
+    assert scrubbed_repeated_body.count("[REDACTED_PRIVATE_KEY]") == 1500
+
+    # 4) Basic Auth '=' and '==' padding completely redacted without leftover '=',
+    #    and URL query/fragment '@' emails are not falsely redacted.
+    for basic_sample in (
+        "Basic dXNlcjE6cGFzczE=",
+        "Basic YWJjMTIzNDU=",
+        "Basic dXNlcjE6cA==",
+    ):
+        redacted = redact_secret_patterns(basic_sample)
+        assert redacted == "Basic [REDACTED]", f"{basic_sample!r} -> {redacted!r}"
+        assert redact_secret_patterns(redacted) == "Basic [REDACTED]"
+
+    assert redact_secret_patterns("basic configuration") == "basic configuration"
+    assert redact_secret_patterns("Basic configuration") == "Basic configuration"
+
+    query_email_url = "https://relay.example.com?email=alice@example.com"
+    fragment_at_url = "https://relay.example.com#section@top"
+    assert redact_secret_patterns(query_email_url) == query_email_url
+    assert redact_secret_patterns(fragment_at_url) == fragment_at_url
+
+    creds_and_query_url = "https://admin:pass99@relay.example.com/v1?email=alice@example.com"
+    assert (
+        redact_secret_patterns(creds_and_query_url)
+        == "https://[REDACTED]@relay.example.com/v1?email=alice@example.com"
+    )
+
+
 

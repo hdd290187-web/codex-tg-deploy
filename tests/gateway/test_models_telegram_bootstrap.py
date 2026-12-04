@@ -575,7 +575,7 @@ def test_config_from_env_and_engine_lazy_exports(
     assert loaded.allowed_user_id == 1001
     assert loaded.release_base_url == "https://rel.invalid"
     assert loaded.codex_prompt_enabled is True
-    assert loaded.version == "3.0.3"
+    assert loaded.version == "3.0.4"
     assert loaded.release_public_key_path == Path("/etc/codex-tg-release.pub")
     assert loaded.config_public_key_path == Path("/etc/codex-tg-config.pub")
 

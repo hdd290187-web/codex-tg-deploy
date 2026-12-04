@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.0.4]
+
+### Security Hardening — Goal Persistence Secret Redaction (`SEC-P8-01`)
+- **Engine-Layer Goal Metadata Allowlist & Error Scrubbing**:
+  - Added fail-closed engine metadata filtering (`sanitize_engine_goal_metadata`) in `gateway/codex_tg/engine/codex_ops.py` and `gateway/codex_tg/engine/claude_ops.py` before calling `GoalStore`, stripping `endpoint`, `api_key`, `auth_token`, `headers`, `credentials`, `secret`, `password`, `cookie`, and other sensitive keys while preserving safe execution context (`cwd`, `model`, `effort`, `task_id`, `chat_id`, `topic_id`, `thread_id`, `session_id`, etc.) and keeping in-memory `TurnRequest.metadata["endpoint"]` intact for runtime execution.
+  - Added runtime secret and credential-pattern scrubbing for engine error/detail strings and warning logs across `codex_ops.py`, `claude_ops.py`, and `scheduler/task_scheduler.py`.
+- **Storage Write-Boundary Defense (`GoalStore` & Backup Restore)**:
+  - Introduced `gateway/codex_tg/storage/sanitize.py` and enforced recursive sensitive-key stripping (case-insensitive & separator/camelCase normalized, without dropping LLM token-accounting keys such as `token_budget`, `tokens_used`, `max_tokens`, `context_tokens`, `token_count`) plus value-level secret-pattern redaction (`sk-...` / `sk-proj-...` / `sk-ant-...`, `Bearer` / `Basic` / `Authorization` / `X-API-Key`, Telegram Bot Token, PEM private key blocks, GitHub/AWS keys, URL-embedded credentials) at all `GoalStore` write boundaries (`upsert_goal`, `update_progress`, `clear_goal`, `recover_interrupted_goals`) for both `metadata_json` and `detail`.
+  - Hardened `gateway/codex_tg/backups.py` restore path so restoring pre-v3.0.4 encrypted snapshots automatically sanitizes restored `goals.metadata_json` and `goals.detail` rows before inserting into SQLite.
+- **Idempotent SQLite Schema Migration `v4` (`v4_sanitize_goal_metadata`)**:
+  - Added explicit migration `v4` in `gateway/codex_tg/storage/migrations.py` (leaving `v1`/`v2`/`v3` definitions and checksums untouched) to automatically scrub existing `v3.0.0`–`v3.0.3` `goals.metadata_json` (handling JSON objects, non-dict JSON, and malformed non-JSON text) and `goals.detail` rows on upgrade.
+- **Regression Tests**: Added targeted security regression tests covering `CodexEngine.run_goal`, `ClaudeEngine.run_goal` (including runtime endpoint override preservation), `GoalStore` nested key/value sanitization, `v3 -> v4` upgrade & idempotency, and encrypted backup restore scrubbing.
+
 ## [3.0.3]
 
 ### Codex 0.174.0 Native `/compact` Completion & Cold-Session Resume Fixes

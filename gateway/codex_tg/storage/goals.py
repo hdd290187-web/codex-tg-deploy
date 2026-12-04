@@ -10,6 +10,11 @@ from typing import Any
 
 from ..engine.protocol import GoalStatus
 from .db import StorageDB
+from .sanitize import (
+    redact_secret_patterns,
+    sanitize_goal_detail,
+    sanitize_metadata,
+)
 
 _VALID_ENGINES: frozenset[str] = frozenset({"codex", "claude"})
 VALID_GOAL_STATUSES: frozenset[str] = frozenset(status.value for status in GoalStatus)
@@ -153,8 +158,13 @@ class GoalStore:
         else:
             resolved_completed_at = None
 
-        encoded_meta = json.dumps(dict(metadata), ensure_ascii=False) if metadata is not None else None
+        encoded_meta = (
+            json.dumps(sanitize_metadata(metadata), ensure_ascii=False)
+            if metadata is not None
+            else None
+        )
         insert_meta = encoded_meta if encoded_meta is not None else "{}"
+        safe_detail = sanitize_goal_detail(detail)
 
         with self.db.transaction() as conn:
             conn.execute(
@@ -209,7 +219,7 @@ class GoalStore:
                     int(time_used_seconds),
                     max_runtime_seconds,
                     last_turn_id,
-                    detail,
+                    safe_detail,
                     insert_meta,
                     now,
                     now,
@@ -434,10 +444,10 @@ class GoalStore:
             params.append(last_turn_id)
         if detail is not None:
             assignments.append("detail=?")
-            params.append(detail)
+            params.append(sanitize_goal_detail(detail))
         if metadata is not None:
             assignments.append("metadata_json=?")
-            params.append(json.dumps(dict(metadata), ensure_ascii=False))
+            params.append(json.dumps(sanitize_metadata(metadata), ensure_ascii=False))
 
         with self.db.transaction() as conn:
             if assignments:
@@ -509,6 +519,7 @@ class GoalStore:
         detail: str | None = None,
     ) -> int:
         now = int(time.time())
+        safe_detail = sanitize_goal_detail(detail)
         with self.db.transaction() as conn:
             cursor = conn.execute(
                 """
@@ -520,7 +531,7 @@ class GoalStore:
                 WHERE session_id=?
                   AND status NOT IN ('completed', 'cleared', 'failed')
                 """,
-                (detail, now, now, session_id),
+                (safe_detail, now, now, session_id),
             )
             return max(0, cursor.rowcount)
 
@@ -538,6 +549,7 @@ class GoalStore:
     ) -> int:
         """Transition any in-flight ``active`` goals to ``paused`` upon restart."""
         now = int(time.time())
+        safe_reason = redact_secret_patterns(reason)
         with self.db.transaction() as conn:
             cursor = conn.execute(
                 """
@@ -547,7 +559,7 @@ class GoalStore:
                     updated_at=?
                 WHERE status='active'
                 """,
-                (reason, now),
+                (safe_reason, now),
             )
             return max(0, cursor.rowcount)
 

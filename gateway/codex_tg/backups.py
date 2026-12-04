@@ -19,7 +19,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .credentials import atomic_json
 from .pre_instructions import PromptStore
-from .storage import UnifiedStorage
+from .storage import UnifiedStorage, sanitize_goal_detail, sanitize_metadata_json
 
 MAGIC = b"CTGCFG1\0"
 KEY_SIZE = 32
@@ -299,10 +299,18 @@ class Backups:
                     columns = [key for key in row if key in allowed]
                     if not columns:
                         continue
+                    values: list[Any] = []
+                    for col in columns:
+                        val = row[col]
+                        if table == "goals" and col == "metadata_json":
+                            val = sanitize_metadata_json(val)
+                        elif table == "goals" and col == "detail" and val is not None:
+                            val = sanitize_goal_detail(str(val))
+                        values.append(val)
                     conn.execute(
                         f"INSERT INTO {table}({','.join(columns)}) "
                         f"VALUES({','.join('?' for _ in columns)})",
-                        [row[c] for c in columns],
+                        values,
                     )
 
             for row in saved.get("meta", []):

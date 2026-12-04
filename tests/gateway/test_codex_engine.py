@@ -3243,4 +3243,173 @@ async def test_compact_cached_session_retries_once_with_force_resume_on_thread_n
     await engine.close()
 
 
+@pytest.mark.asyncio
+async def test_run_goal_strips_endpoint_and_secrets_before_persisting_to_sqlite(
+    tmp_path: Path,
+) -> None:
+    """SEC-P8-01: CodexEngine.run_goal must never persist endpoint or secrets in goals table."""
+    import json
+    import sqlite3
+
+    sentinel_key = "sk-proj-" + "codexgoal" + "_" + "0123456789" * 3
+    sentinel_opaque = "opaque-codex-auth-token-998877"
+    sentinel_header_tok = "bearer-codex-hdr-1122334455"
+
+    db_path = tmp_path / "codex_goal_sec.db"
+    db = StorageDB(db_path)
+    goal_store = GoalStore(db)
+    engine, clients = _make_engine(
+        CodexEngineConfig(endpoint_api_key=sentinel_key),
+        goal_store=goal_store,
+    )
+    try:
+        await engine.start()
+        session = await engine.create_session(cwd="/repo/app", workspace_key="topic:-1009:7")
+        raw = clients[0]._client
+
+        raw.goal_scripts[session.session_id] = [
+            _notif(
+                "turn/started",
+                v2.TurnStartedNotification(
+                    thread_id=session.session_id,
+                    turn=v2.Turn(id="phys-sec-1", items=[], status=v2.TurnStatus.in_progress),
+                ),
+            ),
+            _notif(
+                "thread/goal/updated",
+                v2.ThreadGoalUpdatedNotification(
+                    thread_id=session.session_id,
+                    turn_id="phys-sec-1",
+                    goal=v2.ThreadGoal(
+                        created_at=100,
+                        objective="Verify secure goal persistence",
+                        status=v2.ThreadGoalStatus.complete,
+                        thread_id=session.session_id,
+                        time_used_seconds=3,
+                        token_budget=100_000,
+                        tokens_used=1_200,
+                        updated_at=103,
+                    ),
+                ),
+            ),
+            _notif(
+                "turn/completed",
+                v2.TurnCompletedNotification(
+                    thread_id=session.session_id,
+                    turn=v2.Turn(id="phys-sec-1", items=[], status=v2.TurnStatus.completed),
+                ),
+            ),
+        ]
+
+        request_metadata: dict[str, Any] = {
+            "chat_id": -1009,
+            "topic_id": 7,
+            "task_id": 501,
+            "cwd": "/repo/app",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "thread_id": "thr-sec-1",
+            "session_id": session.session_id,
+            "endpoint": {
+                "engine": "codex",
+                "base_url": "https://relay.example.invalid/v1",
+                "api_key": sentinel_key,
+                "auth_token": sentinel_opaque,
+                "headers": {"Authorization": f"Bearer {sentinel_header_tok}"},
+            },
+            "api_key": sentinel_key,
+            "auth_token": sentinel_opaque,
+            "headers": {"X-API-Key": sentinel_key},
+            "secret": "opaque-top-secret-1",
+            "password": "opaque-password-1",
+            "cookie": "sid=opaque-cookie-1",
+        }
+
+        result = await engine.run_goal(
+            TurnRequest(
+                session=session,
+                prompt="Verify secure goal persistence",
+                workspace_key="topic:-1009:7",
+                model="gpt-5.4",
+                effort="high",
+                goal=GoalSpec(
+                    objective="Verify secure goal persistence",
+                    goal_id="goal-codex-sec-1",
+                ),
+                metadata=request_metadata,
+            )
+        )
+        assert result.status == TurnStatus.COMPLETED
+        assert result.goal_status == GoalStatus.COMPLETED
+        # In-memory request metadata must not be mutated (runtime endpoint stays intact).
+        assert request_metadata["endpoint"]["api_key"] == sentinel_key
+
+        # Inspect raw SQLite row directly: zero 'endpoint' key and zero sentinel fragments.
+        raw_conn = sqlite3.connect(db_path)
+        try:
+            row = raw_conn.execute(
+                "SELECT * FROM goals WHERE goal_id=?",
+                ("goal-codex-sec-1",),
+            ).fetchone()
+            col_names = [desc[0] for desc in raw_conn.execute("SELECT * FROM goals LIMIT 0").description]
+        finally:
+            raw_conn.close()
+        assert row is not None
+        row_map = dict(zip(col_names, row, strict=True))
+        full_row_text = json.dumps(row_map, ensure_ascii=False)
+        for forbidden in (
+            '"endpoint"',
+            sentinel_key,
+            sentinel_opaque,
+            sentinel_header_tok,
+            "opaque-top-secret-1",
+            "opaque-password-1",
+            "opaque-cookie-1",
+        ):
+            assert forbidden not in full_row_text
+
+        persisted_meta = json.loads(str(row_map["metadata_json"]))
+        assert "endpoint" not in persisted_meta
+        assert persisted_meta == {
+            "chat_id": -1009,
+            "topic_id": 7,
+            "task_id": 501,
+            "cwd": "/repo/app",
+            "model": "gpt-5.4",
+            "effort": "high",
+            "thread_id": "thr-sec-1",
+            "session_id": session.session_id,
+        }
+
+        # Error detail leaking runtime API key is also scrubbed before persisting to goals.detail.
+        raw.start_goal_error = RuntimeError(
+            f"Relay rejected {sentinel_key} and Bearer {sentinel_header_tok}"
+        )
+        failed = await engine.run_goal(
+            TurnRequest(
+                session=session,
+                prompt="Trigger error scrub",
+                workspace_key="topic:-1009:7",
+                goal=GoalSpec(
+                    objective="Trigger error scrub",
+                    goal_id="goal-codex-sec-err",
+                ),
+                metadata={"chat_id": -1009, "endpoint": {"api_key": sentinel_key}},
+            )
+        )
+        assert failed.status == TurnStatus.FAILED
+        assert failed.error is not None
+        assert sentinel_key not in failed.error
+        assert sentinel_header_tok not in failed.error
+        err_rec = goal_store.get_goal("goal-codex-sec-err")
+        assert err_rec is not None and err_rec.detail is not None
+        assert sentinel_key not in err_rec.detail
+        assert sentinel_header_tok not in err_rec.detail
+        assert err_rec.metadata == {"chat_id": -1009}
+    finally:
+        await engine.close()
+        db.close()
+
+
+
 

@@ -30,6 +30,7 @@ from ..config_defaults import (
 from ..config_files import atomic_write, claude_snapshot
 from ..credentials import clean_environment, validate_key, validate_url
 from ..storage.goals import GoalRecord, GoalStore
+from ..storage.sanitize import redact_secret_patterns, sanitize_engine_goal_metadata
 from .claude_parser import ClaudeStreamParser, opt_int, opt_str, truncate_summary
 from .protocol import (
     AttachmentRef,
@@ -226,6 +227,30 @@ class ClaudeRuntimeState:
     session_history_cache: dict[str, tuple[int, int, dict[str, Any] | None]] = field(
         default_factory=dict
     )
+
+
+def _scrub_claude_runtime_text(
+    text: str,
+    *direct_secrets: str | None,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Redact known runtime API keys and credential patterns from Claude error text."""
+    found: list[str] = []
+    for item in direct_secrets:
+        if isinstance(item, str) and len(item) >= 6 and item not in found:
+            found.append(item)
+    if metadata:
+        endpoint = metadata.get("endpoint")
+        if isinstance(endpoint, Mapping):
+            for key in ("api_key", "auth_token", "token"):
+                val = endpoint.get(key)
+                if isinstance(val, str) and len(val) >= 6 and val not in found:
+                    found.append(val)
+    cleaned = text
+    for secret in sorted(found, key=len, reverse=True):
+        if secret in cleaned:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return redact_secret_patterns(cleaned)
 
 
 def validate_effort(effort: str) -> str:
@@ -942,7 +967,7 @@ async def execute_claude_turn(
             or (proc.returncode is not None and proc.returncode != 0)
         ):
             stderr_text = error_tail.decode("utf-8", errors="replace").strip()[-1200:]
-            err_msg = (
+            raw_err_msg = (
                 parser.error_message
                 or stderr_text
                 or (
@@ -950,6 +975,12 @@ async def execute_claude_turn(
                     if proc.returncode
                     else "Claude Code exited without emitting a result event"
                 )
+            )
+            err_msg = _scrub_claude_runtime_text(
+                raw_err_msg,
+                ep_api_key,
+                state.config.endpoint_api_key,
+                metadata=request.metadata,
             )
             result = TurnResult(
                 engine_id="claude",
@@ -1154,11 +1185,17 @@ async def persist_goal_progress(
     topic_id: int | None,
     status: GoalStatus,
     detail: str | None,
+    metadata: Mapping[str, Any] | None = None,
 ) -> None:
     goal_ctx.status = status
     state.session_goals[goal_ctx.session_id] = goal_ctx
     if state.goal_store is None:
         return
+    safe_metadata = (
+        sanitize_engine_goal_metadata(metadata) or {}
+        if metadata is not None
+        else None
+    )
     await state.goal_store.aupsert_goal(
         goal_ctx.goal_id,
         goal_ctx.workspace_key,
@@ -1178,6 +1215,7 @@ async def persist_goal_progress(
         max_runtime_seconds=goal_ctx.max_runtime_seconds,
         last_turn_id=goal_ctx.last_turn_id,
         detail=detail,
+        metadata=safe_metadata,
     )
 
 
@@ -1372,6 +1410,7 @@ async def run_claude_goal(
         return result
 
     try:
+        safe_goal_metadata = sanitize_engine_goal_metadata(request.metadata)
         await persist_goal_progress(
             state,
             goal_ctx,
@@ -1379,6 +1418,7 @@ async def run_claude_goal(
             topic_id=topic_id,
             status=GoalStatus.ACTIVE,
             detail="已启动 Claude /goal 持续推进。",
+            metadata=safe_goal_metadata,
         )
         await dispatch_event(
             on_event,
@@ -1880,7 +1920,7 @@ async def list_claude_sessions(
 
 def _scrub_claude_probe_text(text: str, secret: str) -> str:
     cleaned = text.replace(secret, "[REDACTED]") if secret else text
-    return cleaned.strip()[:400]
+    return redact_secret_patterns(cleaned).strip()[:400]
 
 
 async def _run_claude_probe_once(

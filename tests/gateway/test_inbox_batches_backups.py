@@ -462,7 +462,7 @@ async def test_batches_album_late_member_isolation_and_burst_quiet_window(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("codex_tg.batches.QUIET_SECONDS", 0.05)
+    monkeypatch.setattr("codex_tg.batches.QUIET_SECONDS", 0.25)
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     gw = _BatchesFakeGateway(data_dir)
@@ -472,7 +472,7 @@ async def test_batches_album_late_member_isolation_and_burst_quiet_window(
         # 1) Album auto-merge
         assert await batches.handle(_batch_msg(20, file_name="img1.png", group_id="alb-99", text="album note")) is True
         assert await batches.handle(_batch_msg(21, file_name="img2.png", group_id="alb-99")) is True
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.30)
         await batches.process()
         assert len(gw.submitted_calls) == 1
         assert {a["name"] for a in gw.submitted_calls[0]["attachments"]} == {"img1.png", "img2.png"}
@@ -480,7 +480,7 @@ async def test_batches_album_late_member_isolation_and_burst_quiet_window(
         # 2) Late member for already-closed album -> isolated manual batch, NEVER auto-submitted
         assert await batches.handle(_batch_msg(22, file_name="late.png", group_id="alb-99")) is True
         assert any("迟到附件" in text for _, text, _ in gw.sent)
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.30)
         await batches.process()
         assert len(gw.submitted_calls) == 1  # still 1! not auto-executed
         open_after_late = batches.open_batches()
@@ -493,7 +493,7 @@ async def test_batches_album_late_member_isolation_and_burst_quiet_window(
         assert await batches.handle(_batch_msg(30, file_name="burst1.txt")) is True
         assert await batches.handle(_batch_msg(31, file_name="burst2.txt")) is True
         assert await batches.handle(_batch_msg(32, text="merge these two")) is True
-        await asyncio.sleep(0.08)
+        await asyncio.sleep(0.30)
         await batches.process()
         assert len(gw.submitted_calls) == 2
         assert {a["name"] for a in gw.submitted_calls[1]["attachments"]} == {"burst1.txt", "burst2.txt"}

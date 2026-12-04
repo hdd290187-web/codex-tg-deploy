@@ -110,29 +110,31 @@ def _acquire_posix(lock_path: Path, *, exclusive: bool) -> ActivityLock | None:
 
 
 def _acquire_windows(lock_path: Path, *, exclusive: bool) -> ActivityLock | None:
-    handle = lock_path.open("a+b")
-    try:
-        osfhandle = msvcrt.get_osfhandle(handle.fileno())
-        overlapped = _Overlapped()
-        flags = _LOCKFILE_FAIL_IMMEDIATELY | (_LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0)
-        acquired = _kernel32.LockFileEx(osfhandle, flags, 0, 1, 0, ctypes.byref(overlapped))
-        if not acquired:
-            err = ctypes.get_last_error()
-            handle.close()
-            if err in _WIN32_CONTENTION_ERRORS:
-                return None
-            raise OSError(err, f"LockFileEx failed with Win32 error {err}")
-    except BaseException:
-        if not handle.closed:
-            handle.close()
-        raise
+    if sys.platform == "win32":
+        handle = lock_path.open("a+b")
+        try:
+            osfhandle = msvcrt.get_osfhandle(handle.fileno())
+            overlapped = _Overlapped()
+            flags = _LOCKFILE_FAIL_IMMEDIATELY | (_LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0)
+            acquired = _kernel32.LockFileEx(osfhandle, flags, 0, 1, 0, ctypes.byref(overlapped))
+            if not acquired:
+                err = ctypes.get_last_error()
+                handle.close()
+                if err in _WIN32_CONTENTION_ERRORS:
+                    return None
+                raise OSError(err, f"LockFileEx failed with Win32 error {err}")
+        except BaseException:
+            if not handle.closed:
+                handle.close()
+            raise
 
-    def _unlock() -> None:
-        if not handle.closed:
-            unlock_ov = _Overlapped()
-            _kernel32.UnlockFileEx(msvcrt.get_osfhandle(handle.fileno()), 0, 1, 0, ctypes.byref(unlock_ov))
+        def _unlock() -> None:
+            if not handle.closed:
+                unlock_ov = _Overlapped()
+                _kernel32.UnlockFileEx(msvcrt.get_osfhandle(handle.fileno()), 0, 1, 0, ctypes.byref(unlock_ov))
 
-    return ActivityLock(handle, _unlock)
+        return ActivityLock(handle, _unlock)
+    raise RuntimeError("Win32 lock is only supported on Windows")  # pragma: no cover
 
 
 def _acquire_fallback(lock_path: Path, *, exclusive: bool) -> ActivityLock | None:  # pragma: no cover

@@ -39,6 +39,18 @@ _FAST_HASHER = PasswordHasher(time_cost=1, memory_cost=16384, parallelism=1)
 _CACHED_PASSWORD_HASH = _FAST_HASHER.hash(TEST_PASSWORD)
 
 
+class OsProxy:
+    """Module-local ``os`` proxy so tests never mutate global ``os.name`` or ``os.chmod``."""
+
+    def __init__(self, **overrides: Any) -> None:
+        self._overrides = overrides
+
+    def __getattr__(self, item: str) -> Any:
+        if item in self._overrides:
+            return self._overrides[item]
+        return getattr(os, item)
+
+
 @dataclass(frozen=True, slots=True)
 class KeyMaterial:
     release_private: Path

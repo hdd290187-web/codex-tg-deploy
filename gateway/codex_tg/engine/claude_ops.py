@@ -364,20 +364,42 @@ async def default_process_factory(*args: str, **kwargs: Any) -> SubprocessProtoc
 
 async def terminate_process(proc: SubprocessProtocol | None) -> None:
     """Gracefully terminate a child subprocess across POSIX and Windows."""
-    if proc is None:
+    if proc is None or proc.returncode is not None:
         return
     killpg = getattr(os, "killpg", None)
     sigkill = getattr(signal, "SIGKILL", None)
-    if os.name == "posix" and callable(killpg):
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+    if (
+        os.name == "posix"
+        and callable(killpg)
+        and isinstance(proc, asyncio.subprocess.Process)
+        and proc.pid > 0
+    ):
+        sent_pg_term = False
+        try:
             killpg(proc.pid, signal.SIGTERM)
-        with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
-        if sigkill is not None:
+            sent_pg_term = True
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        if not sent_pg_term and proc.returncode is None:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                killpg(proc.pid, sigkill)
-        with contextlib.suppress(asyncio.TimeoutError, TimeoutError, OSError):
-            await asyncio.wait_for(proc.wait(), timeout=3.0)
+                proc.terminate()
+        if proc.returncode is None:
+            with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+        if proc.returncode is None:
+            sent_pg_kill = False
+            if sigkill is not None:
+                try:
+                    killpg(proc.pid, sigkill)
+                    sent_pg_kill = True
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            if not sent_pg_kill and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    proc.kill()
+            if proc.returncode is None:
+                with contextlib.suppress(asyncio.TimeoutError, TimeoutError, OSError):
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
         return
 
     if proc.returncode is None:

@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives import serialization
 from .conftest import (
     ROOT,
     KeyMaterial,
+    OsProxy,
     StaticSandboxVerifier,
     StaticUpstreamFetcher,
     make_component_candidate,
@@ -302,8 +303,11 @@ def test_release_ensure_public_dir_sets_0755_on_posix(
     """Blocker #3: release.ensure_public_dir creates directory and enforces 0o755 on POSIX."""
     target = tmp_path / "nested" / "releases"
     chmod_calls: list[tuple[str, int]] = []
-    monkeypatch.setattr(release_tool.os, "name", "posix")
-    monkeypatch.setattr(release_tool.os, "chmod", lambda path, mode: chmod_calls.append((str(path), mode)))
+    monkeypatch.setattr(
+        release_tool,
+        "os",
+        OsProxy(name="posix", chmod=lambda path, mode: chmod_calls.append((str(path), mode))),
+    )
 
     release_tool.ensure_public_dir(target)
     assert target.is_dir()

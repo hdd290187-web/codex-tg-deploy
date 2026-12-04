@@ -1017,9 +1017,14 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
     pub_path.write_text("pub", encoding="ascii")
     paths = UpdaterPaths(
         root=tmp_path / "root",
+        release_public_key=pub_path,
+        config_public_key=tmp_path / "config.pub",
+        service_unit=tmp_path / "codex-tg.service",
+        update_unit=tmp_path / "codex-tg-update@.service",
+        updater_bin=tmp_path / "codex-tg-updater",
+        cli_wrapper=tmp_path / "local-bin" / "codex",
         codex_home=tmp_path / "codex-home",
         env_file=tmp_path / "codex-tg.env",
-        release_public_key=pub_path,
     )
     paths.codex_home.mkdir(parents=True)
     (paths.codex_home / ".env").write_text('UNRELATED="keep-me"\nCODEX_TG_API_KEY="old"\n', encoding="utf-8")

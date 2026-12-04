@@ -1924,4 +1924,67 @@ async def test_run_turn_injects_per_turn_delivery_task_id_without_mutating_share
     assert "CODEX_TG_DELIVERY_TASK_ID" not in engine.config.delivery_mcp.get("env", {})
 
 
+@pytest.mark.asyncio
+async def test_terminate_process_posix_killpg_isolation_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX terminate_process must never killpg arbitrary host PIDs for fakes and must fall back on killpg error."""
+    import os as real_os
+    import types
+
+    from codex_tg.engine import claude_ops
+
+    killpg_calls: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+        raise ProcessLookupError("no such process group")
+
+    fake_os = types.SimpleNamespace(name="posix", killpg=fake_killpg)
+    monkeypatch.setattr(claude_ops, "os", fake_os)
+    monkeypatch.setattr(claude_ops.signal, "SIGKILL", 9, raising=False)
+
+    # 1) Non-asyncio.subprocess.Process test double must bypass killpg and call proc.terminate() directly.
+    fake_proc = FakeSubprocess(pid=4242, auto_eof=False)
+    await asyncio.wait_for(claude_ops.terminate_process(fake_proc), timeout=2.0)
+    assert killpg_calls == []
+    assert fake_proc.terminated is True
+    assert real_os.name in {"nt", "posix"}
+
+    # 2) Real asyncio.subprocess.Process subclass falls back cleanly to terminate() if killpg raises ProcessLookupError.
+    class _FakeRealProcess(asyncio.subprocess.Process):
+        def __init__(self) -> None:
+            self._pid = 98765
+            self._rc: int | None = None
+            self._done = asyncio.Event()
+            self.terminated = False
+
+        @property
+        def pid(self) -> int:  # type: ignore[override]
+            return self._pid
+
+        @property
+        def returncode(self) -> int | None:  # type: ignore[override]
+            return self._rc
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._rc = -15
+            self._done.set()
+
+        def kill(self) -> None:
+            self._rc = -9
+            self._done.set()
+
+        async def wait(self) -> int:
+            await self._done.wait()
+            return self._rc if self._rc is not None else 0
+
+    real_like = _FakeRealProcess()
+    await asyncio.wait_for(claude_ops.terminate_process(real_like), timeout=2.0)
+    assert len(killpg_calls) == 1 and killpg_calls[0][0] == 98765
+    assert real_like.terminated is True
+
+
+
 

@@ -55,6 +55,7 @@ from codex_deploy.services.component_sync import (
 
 from .conftest import (
     KeyMaterial,
+    OsProxy,
     StaticSandboxVerifier,
     StaticUpstreamFetcher,
     create_fake_claude_cli,
@@ -88,12 +89,12 @@ def test_models_arch_env_and_package_resolution(
     monkeypatch.setattr(cs_models.platform, "machine", lambda: "riscv64")
     assert _host_arch() == "riscv64"
 
-    monkeypatch.setattr(cs_models.os, "name", "posix")
+    monkeypatch.setattr(cs_models, "os", OsProxy(name="posix"))
     posix_env = _isolated_subprocess_env(tmp_path / "sb-posix")
     assert posix_env["PYTHONNOUSERSITE"] == "1"
     assert "SYSTEMROOT" not in posix_env
 
-    monkeypatch.setattr(cs_models.os, "name", "nt")
+    monkeypatch.setattr(cs_models, "os", OsProxy(name="nt"))
     monkeypatch.delenv("WINDIR", raising=False)
     monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
     nt_env = _isolated_subprocess_env(tmp_path / "sb-nt")
@@ -423,7 +424,7 @@ def test_sandbox_isolated_venv_and_error_branches(
         pip_cmds.append(list(cmd))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(cs_sandbox.os, "name", "posix")
+    monkeypatch.setattr(cs_sandbox, "os", OsProxy(name="posix"))
     monkeypatch.setattr(subprocess, "run", fake_run_ok)
     py_posix = verifier_venv._prepare_codex_sandbox_python(cand.codex, tmp_path / "sb1", {})
     assert py_posix.as_posix().endswith("codex-venv/bin/python")
@@ -437,7 +438,7 @@ def test_sandbox_isolated_venv_and_error_branches(
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pip boom sk-pip-secret-99999")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(cs_sandbox.os, "name", "nt")
+    monkeypatch.setattr(cs_sandbox, "os", OsProxy(name="nt"))
     monkeypatch.setattr(subprocess, "run", fake_run_pip_fail)
     with pytest.raises(RuntimeError, match="隔离 venv 安装 Codex 失败") as exc_info:
         verifier_venv._prepare_codex_sandbox_python(cand.codex, tmp_path / "sb2", {})
@@ -534,8 +535,11 @@ def test_sandbox_isolated_venv_and_error_branches(
         assert not dl_fail.passed and "下载或校验 Claude 二进制失败" in dl_fail.detail
 
     chmod_seen: list[int] = []
-    monkeypatch.setattr(cs_sandbox.os, "name", "posix")
-    monkeypatch.setattr(cs_sandbox.os, "chmod", lambda _p, m: chmod_seen.append(m))
+    monkeypatch.setattr(
+        cs_sandbox,
+        "os",
+        OsProxy(name="posix", chmod=lambda _p, m: chmod_seen.append(m)),
+    )
     monkeypatch.setattr(
         cs_mod,
         "verify_claude_cli_binary",
@@ -585,7 +589,7 @@ def test_signing_lock_facade_and_engine_edge_paths(
         LOCK_UN=8,
         flock=lambda _fd, op: flock_ops.append(op),
     )
-    monkeypatch.setattr(cs_signing.os, "name", "posix")
+    monkeypatch.setattr(cs_signing, "os", OsProxy(name="posix"))
     monkeypatch.setattr(cs_signing.importlib, "import_module", lambda name: fake_fcntl if name == "fcntl" else None)
     with _exclusive_file_lock(tmp_path / "posix.lock"):
         pass

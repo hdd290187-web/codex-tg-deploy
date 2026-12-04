@@ -1162,7 +1162,17 @@ def test_config_init_cli_and_workflow_helpers(
     assert "CONFIG_INIT_FAILED" in capsys.readouterr().err
 
     # _workflow_helpers: default_backup_for no db, default_verify_cli_wrapper invalid, rollback errors
-    paths = UpdaterPaths(root=tmp_path / "opt2", codex_home=tmp_path / "ch2", env_file=env_dest)
+    paths = UpdaterPaths(
+        root=tmp_path / "opt2",
+        release_public_key=tmp_path / "opt2-release.pub",
+        config_public_key=tmp_path / "opt2-config.pub",
+        service_unit=tmp_path / "opt2-codex-tg.service",
+        update_unit=tmp_path / "opt2-codex-tg-update@.service",
+        updater_bin=tmp_path / "opt2-codex-tg-updater",
+        cli_wrapper=tmp_path / "opt2-local-bin" / "codex",
+        codex_home=tmp_path / "ch2",
+        env_file=env_dest,
+    )
     wf_helpers.default_backup_for(paths, "test")  # no gateway.db -> no-op
 
     bad_wrapper = tmp_path / "bad-wrapper"

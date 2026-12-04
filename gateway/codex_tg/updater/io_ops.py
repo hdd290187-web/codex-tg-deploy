@@ -310,7 +310,7 @@ def _remove_existing_link(link_path: Path) -> None:
 def switch_symlink(link_path: Path, target: Path) -> None:
     """Atomically point ``link_path`` at ``target`` (POSIX atomic symlink; Win32 fallback)."""
     link_path.parent.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
+    if sys.platform != "win32":
         temporary = link_path.with_name(f".{link_path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}")
         temporary.unlink(missing_ok=True)
         try:

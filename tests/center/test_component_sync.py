@@ -26,10 +26,14 @@ from codex_deploy.services.component_sync import (
     _ensure_public_dir,
     verify_claude_cli_binary,
 )
+from codex_deploy.services.component_sync import (
+    signing as cs_signing,
+)
 
 from .conftest import (
     ROOT,
     KeyMaterial,
+    OsProxy,
     StaticSandboxVerifier,
     StaticUpstreamFetcher,
     create_fake_claude_cli,
@@ -564,8 +568,11 @@ def test_ensure_public_dir_sets_0755_on_posix(tmp_path: Path, monkeypatch: pytes
     target = tmp_path / "public-releases" / "history"
     chmod_calls: list[tuple[str, int]] = []
 
-    monkeypatch.setattr(cs_mod.os, "name", "posix")
-    monkeypatch.setattr(cs_mod.os, "chmod", lambda path, mode: chmod_calls.append((str(path), mode)))
+    monkeypatch.setattr(
+        cs_signing,
+        "os",
+        OsProxy(name="posix", chmod=lambda path, mode: chmod_calls.append((str(path), mode))),
+    )
 
     _ensure_public_dir(target)
     assert target.is_dir()

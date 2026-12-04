@@ -581,6 +581,7 @@ def _map_thread_item(
         return mapped
 
     if isinstance(item, ContextCompactionThreadItem) and is_completed:
+        mapped.compacted_session_id = session_id
         mapped.events.append(
             CompactEvent(
                 session_id=session_id,

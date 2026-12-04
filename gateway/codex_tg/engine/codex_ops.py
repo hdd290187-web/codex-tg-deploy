@@ -8,7 +8,7 @@ import logging
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +22,8 @@ from openai_codex import ApprovalMode, CodexConfig, CodexError, Sandbox
 from openai_codex._goal import _GoalStreamClosed
 from openai_codex.generated.v2_all import (
     ContextCompactedNotification,
+    ContextCompactionThreadItem,
+    ItemCompletedNotification,
     SortDirection,
     ThreadGoalClearedNotification,
     ThreadGoalSetResponse,
@@ -60,6 +62,7 @@ from .codex_events import (
     map_goal_status,
     map_turn_status,
     parse_reasoning_effort,
+    unwrap_thread_item,
 )
 from .protocol import (
     CompactOutcome,
@@ -1330,6 +1333,9 @@ async def execute_clear_goal(
     )
 
 
+_COMPACT_POST_ITEM_GRACE_SECONDS: float = 1.0
+
+
 async def _wait_for_idle_compact(
     runtime: CodexRuntimeState,
     *,
@@ -1340,9 +1346,32 @@ async def _wait_for_idle_compact(
 ) -> CompactResult:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
+    saw_compaction_item = False
+    grace_deadline: float | None = None
+
+    def _compacted() -> CompactResult:
+        return CompactResult(
+            outcome=CompactOutcome.COMPACTED,
+            detail="Context compacted",
+            session_id=session_id,
+            usage=runtime.get_session_usage(session_id),
+            auto_compact_enabled=True,
+        )
+
     while True:
-        remaining = deadline - loop.time()
-        if remaining <= 0:
+        now = loop.time()
+        remaining = deadline - now
+        if grace_deadline is not None:
+            grace_remaining = grace_deadline - now
+            if grace_remaining <= 0:
+                return _compacted()
+            wait_timeout = min(remaining, grace_remaining)
+        else:
+            wait_timeout = remaining
+
+        if wait_timeout <= 0:
+            if saw_compaction_item:
+                return _compacted()
             return CompactResult(
                 outcome=CompactOutcome.FAILED,
                 detail=f"Context compaction timed out after {timeout:.1f}s",
@@ -1353,9 +1382,11 @@ async def _wait_for_idle_compact(
         try:
             notification = await asyncio.wait_for(
                 raw_client.next_goal_notification(goal_state),
-                timeout=remaining,
+                timeout=wait_timeout,
             )
         except (asyncio.TimeoutError, TimeoutError):
+            if saw_compaction_item:
+                return _compacted()
             return CompactResult(
                 outcome=CompactOutcome.FAILED,
                 detail=f"Context compaction timed out after {timeout:.1f}s",
@@ -1364,6 +1395,8 @@ async def _wait_for_idle_compact(
                 auto_compact_enabled=True,
             )
         except _GoalStreamClosed:
+            if saw_compaction_item:
+                return _compacted()
             return CompactResult(
                 outcome=CompactOutcome.FAILED,
                 detail="Compaction event stream closed before confirmation",
@@ -1393,13 +1426,17 @@ async def _wait_for_idle_compact(
             isinstance(payload, ContextCompactedNotification)
             and payload.thread_id == session_id
         ):
-            return CompactResult(
-                outcome=CompactOutcome.COMPACTED,
-                detail="Context compacted",
-                session_id=session_id,
-                usage=runtime.get_session_usage(session_id),
-                auto_compact_enabled=True,
-            )
+            return _compacted()
+
+        if (
+            isinstance(payload, ItemCompletedNotification)
+            and payload.thread_id == session_id
+            and isinstance(unwrap_thread_item(payload.item), ContextCompactionThreadItem)
+        ):
+            saw_compaction_item = True
+            if grace_deadline is None:
+                grace_deadline = loop.time() + max(0.0, float(_COMPACT_POST_ITEM_GRACE_SECONDS))
+            continue
 
         if (
             isinstance(payload, TurnCompletedNotification)
@@ -1426,6 +1463,8 @@ async def _wait_for_idle_compact(
                     usage=runtime.get_session_usage(session_id),
                     auto_compact_enabled=True,
                 )
+            if payload.turn.status == SdkTurnStatus.completed:
+                return _compacted()
 
 
 async def execute_compact(
@@ -1433,6 +1472,7 @@ async def execute_compact(
     *,
     raw_client: Any,
     session_id: str,
+    ensure_session: Callable[[bool], Awaitable[None]] | None = None,
 ) -> CompactResult:
     """Trigger native ``thread/compact/start`` and wait via event routing for confirmation."""
     timeout = max(0.05, float(runtime.config.compact_timeout_seconds))
@@ -1510,8 +1550,19 @@ async def execute_compact(
     goal_state: Any | None = None
     result: CompactResult | None = None
     try:
+        if ensure_session is not None:
+            await ensure_session(False)
         goal_state = raw_client.register_goal_operation(session_id)
-        await raw_client.thread_compact(session_id)
+        try:
+            await raw_client.thread_compact(session_id)
+        except CodexError as exc:
+            if ensure_session is None or "thread not found" not in str(exc).lower():
+                raise
+            _cleanup_goal_state(raw_client, goal_state)
+            goal_state = None
+            await ensure_session(True)
+            goal_state = raw_client.register_goal_operation(session_id)
+            await raw_client.thread_compact(session_id)
         result = await _wait_for_idle_compact(
             runtime,
             raw_client=raw_client,

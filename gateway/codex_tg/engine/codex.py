@@ -555,6 +555,79 @@ class CodexEngine:
         )
         return [record for record in paused if record.engine == "codex"]
 
+    async def _ensure_thread_loaded_for_compact(
+        self,
+        session_id: str,
+        *,
+        cwd: str | None = None,
+        force_resume: bool = False,
+    ) -> None:
+        """Ensure ``session_id`` is loaded in Codex app-server before ``thread/compact/start``.
+
+        Never falls back to ``create_session()`` when the rollout is missing so compacting
+        an unknown/expired thread fails honestly without creating an orphan empty session.
+        """
+        previous = self._state.sessions.get(session_id)
+        if not force_resume and previous is not None and previous.thread is not None:
+            return
+
+        client = self._require_client()
+        resolved_cwd = (
+            cwd
+            or (previous.handle.cwd if previous is not None else None)
+            or self.config.default_cwd
+        )
+        resolved_model = (
+            previous.handle.model
+            if previous is not None and previous.handle.model
+            else self.config.default_model
+        )
+        resolved_effort = (
+            previous.handle.effort
+            if previous is not None and previous.handle.effort
+            else self.config.default_effort
+        )
+        resolved_workspace_key = (
+            previous.handle.workspace_key if previous is not None else ""
+        )
+        resolved_instructions = self._resolve_developer_instructions(None)
+        model_provider = (
+            self.config.provider_id if self.config.endpoint_base_url else None
+        )
+        thread = await client.thread_resume(
+            session_id,
+            approval_mode=ApprovalMode.deny_all,
+            cwd=resolved_cwd,
+            model=resolved_model,
+            model_provider=model_provider,
+            sandbox=Sandbox.full_access,
+            developer_instructions=resolved_instructions,
+            config=self._thread_config_payload(),
+        )
+        resumed_id = str(thread.id)
+        existing = self._state.sessions.get(resumed_id) or previous
+        metadata: dict[str, Any] = {}
+        if model_provider:
+            metadata["model_provider"] = model_provider
+        handle = SessionHandle(
+            engine_id="codex",
+            session_id=resumed_id,
+            cwd=resolved_cwd,
+            workspace_key=resolved_workspace_key,
+            model=resolved_model,
+            effort=resolved_effort,
+            metadata=metadata,
+        )
+        self._state.sessions[resumed_id] = SessionState(
+            handle=handle,
+            thread=thread,
+            last_usage=existing.last_usage if existing is not None else None,
+            cumulative_usage=(
+                existing.cumulative_usage if existing is not None else None
+            ),
+            goal_id=existing.goal_id if existing is not None else None,
+        )
+
     async def compact(
         self,
         session_id: str,
@@ -562,11 +635,20 @@ class CodexEngine:
         cwd: str | None = None,
     ) -> CompactResult:
         """Trigger native ``thread/compact/start`` and wait via event routing for confirmation."""
-        _ = cwd
+        await self.flush_pending_reload()
+
+        async def _ensure_loaded(force_resume: bool) -> None:
+            await self._ensure_thread_loaded_for_compact(
+                session_id,
+                cwd=cwd,
+                force_resume=force_resume,
+            )
+
         return await execute_compact(
             self._state,
             raw_client=self._raw_client(),
             session_id=session_id,
+            ensure_session=_ensure_loaded,
         )
 
 

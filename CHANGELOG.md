@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.0.3]
+
+### Codex 0.174.0 Native `/compact` Completion & Cold-Session Resume Fixes
+- **Modern `ContextCompactionThreadItem` & `turn/completed` Recognition (`BUG-P8-01`)**:
+  - Updated `_wait_for_idle_compact()` in `gateway/codex_tg/engine/codex_ops.py` to recognize `ItemCompletedNotification` wrapping `ContextCompactionThreadItem` (with a short post-item grace window `_COMPACT_POST_ITEM_GRACE_SECONDS = 1.0` to drain trailing `turn/completed` / `thread/tokenUsage/updated` events) and `TurnCompletedNotification` with `TurnStatus.completed`, while retaining full compatibility with legacy `ContextCompactedNotification` (`thread/compacted`) and immediate `FAILED` reporting on `failed` / `interrupted` compaction turns.
+  - Updated `_map_thread_item()` in `gateway/codex_tg/engine/codex_events.py` to set `mapped.compacted_session_id = session_id` when `ContextCompactionThreadItem` completes, ensuring active-goal `/compact` waiters wake immediately on Codex 0.174.0+.
+- **Cold-Session Resume & Evicted-Thread Retry for `/compact` (`BUG-P8-02`)**:
+  - Added `CodexEngine._ensure_thread_loaded_for_compact()` in `gateway/codex_tg/engine/codex.py` and wired `flush_pending_reload()` + `ensure_session` callback into `CodexEngine.compact()` / `execute_compact()`, so persisted sessions are transparently loaded via `thread_resume` before `thread/compact/start` without extra RPCs on hot cached sessions and without creating orphan empty threads when rollouts are missing.
+  - Concurrent cold-session `/compact` requests coalesce onto a single `thread_resume` + `thread/compact/start`, and cached sessions evicted server-side retry once with `force_resume=True` on `thread not found` RPC errors.
+- **Regression Tests**: Added 6 targeted compaction regression tests in `tests/gateway/test_codex_engine.py` covering Codex 0.174.0 idle sequences, post-item grace completion, active-goal waiter wakeups, cold-session resume coalescing, missing-rollout honest failure, and evicted-thread retry.
+
 ## [3.0.2]
 
 ### ConfigSync Dual Public Key Isolation Fix

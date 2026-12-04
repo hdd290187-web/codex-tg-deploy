@@ -218,6 +218,7 @@ class FakeRawClient:
         self.register_goal_error: Exception | None = None
         self.request_error: Exception | None = None
         self.compact_error: Exception | None = None
+        self.compact_errors: list[Exception] = []
 
     def register_goal_operation(self, thread_id: str) -> FakeGoalState:
         self.events_log.append(("register_goal_operation", thread_id))
@@ -346,6 +347,8 @@ class FakeRawClient:
     async def thread_compact(self, thread_id: str) -> v2.ThreadCompactStartResponse:
         self.events_log.append(("thread_compact", thread_id))
         self.compact_calls.append(thread_id)
+        if self.compact_errors:
+            raise self.compact_errors.pop(0)
         if self.compact_error is not None:
             raise self.compact_error
         if self.compact_started_gate is not None:
@@ -372,6 +375,8 @@ class FakeCodexClient:
         self.thread_start_calls: list[dict[str, Any]] = []
         self.thread_resume_calls: list[dict[str, Any]] = []
         self.resume_errors: dict[str, Exception] = {}
+        self.resume_started_gate: asyncio.Event | None = None
+        self.resume_release_gate: asyncio.Event | None = None
         self.threads: dict[str, FakeThread] = {}
         self._turn_handles: dict[str, list[FakeTurnHandle]] = {}
         self._next_id = 1
@@ -416,6 +421,10 @@ class FakeCodexClient:
     async def thread_resume(self, thread_id: str, **kwargs: Any) -> FakeThread:
         self._client.events_log.append(("thread_resume", thread_id))
         self.thread_resume_calls.append({"thread_id": thread_id, **kwargs})
+        if self.resume_started_gate is not None:
+            self.resume_started_gate.set()
+        if self.resume_release_gate is not None:
+            await self.resume_release_gate.wait()
         err = self.resume_errors.pop(thread_id, None)
         if err is not None:
             raise err
@@ -2824,5 +2833,414 @@ async def test_apply_endpoint_defers_reload_while_turn_active_and_flushes_when_i
     assert clients[1].sdk_config.env["CODEX_TG_API_KEY"] == new_key
     assert 'model_providers.codex_tg.base_url="https://new-relay.invalid/v1"' in clients[1].sdk_config.config_overrides
     await engine.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Codex 0.174.0 Native Compaction & Cold-Session Resume Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_compact_v0174_item_completed_and_turn_completed_without_legacy_notification() -> None:
+    """Codex 0.174.0 emits ContextCompactionThreadItem + turn/completed (no legacy thread/compacted)."""
+    engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=10.0))
+    await engine.start()
+    session = await engine.create_session(cwd="/repo", workspace_key="ws:compact-0174")
+    raw = clients[0]._client
+
+    raw.compact_scripts[session.session_id] = [
+        _notif(
+            "turn/started",
+            v2.TurnStartedNotification(
+                thread_id=session.session_id,
+                turn=v2.Turn(
+                    id="cmp-turn-1", items=[], status=v2.TurnStatus.in_progress
+                ),
+            ),
+        ),
+        _notif(
+            "item/started",
+            v2.ItemStartedNotification(
+                thread_id=session.session_id,
+                turn_id="cmp-turn-1",
+                started_at_ms=1000,
+                item=v2.ThreadItem(
+                    v2.ContextCompactionThreadItem(
+                        id="cmp-item-1",
+                        type="contextCompaction",
+                        started_at_ms=1000,
+                    )
+                ),
+            ),
+        ),
+        _notif(
+            "thread/tokenUsage/updated",
+            v2.ThreadTokenUsageUpdatedNotification(
+                thread_id=session.session_id,
+                turn_id="cmp-turn-1",
+                token_usage=v2.ThreadTokenUsage(
+                    last=v2.TokenUsageBreakdown(
+                        input_tokens=3_100,
+                        output_tokens=150,
+                        cached_input_tokens=900,
+                        cache_write_input_tokens=0,
+                        reasoning_output_tokens=0,
+                        total_tokens=3_250,
+                    ),
+                    total=v2.TokenUsageBreakdown(
+                        input_tokens=80_000,
+                        output_tokens=5_000,
+                        cached_input_tokens=12_000,
+                        cache_write_input_tokens=0,
+                        reasoning_output_tokens=0,
+                        total_tokens=85_000,
+                    ),
+                    model_context_window=1_050_000,
+                ),
+            ),
+        ),
+        _notif(
+            "item/completed",
+            v2.ItemCompletedNotification(
+                thread_id=session.session_id,
+                turn_id="cmp-turn-1",
+                completed_at_ms=2500,
+                item=v2.ThreadItem(
+                    v2.ContextCompactionThreadItem(
+                        id="cmp-item-1",
+                        type="contextCompaction",
+                        started_at_ms=1000,
+                        completed_at_ms=2500,
+                    )
+                ),
+            ),
+        ),
+        _notif(
+            "turn/completed",
+            v2.TurnCompletedNotification(
+                thread_id=session.session_id,
+                turn=v2.Turn(
+                    id="cmp-turn-1", items=[], status=v2.TurnStatus.completed
+                ),
+            ),
+        ),
+    ]
+
+    t0 = time.monotonic()
+    res = await engine.compact(session.session_id)
+    elapsed = time.monotonic() - t0
+
+    assert res.outcome == CompactOutcome.COMPACTED
+    assert res.session_id == session.session_id
+    assert res.auto_compact_enabled is True
+    assert res.usage is not None
+    assert res.usage.total_tokens == 3_250
+    assert elapsed < 1.0
+    assert len(clients[0].thread_resume_calls) == 0  # Hot cached session: zero extra RPC
+    assert [name for name, _ in raw.events_log] == [
+        "register_goal_operation",
+        "thread_compact",
+        "unregister_goal_operation",
+    ]
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_v0174_item_completed_grace_period_without_turn_completed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only receiving item/completed(ContextCompactionThreadItem) resolves COMPACTED after short grace."""
+    monkeypatch.setattr(codex_ops_module, "_COMPACT_POST_ITEM_GRACE_SECONDS", 0.03)
+    engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=10.0))
+    await engine.start()
+    session = await engine.create_session(cwd="/repo", workspace_key="ws:compact-grace")
+    raw = clients[0]._client
+
+    raw.compact_scripts[session.session_id] = [
+        _notif(
+            "item/completed",
+            v2.ItemCompletedNotification(
+                thread_id=session.session_id,
+                turn_id="cmp-turn-grace",
+                completed_at_ms=1500,
+                item=v2.ThreadItem(
+                    v2.ContextCompactionThreadItem(
+                        id="cmp-item-grace",
+                        type="contextCompaction",
+                        started_at_ms=1000,
+                        completed_at_ms=1500,
+                    )
+                ),
+            ),
+        ),
+    ]
+
+    t0 = time.monotonic()
+    res = await engine.compact(session.session_id)
+    elapsed = time.monotonic() - t0
+
+    assert res.outcome == CompactOutcome.COMPACTED
+    assert res.session_id == session.session_id
+    assert elapsed < 1.0
+    assert session.session_id not in raw.goal_active_states
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_during_active_goal_wakes_on_context_compaction_thread_item() -> None:
+    """Active Goal waiter wakes immediately on ItemCompletedNotification(ContextCompactionThreadItem)."""
+    engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=120.0))
+    await engine.start()
+    session = await engine.create_session(cwd="/repo", workspace_key="ws:goal-compact-item")
+    raw = clients[0]._client
+
+    raw.goal_started_gate = asyncio.Event()
+    raw.goal_release_gate = asyncio.Event()
+    raw.goal_scripts[session.session_id] = [
+        _notif(
+            "turn/started",
+            v2.TurnStartedNotification(
+                thread_id=session.session_id,
+                turn=v2.Turn(
+                    id="goal-cmp-item-t1", items=[], status=v2.TurnStatus.in_progress
+                ),
+            ),
+        ),
+    ]
+    raw.compact_scripts[session.session_id] = [
+        _notif(
+            "item/completed",
+            v2.ItemCompletedNotification(
+                thread_id=session.session_id,
+                turn_id="goal-cmp-item-t1",
+                completed_at_ms=2800,
+                item=v2.ThreadItem(
+                    v2.ContextCompactionThreadItem(
+                        id="cmp-goal-item-1",
+                        type="contextCompaction",
+                        started_at_ms=2000,
+                        completed_at_ms=2800,
+                    )
+                ),
+            ),
+        ),
+        _notif(
+            "thread/goal/updated",
+            v2.ThreadGoalUpdatedNotification(
+                thread_id=session.session_id,
+                turn_id="goal-cmp-item-t1",
+                goal=v2.ThreadGoal(
+                    created_at=100,
+                    objective="Goal with 0.174 compact item",
+                    status=v2.ThreadGoalStatus.complete,
+                    thread_id=session.session_id,
+                    time_used_seconds=4,
+                    token_budget=None,
+                    tokens_used=1_500,
+                    updated_at=104,
+                ),
+            ),
+        ),
+        _notif(
+            "turn/completed",
+            v2.TurnCompletedNotification(
+                thread_id=session.session_id,
+                turn=v2.Turn(
+                    id="goal-cmp-item-t1", items=[], status=v2.TurnStatus.completed
+                ),
+            ),
+        ),
+    ]
+
+    goal_events: list[AgentEvent] = []
+    goal_task = asyncio.create_task(
+        engine.run_goal(
+            TurnRequest(
+                session=session,
+                prompt="Goal with 0.174 compact item",
+                workspace_key="ws:goal-compact-item",
+                goal=GoalSpec(objective="Goal with 0.174 compact item"),
+            ),
+            on_event=goal_events.append,
+        )
+    )
+    await raw.goal_started_gate.wait()
+
+    t0 = time.monotonic()
+    compact_task = asyncio.create_task(engine.compact(session.session_id))
+    await asyncio.sleep(0.02)
+    raw.goal_release_gate.set()
+
+    compact_res, goal_res = await asyncio.gather(compact_task, goal_task)
+    elapsed = time.monotonic() - t0
+
+    assert compact_res.outcome == CompactOutcome.COMPACTED
+    assert goal_res.goal_status == GoalStatus.COMPLETED
+    assert elapsed < 2.0
+    assert any(
+        isinstance(e, CompactEvent) and e.outcome == CompactOutcome.COMPACTED
+        for e in goal_events
+    )
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_cold_session_resumes_first_and_coalesces_concurrent_calls(
+    tmp_path: Path,
+) -> None:
+    """Cold/uncached session resumes before compacting, and concurrent calls share one resume + compact."""
+    prompt_store = PromptStore(tmp_path / "pre-instructions.txt")
+    prompt_store.save("Keep answers concise.")
+    engine, clients = _make_engine(
+        CodexEngineConfig(
+            default_model="gpt-5.6-sol",
+            plan_reasoning_effort="max",
+            endpoint_base_url="https://relay.example.com/v1",
+            endpoint_api_key="sk-test-" + "a" * 24,
+            prompt_store=prompt_store,
+            prompt_enabled=True,
+            compact_timeout_seconds=5.0,
+        )
+    )
+    await engine.start()
+    client = clients[0]
+    raw = client._client
+    cold_sid = "thread-cold-after-restart"
+
+    client.resume_started_gate = asyncio.Event()
+    client.resume_release_gate = asyncio.Event()
+    raw.compact_scripts[cold_sid] = [
+        _notif(
+            "item/completed",
+            v2.ItemCompletedNotification(
+                thread_id=cold_sid,
+                turn_id="cold-cmp-t1",
+                completed_at_ms=3000,
+                item=v2.ThreadItem(
+                    v2.ContextCompactionThreadItem(
+                        id="cold-cmp-1", type="contextCompaction"
+                    )
+                ),
+            ),
+        ),
+        _notif(
+            "turn/completed",
+            v2.TurnCompletedNotification(
+                thread_id=cold_sid,
+                turn=v2.Turn(
+                    id="cold-cmp-t1", items=[], status=v2.TurnStatus.completed
+                ),
+            ),
+        ),
+    ]
+
+    t1 = asyncio.create_task(engine.compact(cold_sid, cwd="/workspace/proj-a"))
+    await asyncio.wait_for(client.resume_started_gate.wait(), timeout=2.0)
+    t2 = asyncio.create_task(engine.compact(cold_sid, cwd="/workspace/proj-a"))
+    await asyncio.sleep(0.02)
+    client.resume_release_gate.set()
+
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1.outcome == CompactOutcome.COMPACTED
+    assert r2.outcome == CompactOutcome.COMPACTED
+    assert len(client.thread_resume_calls) == 1
+    assert len(client.thread_start_calls) == 0
+    resume_call = client.thread_resume_calls[0]
+    assert resume_call["thread_id"] == cold_sid
+    assert resume_call["cwd"] == "/workspace/proj-a"
+    assert resume_call["approval_mode"] == ApprovalMode.deny_all
+    assert resume_call["sandbox"] == Sandbox.full_access
+    assert resume_call["model"] == "gpt-5.6-sol"
+    assert resume_call["model_provider"] == "codex_tg"
+    assert resume_call["developer_instructions"] == "Keep answers concise."
+    assert resume_call["config"] == {"plan_mode_reasoning_effort": "max"}
+    assert raw.compact_calls == [cold_sid]
+    assert [name for name, _ in raw.events_log] == [
+        "thread_resume",
+        "register_goal_operation",
+        "thread_compact",
+        "unregister_goal_operation",
+    ]
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_cold_session_missing_rollout_fails_without_creating_orphan_thread() -> None:
+    """Missing rollout during cold compact must fail honestly and never call thread_start."""
+    engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=5.0))
+    await engine.start()
+    client = clients[0]
+    raw = client._client
+    missing_sid = "thread-rollout-missing"
+    client.resume_errors[missing_sid] = InvalidRequestError(
+        -32600, f"no rollout found for thread id {missing_sid}"
+    )
+
+    res = await engine.compact(missing_sid, cwd="/workspace/proj-missing")
+    assert res.outcome == CompactOutcome.FAILED
+    assert "no rollout found" in res.detail.lower()
+    assert len(client.thread_resume_calls) == 1
+    assert len(client.thread_start_calls) == 0
+    assert raw.compact_calls == []
+    assert raw.registered_states == []
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_compact_cached_session_retries_once_with_force_resume_on_thread_not_found() -> None:
+    """Cached session evicted by app-server retries once with force_resume on 'thread not found'."""
+    engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=5.0))
+    await engine.start()
+    session = await engine.create_session(cwd="/workspace/proj-evicted", workspace_key="ws:evicted")
+    client = clients[0]
+    raw = client._client
+
+    # First thread_compact fails with 'thread not found'; retry after force_resume succeeds.
+    raw.compact_errors.append(
+        InvalidRequestError(-32600, f"thread not found: {session.session_id}")
+    )
+    raw.compact_scripts[session.session_id] = [
+        _notif(
+            "item/completed",
+            v2.ItemCompletedNotification(
+                thread_id=session.session_id,
+                turn_id="evicted-cmp-t1",
+                completed_at_ms=4000,
+                item=v2.ThreadItem(
+                    v2.ContextCompactionThreadItem(
+                        id="evicted-cmp-1", type="contextCompaction"
+                    )
+                ),
+            ),
+        ),
+        _notif(
+            "turn/completed",
+            v2.TurnCompletedNotification(
+                thread_id=session.session_id,
+                turn=v2.Turn(
+                    id="evicted-cmp-t1", items=[], status=v2.TurnStatus.completed
+                ),
+            ),
+        ),
+    ]
+
+    res = await engine.compact(session.session_id)
+    assert res.outcome == CompactOutcome.COMPACTED
+    assert len(client.thread_resume_calls) == 1
+    assert client.thread_resume_calls[0]["thread_id"] == session.session_id
+    assert client.thread_resume_calls[0]["cwd"] == "/workspace/proj-evicted"
+    assert raw.compact_calls == [session.session_id, session.session_id]
+    assert [name for name, _ in raw.events_log] == [
+        "register_goal_operation",
+        "thread_compact",
+        "unregister_goal_operation",
+        "thread_resume",
+        "register_goal_operation",
+        "thread_compact",
+        "unregister_goal_operation",
+    ]
+    assert session.session_id not in raw.goal_active_states
+    await engine.close()
+
 
 

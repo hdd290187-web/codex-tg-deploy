@@ -49,7 +49,7 @@ jobs:
         run: |
           .venv/bin/mypy --platform linux gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
           .venv/bin/mypy --platform linux --python-version 3.10 gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
-          .venv/bin/mypy --platform win32 gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/ deployment-center/codex_deploy/ release-tools/
+          .venv/bin/mypy --platform win32 gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
       - name: Bytecode compile check
         run: .venv/bin/python -m compileall -q gateway/ deployment-center/ release-tools/ scripts/
       - name: Shell syntax and ShellCheck

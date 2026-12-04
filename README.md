@@ -1,4 +1,4 @@
-# Codex TG Deployment Center & Gateway (v3.0.4)
+# Codex TG Deployment Center & Gateway (v3.1.0)
 
 面向**纯海外自有 Linux VPS（零代理直连）**的轻量一次性部署与签名发布中心 + 双引擎（**Codex** & **Claude Code**）Telegram 总指挥网关。
 
@@ -14,13 +14,14 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 │                                                                            │
 │  [Nginx]                                                                   │
 │   ├─ /codex-deploy/releases/*   ── alias + sendfile 静态直出（不经 Python）  │
-│   │    ├─ latest.json(.sig) & codex-tg-3.0.4.tar.gz (~100-250 KB 源码包)    │
+│   │    ├─ latest.json(.sig) & codex-tg-3.1.0.tar.gz (~100-250 KB 源码包)    │
 │   │    └─ components.json(.sig) & history/components-*.json(.sig)          │
 │   └─ /codex-deploy/*            ── 反代至 127.0.0.1:8787                    │
 │        └─ codex-deploy.service (非特权 User=codex-deploy，隔离 release 私钥) │
-│             ├─ Web 登录 (Argon2id) + Telegram 一次性 /start 挑战绑定         │
+│             ├─ Linear/Vercel 极简亮色控制台 + Argon2id 登录 + Telegram 绑定 │
+│             ├─ 中转站连通测试/拉取模型 (/api/provider/models) + 成对凭据校验│
 │             ├─ 一次性安装凭据 (AES-256-GCM，即领即毁)                         │
-│             ├─ 配置模板管理 + Ed25519 原子签名缓存 (/config-templates/*)      │
+│             ├─ 一体化模板工作台 + 独立递增 manifest_version Ed25519 签名缓存│
 │             └─ 组件状态看板 → 写 data/component-sync.trigger                 │
 │                                      │ (systemd .path + 每日 .timer 触发)    │
 │                                      ▼                                     │
@@ -66,8 +67,8 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 | 官方基线版本 | `openai-codex==0.174.0` + `openai-codex-cli-bin==0.174.0`（PyPI 官方源 + SHA-256 校验） | `stable 2.1.332`（Anthropic GCS 官方通道 + SHA-256 校验） |
 | 传输与协议 | `wire_api = "responses"`，默认走稳定 HTTP SSE（中转站确认支持时可按需启用 `supports_websockets = true`） | 双向 `stream-json`，开启 `--autocompact` 与 `--forward-subagent-text` |
 | 全权执行基线 | `approval_policy = "never"`、`sandbox_mode = "danger-full-access"`、`web_search = "live"` | `permissions.defaultMode = "bypassPermissions"` + `--dangerously-skip-permissions` |
-| 默认模型与 Effort | `gpt-6.2-sol` · `high`（支持 `none/minimal/low/medium/high/xhigh/max/ultra` 及独立 Plan Effort） | `sonnet` · `high`（支持 5 档：`low/medium/high/xhigh/max`） |
-| 生态与特性开关 | `[features]` 启用 `memories`、`multi_agent_v2`；`[agents]` `max_threads = 6` | `--setting-sources` 完整加载用户与项目级 `CLAUDE.md`、`AGENTS.md`、Skills、Plugins、Hooks；`autoCompactEnabled` / `autoMemoryEnabled` / `fileCheckpointingEnabled` / `showThinkingSummaries` |
+| 默认模型与 Effort | `gpt-6.2-sol` · `high` / `medium` Verbosity（支持 8 档：`none/minimal/low/medium/high/xhigh/max/ultra` 及独立 Plan Effort） | `sonnet` · `high`（支持 5 档：`low/medium/high/xhigh/max`，放通 `opus[1m]`/`sonnet[1m]` 等方括号模型名） |
+| 生态与特性开关 | `[features]` 精简至非默认必要项（`memories`、`multi_agent_v2`）；`[agents]` `max_threads = 6`，白名单支持 `0.174.0` `default_subagent_model`/`default_subagent_reasoning_effort`/`interrupt_message` | `--setting-sources` 完整加载用户与项目级 `CLAUDE.md`、`AGENTS.md`、Skills、Plugins、Hooks；移除空 `modelSettings`/`mcpServers`，开启 `autoCompactEnabled` / `autoMemoryEnabled` / `fileCheckpointingEnabled` / `showThinkingSummaries` |
 | 上下文管理 | 上下文窗口与自动压缩阈值默认由 Codex Runtime 按所选模型自适应（可按需手动覆写），支持 `/compact` 原生压缩 | 自动压缩开启，`/compact` 诚实汇报 `--autocompact` 状态与实时 Token 占用 |
 
 ---
@@ -148,10 +149,14 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
    - 任一项失败：置为 `BLOCKED` 并展示脱敏告警明细，**线上稳定基线丝毫不动**；
    - **一键回退**：Web 端触发回退任务后，特权 Worker 校验归档路径防越界、数据库记录 SHA-256、Ed25519 签名及 `release_id` 一致性，全部通过才原子切换回目标历史快照。
 
-### 6.2 Nginx 静态直出与模板原子签名缓存
+### 6.2 v3.1 极简亮色工作台、中转站模型拉取与模板签名缓存
 
+- **Linear / Vercel 极简亮色控制台**：
+  - **双栏部署工作台（`/`）**：Step 1 Telegram Bot 绑定置顶（含一键深链 `start_url`、复制与刷新自动恢复已绑态）；Codex / Claude / 前置指令采用可折叠卡片，自动通过 `GET /codex-deploy/api/config/defaults` 预填当前有效权威模板参数，留空即继承模板（`updater/config_init.py` 同步尊重模板继承）。
+  - **成对凭据校验与实时模型拉取**：`deploy_service.py` 强制 Codex/Claude 的 Base URL 与 API Key 成对配置；新增 `POST /codex-deploy/api/provider/models`（CSRF 保护 + HTTPS/SSRF 拦截 + 自动密钥脱敏），支持在部署前一键测试中转站连通性并实时拉取可用模型列表。
+  - **一体化配置模板工作台（`/config`）**：原生带行号与语法高亮的代码编辑器（支持 Tab 缩进、脏状态指示、版本备注 `note`、格式化、载入历史/归档模板与一键恢复 `v3.1` 官方默认）、真实 **LCS 最小化 Diff** 对比、显式标注 Gateway 托管字段及顶部悬浮 Toast 反馈。
 - **Nginx 静态直出**：[nginx-location.conf](deployment-center/nginx-location.conf) 将 `/codex-deploy/releases/` 直接映射到 `/opt/codex-deploy/releases/`（`alias` + `sendfile on` + `autoindex off` + 禁止点文件），大并发下载不占用 Python 进程。
-- **模板原子签名缓存**：配置模板保存/回滚时由 `TemplateService` 原子写入缓存清单与 Ed25519 签名，直接对外提供 `/codex-deploy/config-templates/latest.json` 与 `.sig`。
+- **独立 `manifest_version` 原子签名缓存与无损迁移 `004`**：配置模板保存/回滚或启动升级时，由 `TemplateService` 原子写入缓存清单与 Ed25519 签名（`/codex-deploy/config-templates/latest.json`、`.sig`、`latest.envelope.json`），采用 `center_meta` 维护独立单调递增 `manifest_version`；SQLite 迁移 `004` 自动无损升级未自定义的旧 `v3.0.x` 默认模板至 `v3.1.0`，完整保留历史记录与用户自定义模板。
 
 ### 6.3 首次部署 Deployment Center
 
@@ -165,7 +170,7 @@ CODEX_DEPLOY_BOOTSTRAP_PASSWORD='<strong-passphrase>' \
     --public-base-url https://<your-domain>/codex-deploy
 
 # 3. 打包并签名轻量 Gateway Release（~100-250 KB）
-.venv/bin/python release-tools/release.py release --version 3.0.4
+.venv/bin/python release-tools/release.py release --version 3.1.0
 
 # 4. 沙箱自检并签发初始 components.json(.sig)
 .venv/bin/python release-tools/component_sync_cli.py bootstrap

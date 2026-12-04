@@ -345,3 +345,37 @@ flowchart TB
 1. **线上零误伤**：阶段 1–6 全程不得修改 `23.95.30.178:/opt/codex-deploy` 或线上 Nginx/DB；远程 Docker 测试仅在独立临时目录执行并及时清理；阶段 7 切流前必须完成全量冷备并验证备份完整性。
 2. **安全与脱敏红线**：全仓库强制 `secret_scan.py`，严禁私钥、API Key、Bot Token、数据库入库；所有安装与升级必须强校验 Ed25519 签名与官方 SHA-256；文件交付 MCP 拦截规则（路径穿越、符号链接/硬链接、系统凭据路径、疑似密钥、敏感 ZIP）不得削弱。
 3. **独立验收机制**：每个阶段均遵循「阶段管理拆活 → 执行者实现 → 独立审查者审验 → 总指挥派独立验收代理复核 → 更新 `docs/progress.md`」闭环，不跳过测试、不留 TODO、不写占位代码。
+
+
+---
+
+## 七、`v3.1.0` 迭代计划：默认模型/配置模板逻辑重构与 Linear/Vercel 极简亮色 UI 升级
+
+> **已由用户确认**：全部三板块优化全量落地并发布 `v3.1.0` 上线 `23.95.30.178`；视觉风格为**极简亮色（Linear / Vercel 工作台）**；默认模型为 **Codex `gpt-6.2-sol`（`Effort=high` / `Verbosity=medium`，移除 1.05M/850k 写死窗口）** 与 **Claude `sonnet`（`Effort=high`）**。
+
+### 阶段 9（`v3.1.0-P1`）：单源默认模型、配置模板精简、校验修复与后端 API 增强
+- **依赖**：阶段 8
+- **交付物**：
+  1. 单源默认配置收口（`gateway/codex_tg/config_defaults.py`）：全仓清除分散硬编码 `gpt-5.6-sol`，默认切 `gpt-6.2-sol`（`Effort=high`、`Verbosity=medium`），基线文案更新为 `0.174.0`；移除默认模板写死的 `model_context_window = 1050000` 与 `model_auto_compact_token_limit = 850000`（改由 Codex Runtime 按模型自适应，校验器支持可选正整数覆盖）；补全 Codex `0.174.0` `[agents]` 合法字段（`default_subagent_model`/`default_subagent_reasoning_effort`/`interrupt_message`）与 8 档 Effort（含 `none`/`ultra`）；精简多余模板噪声（移除未开 WS 时的 `websocket_connect_timeout_ms`、占位 `base_url` 与已默认开启的冗余 `[features]` 项）；
+  2. Claude 默认维持 `sonnet`（`Effort=high`），移除空 `modelSettings`/`mcpServers`，模型名正则放通 `[...]`（支持 `opus[1m]`/`sonnet[1m]`）；
+  3. 解决首页与 `/config` 模板冲突：Center 提供当前有效模板默认参数供首页预填，支持留空继承模板；`updater/config_init.py` 尊重未显式覆盖项继承权威模板；
+  4. `deploy_service.py` 强制 Codex/Claude Base URL 与 API Key 成对校验；新增中转站连通测试与实时模型拉取端点 `POST /codex-deploy/api/provider/models`（带 HTTPS/SSRF 保护与脱敏）；
+  5. `deploy.db` 显式迁移 `004`：无损升级未自定义的旧默认模板至 `v3.1.0`（保留旧历史与用户自定义模板），并将模板 `manifest` 版本改为独立单调递增（不再用 `codex+claude` 相加）。
+- **可客观验证的验收标准**：全仓生产代码零 `gpt-5.6-sol` 硬编码；`pytest --ignore=tests/e2e_web --cov --cov-fail-under=80` 全绿（覆盖新默认模型、移除 1.05M 写死、8 档 Effort、`opus[1m]` 正则、`[agents]` 新字段、成对凭据校验、中转站模型拉取、模板默认继承与 DB 迁移 `004`）；`ruff`/`mypy`(Py3.12 & Py3.10)/`compileall`/`secret_scan` 零报错。
+
+### 阶段 10（`v3.1.0-P2`）：Deployment Center 极简亮色 UI 全面重设计与交互升级
+- **依赖**：阶段 9
+- **交付物**：
+  1. **极简亮色视觉系统（`app.css`）**：纯净白底 + 柔和浅灰画布 + 石墨黑 `#0F172A` / 靛蓝 `#4F46E5` 主交互色（翠绿仅保留给成功/验签语义）、Primary/Secondary/Ghost 三级按钮、精致边框与字阶；登录页（`login.html`/`login.js`）修复顶边圆角裁切与 48px 空占位、增加密码显隐切换与柔和氛围背景；
+  2. **首页双栏部署工作台（`index.html`/`app.js`）**：顶栏导航 + 紧凑版本状态；左主表单（舒适 ~720px 列宽，**Step 1 Telegram Bot 绑定置顶**，含 `start_url` 一键打开深链 + 复制 + 刷新自动恢复已绑态；Codex/Claude/前置指令改为可折叠可选卡片，预填权威模板默认值 + 模型预设 + 「测试连接并拉取模型」 + 成对校验 + 自定义拖拽文件上传；生成命令区带缺失提示与「开始新部署」重置）+ 右侧紧凑边栏（组件自动追新摘要卡禁用无效回退 + 最近部署流，移动端卡片化零裁切）；全站 100% 统一精致中文与状态映射；
+  3. **一体化配置模板工作台（`config.html`/`config.js`）**：去除死黑横幅，极简亮色双引擎编辑工作台 + 显式标注「Gateway 托管字段」；纯原生带行号与轻量语法高亮代码编辑器（Tab 缩进、脏状态指示、备注 `note` 输入、格式化、载入历史含归档模板、一键恢复 v3.1 官方默认）；真正 **LCS 最小化 Diff**（无差异不占屏）；顶部悬浮 Toast；
+  4. 升级 `tests/e2e_web/test_playwright_smoke.py` 并生成桌面（1440×900）+ 移动（390×844）实测截图，由独立审查者亲自审看确认达到高质感设计标准。
+- **可客观验证的验收标准**：Playwright 冒烟全绿（双视口零横向溢出、零 console/HTTP 错误、双标签 CSRF 零 403、全交互链路通过）；独立审查者实看全部 5 张截图确认视觉质感和布局无缺陷；全量 `pytest`（覆盖率 ≥ 80%）/`ruff`/`mypy`/`secret_scan` 全绿。
+
+### 阶段 11（`v3.1.0-P3`）：发版 `v3.1.0`、CI 全绿、`23.95.30.178` 切流上线与实机复验
+- **依赖**：阶段 10
+- **交付物**：
+  - `VERSION` / `pyproject.toml` / `CHANGELOG.md` / `README.md` 升级至 `3.1.0`，推送 `main`/`v3.0`/Tag `v3.1.0` 并确认 GitHub Actions CI **7/7 Job 绿灯**；
+  - 冷备 `v3.0.4` 线上 `deploy.db` 后在 `23.95.30.178:/opt/codex-deploy` 拉取 `v3.1.0`、执行迁移 `004`、签发 `codex-tg-3.1.0.tar.gz` + `latest.json(.sig)` 并重启 `codex-deploy.service`；
+  - 线上实测核验 `https://gpt.cevyo.com/codex-deploy/` 新 UI 渲染、`/config-templates/latest.json(.sig)`（默认 `gpt-6.2-sol` 无 1.05M 写死且验签通过）与 `/releases/latest.json(.sig)`（`3.1.0` 静态直出）。
+- **可客观验证的验收标准**：GitHub Actions `v3.1.0` CI 7/7 绿灯；线上 `gpt.cevyo.com/codex-deploy/` 新 UI 实看无异常、公网签名资产验签全绿、`codex-deploy.service` & `component-sync.{timer,path}` 全 `active` 零报错。

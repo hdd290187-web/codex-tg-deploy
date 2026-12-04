@@ -2,6 +2,44 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.1.0]
+
+### Single-Source Model Defaults & Authoritative Config Template Cleanup
+- **Codex `gpt-6.2-sol` Default & Adaptive Context Window (`Codex 0.174.0` Baseline)**:
+  - Consolidated all production defaults onto `gateway/codex_tg/config_defaults.py` with `DEFAULT_CODEX_MODEL = "gpt-6.2-sol"`, `DEFAULT_CODEX_EFFORT = "high"`, and `DEFAULT_CODEX_VERBOSITY = "medium"`, eliminating scattered legacy `gpt-5.6-sol` hardcodes across Gateway, Deployment Center, and tests, and updating baseline comments/metadata to `openai-codex 0.174.0`.
+  - Removed hardcoded `model_context_window = 1050000` and `model_auto_compact_token_limit = 850000` from the default Codex `config.toml` template so Codex Runtime adapts context limits per model automatically, while keeping optional positive-integer overrides validated by `validate_codex_config`.
+  - Stripped redundant template noise: omitted `websocket_connect_timeout_ms` when `supports_websockets` is not enabled, removed placeholder `base_url` entries from the public template, and trimmed already-default-on `[features]` flags.
+- **8-Level Effort, Codex `0.174.0` `[agents]` Allowlist & Clean Claude Defaults**:
+  - Expanded Codex effort validation and selectors to all 8 supported levels (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`).
+  - Extended the Codex `0.174.0` `[agents]` schema allowlist with `default_subagent_model`, `default_subagent_reasoning_effort`, and `interrupt_message`.
+  - Kept Claude defaults clean at `sonnet` / `high`, removed empty `modelSettings` and `mcpServers` blocks from the default Claude `settings.json` template, and broadened the Claude model name pattern to accept bracketed identifiers such as `opus[1m]` and `sonnet[1m]`.
+
+### Template Default Inheritance, Paired Credential Validation & Provider Model Discovery API
+- **Unified Homepage ↔ `/config` Template Inheritance**:
+  - Added `GET /codex-deploy/api/config/defaults` so the deployment form pre-fills from the active authoritative Codex/Claude templates and supports leaving fields unset to inherit template values cleanly.
+  - Updated `gateway/codex_tg/updater/config_init.py` to respect omitted overrides and inherit authoritative template settings instead of clobbering them with hardcoded form fallbacks.
+- **Strict Paired Credential Validation**:
+  - Enforced paired Base URL + API Key validation for both Codex and Claude relay credentials in `deployment-center/codex_deploy/services/deploy_service.py`, preventing half-configured deployments.
+- **Live Relay Connectivity Test & Model Discovery (`POST /codex-deploy/api/provider/models`)**:
+  - Added `deployment-center/codex_deploy/services/provider_service.py` and `POST /codex-deploy/api/provider/models` (CSRF-protected) to verify relay reachability and fetch live model lists for Codex/Claude providers, hardened with strict HTTPS enforcement, DNS/IP SSRF blocking (loopback, private, link-local, metadata ranges), and automatic API key redaction in errors/logs.
+
+### Deployment Center Database Migration `004` & Independent `manifest_version`
+- **Lossless Migration `004` (`004_v310_defaults_and_manifest_counter`)**:
+  - Added explicit SQLite migration `004` in `deployment-center/codex_deploy/db.py` creating `center_meta` and automatically upgrading unmodified legacy `v3.0.x` default Codex/Claude templates (matched via canonical SHA-256 fingerprints) to `v3.1.0` while preserving full revision history, legacy archives, and user-customized templates untouched.
+- **Independent Monotonic `manifest_version`**:
+  - Decoupled signed template snapshot `manifest_version` from `codex_version + claude_version` summation, tracking it via a dedicated monotonic counter in `center_meta` across edits, rollbacks, and migrations.
+
+### Linear / Vercel Minimal Light UI Redesign & Workbench Upgrades
+- **Minimal Light Visual System (`app.css`, `login.html`, `login.js`)**:
+  - Rebuilt the Deployment Center styling around a crisp Linear/Vercel light palette (pure white cards on subtle neutral canvas, `#0F172A` graphite / `#4F46E5` indigo primary accents, emerald reserved for verified/success states, 3-tier Primary/Secondary/Ghost buttons, refined borders and typography).
+  - Polished the login page (`login.html`/`login.js`) with fixed top border-radius clipping, removed dead placeholder space, added password visibility toggle, and subtle atmospheric backdrop.
+- **Two-Column Deployment Workbench (`index.html`, `app.js`)**:
+  - Redesigned the homepage with a compact top navigation & version status bar, comfortable ~720 px primary form column placing **Step 1 Telegram Bot Binding** at the top (one-click `start_url` deep link, copy action, and auto-restored bound state across reloads), collapsible optional Codex/Claude/custom-prompt cards pre-filled with template defaults, model presets, live "Test Connection & Fetch Models", paired credential validation, drag-and-drop prompt file upload, missing-field hints on command generation, and a "Start New Deployment" reset flow alongside a compact right sidebar (component auto-sync status with disabled invalid rollbacks + recent deployments stream, responsive card layout on mobile).
+- **Unified Configuration Template Workbench (`config.html`, `config.js`)**:
+  - Replaced the dark banner with a clean dual-engine light editor workbench highlighting Gateway-managed fields, featuring a native line-numbered syntax-highlighted code editor (Tab indentation, dirty indicator, revision `note` input, formatter, history & legacy archive loader, one-click restore to official `v3.1` defaults), a true **LCS minimal diff** viewer (hidden when identical), and floating top toast notifications.
+- **Desktop & Mobile Browser Verification**:
+  - Expanded `tests/e2e_web/test_playwright_smoke.py` to cover the redesigned login, deployment, and config flows across desktop (`1440×900`) and mobile (`390×844`) viewports with zero horizontal overflow, console errors, or CSRF 403s.
+
 ## [3.0.4]
 
 ### Security Hardening — Goal Persistence Secret Redaction (`SEC-P8-01`)

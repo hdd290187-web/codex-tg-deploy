@@ -5,12 +5,18 @@ import asyncio
 import contextlib
 import json
 import logging
+import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - Python 3.10 compatibility (Ubuntu 22.04)
+    import tomli as tomllib
 
 from openai_codex import ApprovalMode, CodexConfig, CodexError, Sandbox
 from openai_codex._goal import _GoalStreamClosed
@@ -282,13 +288,77 @@ class CodexRuntimeState:
         return resolved_goal_id
 
 
-def _is_forbidden_websocket_override(override: str) -> bool:
-    compact = "".join(override.lower().split())
-    return "supports_websockets=false" in compact
+def _extract_provider_ws_from_override(override: str, provider_id: str) -> bool | None:
+    """Parse one Codex ``-c`` override for ``model_providers.<provider_id>.supports_websockets``."""
+    stripped = override.strip()
+    if not stripped:
+        return None
+    try:
+        parsed: object = tomllib.loads(stripped)
+    except (tomllib.TOMLDecodeError, UnicodeError):
+        key_part, sep, val_part = stripped.partition("=")
+        if not sep:
+            return None
+        normalized_key = "".join(key_part.split()).replace('"', "").replace("'", "")
+        if normalized_key != f"model_providers.{provider_id}.supports_websockets":
+            return None
+        lowered_val = val_part.strip().lower()
+        if lowered_val == "true":
+            return True
+        if lowered_val == "false":
+            return False
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+    providers = parsed.get("model_providers")
+    if not isinstance(providers, dict):
+        return None
+    provider_cfg = providers.get(provider_id)
+    if not isinstance(provider_cfg, dict):
+        return None
+    ws_val = provider_cfg.get("supports_websockets")
+    return ws_val if isinstance(ws_val, bool) else None
+
+
+def _resolve_websockets_enabled(config: CodexEngineConfig) -> bool:
+    """Resolve effective ``supports_websockets`` for ``config.provider_id`` (True only when explicit)."""
+    provider_id = config.provider_id.strip() or DEFAULT_CODEX_PROVIDER_ID
+
+    override_setting: bool | None = None
+    for extra in config.extra_config_overrides:
+        candidate = _extract_provider_ws_from_override(extra, provider_id)
+        if candidate is not None:
+            override_setting = candidate
+    if override_setting is not None:
+        return override_setting
+
+    if config.codex_home is None:
+        return False
+    config_path = config.codex_home / "config.toml"
+    if not config_path.is_file():
+        return False
+    try:
+        parsed: object = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, tomllib.TOMLDecodeError, UnicodeError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    providers = parsed.get("model_providers")
+    if not isinstance(providers, dict):
+        return False
+    provider_cfg = providers.get(provider_id)
+    if provider_cfg is None and not config.endpoint_base_url:
+        doc_provider = parsed.get("model_provider")
+        if isinstance(doc_provider, str) and doc_provider.strip():
+            provider_cfg = providers.get(doc_provider.strip())
+    if not isinstance(provider_cfg, dict):
+        return False
+    return provider_cfg.get("supports_websockets") is True
 
 
 def build_sdk_config(config: CodexEngineConfig) -> CodexConfig:
-    """Build a clean :class:`CodexConfig` with WebSocket forced on and MCP injected."""
+    """Build a clean :class:`CodexConfig` respecting config.toml transport settings and injecting MCP."""
     env = clean_environment()
     if config.codex_home is not None:
         env["CODEX_HOME"] = str(config.codex_home)
@@ -306,14 +376,11 @@ def build_sdk_config(config: CodexEngineConfig) -> CodexConfig:
             "env_key": config.provider_env_key,
             "wire_api": "responses",
             "requires_openai_auth": False,
-            "supports_websockets": True,
         }
         for key, value in provider_settings.items():
             overrides.append(
                 f"model_providers.{provider_id}.{key}={json.dumps(value)}"
             )
-    else:
-        overrides.append(f"model_providers.{provider_id}.supports_websockets=true")
 
     if config.delivery_mcp is not None and config.delivery_mcp.get("command"):
         delivery = config.delivery_mcp
@@ -346,12 +413,7 @@ def build_sdk_config(config: CodexEngineConfig) -> CodexConfig:
             f"model_auto_compact_token_limit={int(config.auto_compact_token_limit)}"
         )
 
-    for extra in config.extra_config_overrides:
-        if _is_forbidden_websocket_override(extra):
-            raise ValueError(
-                f"Disabling WebSockets is forbidden in CodexEngine: {extra!r}"
-            )
-        overrides.append(extra)
+    overrides.extend(config.extra_config_overrides)
 
     return CodexConfig(
         codex_bin=config.codex_bin,
@@ -1525,7 +1587,7 @@ def check_codex_health(
                 "baseline_version": CODEX_BASELINE_VERSION,
                 "server_name": server_name,
                 "user_agent": user_agent,
-                "websockets_enabled": True,
+                "websockets_enabled": _resolve_websockets_enabled(state.config),
                 "active_runs": len(state.active_runs),
                 "cached_sessions": len(state.sessions),
             },

@@ -160,15 +160,15 @@ def test_v241_database_migrates_cleanly_idempotently_and_protects_legacy_records
 ) -> None:
     _seed_v241_database(center_settings.database_path)
 
-    # First open executes migrations 001 and 002.
+    # First open executes migrations 001, 002, and 003 (003 does not duplicate v3.0.1 default from 002).
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 2
+    assert db.schema_version() == 3
     applied = db.applied_migrations()
-    assert [m["version"] for m in applied] == [1, 2]
+    assert [m["version"] for m in applied] == [1, 2, 3]
 
     # Re-opening DB must be completely idempotent (no duplicate archives or extra versions).
     db_again = Database(center_settings.database_path)
-    assert db_again.schema_version() == 2
+    assert db_again.schema_version() == 3
     assert len(db_again.config_templates("codex")) == 2
     assert len(db_again.config_templates("claude")) == 2
     assert len(db_again.legacy_config_templates("codex")) == 1
@@ -241,7 +241,103 @@ def test_v241_database_migrates_cleanly_idempotently_and_protects_legacy_records
 
 def test_fresh_database_keeps_config_templates_empty_until_first_save(tmp_path: Path) -> None:
     db = Database(tmp_path / "fresh.db")
-    assert db.schema_version() == 2
+    assert db.schema_version() == 3
     assert db.config_templates("codex") == []
     assert db.config_templates("claude") == []
     assert db.legacy_config_templates("codex") == []
+
+
+def _seed_v300_database(db_path: Path, codex_content: str) -> None:
+    """Create a schema-v2 (v3.0.0) database with one codex template at version 2."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # Bootstrap full v3 core schema, then roll back migration 3 marker and seed codex rows.
+    Database(db_path)
+    now = int(time.time()) - 600
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 3")
+        conn.execute("DELETE FROM config_templates")
+        conn.execute("DELETE FROM config_template_snapshots")
+        conn.execute(
+            """INSERT INTO config_templates(
+                engine, version, content, sha256, created_at, schema_era, note
+            ) VALUES('codex', 1, ?, ?, ?, 'v2.4.1', 'v2.4.1 历史模板')""",
+            (
+                LEGACY_CODEX_V241,
+                hashlib.sha256(LEGACY_CODEX_V241.encode("utf-8")).hexdigest(),
+                now - 100,
+            ),
+        )
+        conn.execute(
+            """INSERT INTO config_templates(
+                engine, version, content, sha256, created_at, schema_era, note
+            ) VALUES('codex', 2, ?, ?, ?, 'v3.0', 'v3.0 权威默认模板（自动迁移升级）')""",
+            (
+                codex_content,
+                hashlib.sha256(codex_content.encode("utf-8")).hexdigest(),
+                now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_migration_003_upgrades_unmodified_v300_default_and_refreshes_signed_cache(
+    center_settings: Settings,
+) -> None:
+    v300_default = config_defaults.render_codex_config(
+        config_defaults.CodexTemplateOptions(supports_websockets=True)
+    )
+    _seed_v300_database(center_settings.database_path, v300_default)
+
+    db = Database(center_settings.database_path)
+    assert db.schema_version() == 3
+    assert [m["version"] for m in db.applied_migrations()] == [1, 2, 3]
+
+    rows = db.config_templates("codex")
+    assert [r["version"] for r in rows] == [3, 2, 1]
+    assert rows[0]["content"] == config_defaults.render_codex_config()
+    assert rows[0]["schema_era"] == "v3.0"
+    assert "HTTP SSE" in rows[0]["note"]
+    # Previous v3.0.0 template remains untouched in history.
+    assert rows[1]["content"] == v300_default
+    assert rows[2]["content"] == LEGACY_CODEX_V241
+
+    # Re-opening must be idempotent (no v4 appended).
+    db_again = Database(center_settings.database_path)
+    assert [r["version"] for r in db_again.config_templates("codex")] == [3, 2, 1]
+
+    # App startup refreshes Ed25519 signed snapshot to codex v3.
+    with TestClient(create_app(center_settings), base_url="http://testserver") as client:
+        manifest = client.get("/codex-deploy/config-templates/latest.json").json()
+        assert manifest["codex"]["version"] == 3
+        assert manifest["codex"]["content"] == config_defaults.render_codex_config()
+
+
+def test_migration_003_preserves_user_customized_v300_template(tmp_path: Path) -> None:
+    customized = config_defaults.render_codex_config(
+        config_defaults.CodexTemplateOptions(
+            model="gpt-5.6-custom",
+            supports_websockets=True,
+        )
+    )
+    db_path = tmp_path / "customized.db"
+    _seed_v300_database(db_path, customized)
+
+    db = Database(db_path)
+    assert db.schema_version() == 3
+    rows = db.config_templates("codex")
+    # Must NOT overwrite or append a new version.
+    assert [r["version"] for r in rows] == [2, 1]
+    assert rows[0]["content"] == customized
+
+
+def test_migration_003_ignores_malformed_latest_toml_safely(tmp_path: Path) -> None:
+    db_path = tmp_path / "malformed.db"
+    _seed_v300_database(db_path, "broken = [toml")
+
+    db = Database(db_path)
+    assert db.schema_version() == 3
+    rows = db.config_templates("codex")
+    assert [r["version"] for r in rows] == [2, 1]

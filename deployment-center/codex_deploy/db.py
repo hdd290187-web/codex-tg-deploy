@@ -11,6 +11,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # pragma: no cover - Python 3.10 compatibility (Ubuntu 22.04)
+    import tomli as tomllib
+
 CORE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
     id_hash TEXT PRIMARY KEY,
@@ -188,6 +193,7 @@ class Database:
                 migrations: tuple[tuple[int, str, Any], ...] = (
                     (1, "001_v3_core_schema", self._migration_001_core_schema),
                     (2, "002_upgrade_legacy_config_templates_to_v3", self._migration_002_upgrade_legacy_templates),
+                    (3, "003_v301_codex_websocket_default", self._migration_003_v301_codex_websocket_default),
                 )
                 applied_rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
                 applied = {int(row["version"]) for row in applied_rows}
@@ -288,6 +294,49 @@ class Database:
                     "UPDATE config_templates SET schema_era='v3.0', note=? WHERE engine=? AND version=?",
                     ("v3.0 权威默认模板（已合规）", engine, int(latest_row["version"])),
                 )
+
+    @staticmethod
+    def _migration_003_v301_codex_websocket_default(conn: sqlite3.Connection) -> None:
+        """Upgrade unmodified v3.0.0 default Codex template to v3.0.1 HTTP SSE default.
+
+        Fresh databases remain empty (virtual v0 uses v3.0.1 default). Customized templates
+        and templates already on v3.0.1 (e.g. direct v2.4.1 -> v3.0.1 migration) are left
+        untouched with zero duplicate revisions.
+        """
+        latest_row = conn.execute(
+            "SELECT version, content FROM config_templates WHERE engine='codex' ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        if latest_row is None:
+            return
+
+        raw_content = str(latest_row["content"]).lstrip("\ufeff")
+        try:
+            parsed: object = tomllib.loads(raw_content)
+        except (tomllib.TOMLDecodeError, UnicodeError):
+            return
+
+        defaults = _import_config_defaults()
+        v300_default_doc = defaults.build_codex_config(
+            defaults.CodexTemplateOptions(supports_websockets=True)
+        )
+        if parsed != v300_default_doc:
+            return
+
+        next_version = int(latest_row["version"]) + 1
+        v301_content = str(defaults.render_codex_config())
+        v301_sha = hashlib.sha256(v301_content.encode("utf-8")).hexdigest()
+        conn.execute(
+            """INSERT INTO config_templates(
+                engine, version, content, sha256, created_at, schema_era, note
+            ) VALUES('codex', ?, ?, ?, ?, 'v3.0', ?)""",
+            (
+                next_version,
+                v301_content,
+                v301_sha,
+                int(time.time()),
+                "v3.0.1 权威默认模板（默认走 HTTP SSE，按需启用 WebSocket）",
+            ),
+        )
 
     def schema_version(self) -> int:
         conn = self.connect()

@@ -53,6 +53,7 @@ def test_config_defaults_codex_validation_branches() -> None:
     )
     doc["model_providers"]["sec_non_dict"] = "bad"
     doc["model_providers"]["sec_ws_false"] = {"supports_websockets": False}
+    doc["model_providers"]["sec_ws_bad"] = {"supports_websockets": 1}
     doc["model_providers"]["sec_no_ws"] = {"name": "ok"}
     doc["features"] = {"goals": "yes"}
     doc["agents"] = {
@@ -68,10 +69,10 @@ def test_config_defaults_codex_validation_branches() -> None:
         "base_url 无效",
         "env_key 必须是非空字符串",
         "requires_openai_auth 必须是布尔值",
-        "supports_websockets 必须是布尔值",
+        "provider codex_tg 的 supports_websockets 必须是布尔值",
         "request_max_retries 必须是非负整数",
         "model_providers.sec_non_dict 必须是对象",
-        "provider sec_ws_false 禁止禁用 WebSocket",
+        "provider sec_ws_bad 的 supports_websockets 必须是布尔值",
         "model 必须是非空字符串",
         "[features].goals 必须是布尔值",
         "[agents].enabled 必须是布尔值",
@@ -82,6 +83,7 @@ def test_config_defaults_codex_validation_branches() -> None:
         "[agents.role_bad].nickname_candidates 必须是非空字符串数组",
     ):
         assert any(expected in e for e in errs), f"missing {expected!r} in {errs}"
+    assert not any("sec_ws_false" in e for e in errs)
 
     # Non-dict features & non-dict agents
     doc2 = cd.build_codex_config()

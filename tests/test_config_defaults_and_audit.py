@@ -65,6 +65,7 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     for flag in CODEX_STABLE_FEATURES:
         assert features[flag] is True
     assert "multi_agent" not in features
+    assert "responses_websockets" not in features
 
     agents = doc["agents"]
     assert agents["enabled"] is True
@@ -78,7 +79,14 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     assert provider["env_key"] == "CODEX_TG_API_KEY"
     assert provider["wire_api"] == "responses"
     assert provider["requires_openai_auth"] is False
-    assert provider["supports_websockets"] is True
+    # v3.0.1 default omits supports_websockets (native HTTP SSE) and documents opt-in via comment.
+    assert "supports_websockets" not in provider
+    non_comment_lines = [
+        line.strip() for line in rendered.splitlines() if line.strip() and not line.strip().startswith("#")
+    ]
+    assert not any(line.startswith("supports_websockets") for line in non_comment_lines)
+    comment_lines = [line.strip() for line in rendered.splitlines() if line.strip().startswith("#")]
+    assert any("HTTP SSE" in line and "supports_websockets = true" in line for line in comment_lines)
     assert provider["websocket_connect_timeout_ms"] == 15_000
     assert provider["request_max_retries"] == 4
     assert provider["stream_max_retries"] == 5
@@ -89,7 +97,28 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     result = audit_codex(config_path, str(bundled_codex_path()))
     assert result.state == "正常", result.detail
     assert "Responses" in result.detail
-    assert "WebSocket=enabled" in result.detail
+    assert "WebSocket=default(HTTP SSE)" in result.detail
+
+    # Explicit supports_websockets = true and false are both valid and audited accurately.
+    ws_true_text = render_codex_config(CodexTemplateOptions(supports_websockets=True))
+    ws_true_doc = tomllib.loads(ws_true_text)
+    assert ws_true_doc["model_providers"]["codex_tg"]["supports_websockets"] is True
+    assert "responses_websockets" not in ws_true_doc["features"]
+    ws_true_path = tmp_path / "ws_true.toml"
+    ws_true_path.write_text(ws_true_text, encoding="utf-8")
+    ws_true_audit = audit_codex(ws_true_path, str(bundled_codex_path()))
+    assert ws_true_audit.state == "正常", ws_true_audit.detail
+    assert "WebSocket=enabled" in ws_true_audit.detail
+
+    ws_false_text = render_codex_config(CodexTemplateOptions(supports_websockets=False))
+    ws_false_doc = tomllib.loads(ws_false_text)
+    assert ws_false_doc["model_providers"]["codex_tg"]["supports_websockets"] is False
+    assert "responses_websockets" not in ws_false_doc["features"]
+    ws_false_path = tmp_path / "ws_false.toml"
+    ws_false_path.write_text(ws_false_text, encoding="utf-8")
+    ws_false_audit = audit_codex(ws_false_path, str(bundled_codex_path()))
+    assert ws_false_audit.state == "正常", ws_false_audit.detail
+    assert "WebSocket=disabled" in ws_false_audit.detail
 
 
 def test_codex_template_options_and_agent_role_table(tmp_path: Path) -> None:
@@ -124,55 +153,61 @@ def test_codex_template_options_and_agent_role_table(tmp_path: Path) -> None:
 def test_codex_negative_cases_rejected(tmp_path: Path) -> None:
     base = build_codex_config()
 
-    # 1. supports_websockets = false must be rejected
-    ws_disabled = build_codex_config()
-    ws_disabled["model_providers"]["codex_tg"]["supports_websockets"] = False
-    errors = validate_codex_config(ws_disabled)
-    assert any("supports_websockets" in e for e in errors)
+    # 1. supports_websockets omitted / false / true are all valid; non-boolean values must be rejected
+    ws_disabled = build_codex_config(CodexTemplateOptions(supports_websockets=False))
+    assert validate_codex_config(ws_disabled) == []
 
-    ws_path = tmp_path / "ws_false.toml"
-    ws_path.write_text(
-        render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+    ws_enabled = build_codex_config(CodexTemplateOptions(supports_websockets=True))
+    assert validate_codex_config(ws_enabled) == []
+
+    for bad_ws_val in ("yes", 1, "false"):
+        ws_bad = build_codex_config()
+        ws_bad["model_providers"]["codex_tg"]["supports_websockets"] = bad_ws_val
+        errors = validate_codex_config(ws_bad)
+        assert any("codex_tg" in e and "supports_websockets 必须是布尔值" in e for e in errors), (
+            bad_ws_val,
+            errors,
+        )
+
+    ws_bad_path = tmp_path / "ws_non_bool.toml"
+    ws_bad_path.write_text(
+        render_codex_config() + 'supports_websockets = "false"\n',
         encoding="utf-8",
     )
-    ws_audit = audit_codex(ws_path)
+    ws_audit = audit_codex(ws_bad_path)
     assert ws_audit.state == "异常"
-    assert "supports_websockets" in ws_audit.detail
-
-    # 1b. Omitting supports_websockets on active provider must be rejected (Codex 0.173.0 defaults to false)
-    ws_omitted = build_codex_config()
-    del ws_omitted["model_providers"]["codex_tg"]["supports_websockets"]
-    omitted_errors = validate_codex_config(ws_omitted)
-    assert any("supports_websockets" in e for e in omitted_errors)
-
-    omitted_text = "\n".join(
-        line for line in render_codex_config().splitlines() if not line.startswith("supports_websockets")
-    ) + "\n"
-    omitted_path = tmp_path / "ws_omitted.toml"
-    omitted_path.write_text(omitted_text, encoding="utf-8")
-    omitted_audit = audit_codex(omitted_path)
-    assert omitted_audit.state == "异常"
-    assert "supports_websockets" in omitted_audit.detail
+    assert "supports_websockets 必须是布尔值" in ws_audit.detail
 
     gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway")
-    omitted_cli = subprocess.run(
-        [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(omitted_path)],
+    ws_bad_cli = subprocess.run(
+        [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(ws_bad_path)],
         capture_output=True,
         text=True,
         env={**os.environ, "PYTHONPATH": gateway_dir},
         check=False,
     )
-    assert omitted_cli.returncode != 0
-    assert "supports_websockets" in omitted_cli.stderr
+    assert ws_bad_cli.returncode != 0
+    assert "supports_websockets" in ws_bad_cli.stderr
 
-    # 1c. Secondary provider with non-bool or false supports_websockets must be rejected
-    secondary_bad = build_codex_config()
-    secondary_bad["model_providers"]["backup"] = {
-        "name": "Backup",
-        "base_url": "https://backup.example.invalid/v1",
-        "supports_websockets": "yes",
-    }
-    assert any("backup" in e and "supports_websockets" in e for e in validate_codex_config(secondary_bad))
+    # 1b. Secondary provider with non-bool supports_websockets must be rejected; bool false/true/omitted allowed
+    for bad_sec_val in ("yes", 1, "false"):
+        secondary_bad = build_codex_config()
+        secondary_bad["model_providers"]["backup"] = {
+            "name": "Backup",
+            "base_url": "https://backup.example.invalid/v1",
+            "supports_websockets": bad_sec_val,
+        }
+        sec_errors = validate_codex_config(secondary_bad)
+        assert any("backup" in e and "supports_websockets 必须是布尔值" in e for e in sec_errors), (
+            bad_sec_val,
+            sec_errors,
+        )
+
+    secondary_ok = build_codex_config()
+    secondary_ok["model_providers"]["backup_false"] = {"supports_websockets": False}
+    secondary_ok["model_providers"]["backup_true"] = {"supports_websockets": True}
+    secondary_ok["model_providers"]["backup_omitted"] = {"name": "Backup"}
+    assert validate_codex_config(secondary_ok) == []
 
     # 2. Deprecated [features].multi_agent must be rejected
     deprecated = build_codex_config()
@@ -417,10 +452,10 @@ def test_config_defaults_cli_render_and_validate(tmp_path: Path) -> None:
     )
     assert proc_stdin.returncode == 0, proc_stdin.stderr
 
-    # Invalid file exits non-zero with clear error
+    # Invalid file (non-bool supports_websockets) exits non-zero with clear error
     bad_file = tmp_path / "bad.toml"
     bad_file.write_text(
-        render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+        render_codex_config() + 'supports_websockets = "yes"\n',
         encoding="utf-8",
     )
     proc_bad = subprocess.run(
@@ -447,18 +482,27 @@ def test_deployment_center_uses_single_authoritative_template_source() -> None:
     codex_valid = ConfigTemplateBody(engine="codex", content=render_default_template("codex"))
     assert codex_valid.engine == "codex"
 
-    # Reject omitted supports_websockets with explicit readable Chinese message
-    ws_omitted = "\n".join(
-        line for line in render_codex_config().splitlines() if not line.startswith("supports_websockets")
-    ) + "\n"
-    with pytest.raises(ValueError, match="supports_websockets"):
-        ConfigTemplateBody(engine="codex", content=ws_omitted)
-
-    # Reject supports_websockets = false
-    with pytest.raises(ValueError, match="supports_websockets"):
+    # Accept explicit supports_websockets = false and supports_websockets = true
+    assert (
         ConfigTemplateBody(
             engine="codex",
-            content=render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+            content=render_codex_config(CodexTemplateOptions(supports_websockets=False)),
+        ).engine
+        == "codex"
+    )
+    assert (
+        ConfigTemplateBody(
+            engine="codex",
+            content=render_codex_config(CodexTemplateOptions(supports_websockets=True)),
+        ).engine
+        == "codex"
+    )
+
+    # Reject non-boolean supports_websockets with explicit readable Chinese message
+    with pytest.raises(ValueError, match="supports_websockets 必须是布尔值"):
+        ConfigTemplateBody(
+            engine="codex",
+            content=render_codex_config() + "supports_websockets = 1\n",
         )
 
     # Reject deprecated [features].multi_agent = true

@@ -105,7 +105,8 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     provider["env_key"] = DEFAULT_CODEX_ENV_KEY
     provider["wire_api"] = "responses"
     provider["requires_openai_auth"] = False
-    provider["supports_websockets"] = True
+    if "supports_websockets" in claim and claim["supports_websockets"] is not None:
+        provider["supports_websockets"] = claim["supports_websockets"]
 
     unwrapped = document.unwrap()
     errors = validate_codex_config(unwrapped)

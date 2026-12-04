@@ -166,8 +166,13 @@ def audit_codex(path: Path, runtime: str | None = None) -> AuditResult:
     provider_id = str(document["model_provider"])
     providers_obj = document.get("model_providers")
     provider_cfg = providers_obj.get(provider_id) if isinstance(providers_obj, dict) else None
-    ws_enabled = isinstance(provider_cfg, dict) and provider_cfg.get("supports_websockets") is True
-    ws_status = "enabled" if ws_enabled else "disabled"
+    ws_raw = provider_cfg.get("supports_websockets") if isinstance(provider_cfg, dict) else None
+    if ws_raw is True:
+        ws_status = "enabled"
+    elif ws_raw is False:
+        ws_status = "disabled"
+    else:
+        ws_status = "default(HTTP SSE)"
 
     context_window = document.get("model_context_window")
     compact_limit = document.get("model_auto_compact_token_limit")

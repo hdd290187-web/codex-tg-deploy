@@ -653,3 +653,67 @@ async def test_humanize_error_uses_cd_not_legacy_pwd_and_cumulative_usage_update
     assert "3,500 / 200,000" in card_text
     await board.close()
 
+
+@pytest.mark.asyncio
+async def test_codex_will_retry_error_notification_updates_card_in_place_without_alerts() -> None:
+    """ErrorNotification(will_retry=True) -> map_codex_notification -> ProgressBoard must never spam alerts."""
+    from openai_codex.generated import v2_all as v2
+    from openai_codex.models import Notification
+
+    from codex_tg.engine.codex_events import map_codex_notification
+
+    clock = _Clock(10.0)
+    tg = _FakeBoardTelegram()
+    alerts: list[str] = []
+
+    async def _on_alert(msg: str) -> None:
+        alerts.append(msg)
+
+    board = ProgressBoard(
+        tg,
+        chat_id=42,
+        task_id=7,
+        engine_name="Codex",
+        cwd="/workspace/demo",
+        model="gpt-5.6-sol",
+        effort="xhigh",
+        min_edit_interval=0.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        alert_callback=_on_alert,
+    )
+    await board.start()
+    assert len(tg.sent_cards) == 1
+    assert len(tg.edits) == 0
+
+    for attempt in (1, 2):
+        notif = Notification(
+            method="error",
+            payload=v2.ErrorNotification(
+                thread_id="thr-ws",
+                turn_id="turn-ws",
+                will_retry=True,
+                error=v2.TurnError(
+                    message=f"Reconnecting... {attempt}/5 (websocket upgrade rejected)",
+                ),
+            ),
+        )
+        mapped = map_codex_notification(
+            notif,
+            default_session_id="thr-ws",
+            default_turn_id="turn-ws",
+        )
+        assert len(mapped.events) == 1
+        err_event = mapped.events[0]
+        assert isinstance(err_event, ErrorEvent)
+        assert err_event.severity == ErrorSeverity.WARNING
+        assert err_event.recoverable is True
+        await board.handle_event(err_event)
+
+    # Strictly in-place card edits only: zero extra cards, zero alert callbacks.
+    assert alerts == []
+    assert len(tg.sent_cards) == 1
+    assert len(tg.edits) == 2
+    assert "Reconnecting... 2/5" in tg.edits[-1][2]
+    await board.close()
+

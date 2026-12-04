@@ -154,6 +154,7 @@ class CodexTemplateOptions:
     approval_policy: str = "never"
     sandbox_mode: str = "danger-full-access"
     web_search: str = "live"
+    supports_websockets: bool | None = None
     websocket_connect_timeout_ms: int = 15_000
     request_max_retries: int = 4
     stream_max_retries: int = 5
@@ -203,6 +204,24 @@ def build_codex_config(options: CodexTemplateOptions | None = None) -> dict[str,
     if opts.agents_max_depth is not None:
         agents_table["max_depth"] = opts.agents_max_depth
 
+    provider_table: dict[str, Any] = {
+        "name": opts.provider_name,
+        "base_url": opts.base_url,
+        "env_key": opts.env_key,
+        "wire_api": "responses",
+        "requires_openai_auth": False,
+    }
+    if opts.supports_websockets is not None:
+        provider_table["supports_websockets"] = opts.supports_websockets
+    provider_table.update(
+        {
+            "websocket_connect_timeout_ms": opts.websocket_connect_timeout_ms,
+            "request_max_retries": opts.request_max_retries,
+            "stream_max_retries": opts.stream_max_retries,
+            "stream_idle_timeout_ms": opts.stream_idle_timeout_ms,
+        }
+    )
+
     document: dict[str, Any] = {
         "model_provider": opts.provider_id,
         "model": opts.model,
@@ -218,18 +237,7 @@ def build_codex_config(options: CodexTemplateOptions | None = None) -> dict[str,
         "features": {feature: True for feature in CODEX_STABLE_FEATURES},
         "agents": agents_table,
         "model_providers": {
-            opts.provider_id: {
-                "name": opts.provider_name,
-                "base_url": opts.base_url,
-                "env_key": opts.env_key,
-                "wire_api": "responses",
-                "requires_openai_auth": False,
-                "supports_websockets": True,
-                "websocket_connect_timeout_ms": opts.websocket_connect_timeout_ms,
-                "request_max_retries": opts.request_max_retries,
-                "stream_max_retries": opts.stream_max_retries,
-                "stream_idle_timeout_ms": opts.stream_idle_timeout_ms,
-            }
+            opts.provider_id: provider_table,
         },
     }
     errors = validate_codex_config(document)
@@ -277,6 +285,12 @@ def render_codex_config(options: CodexTemplateOptions | None = None) -> str:
         provider_tbl = tomlkit.table()
         for key, value in provider_cfg.items():
             provider_tbl.add(key, value)
+            if key == "requires_openai_auth" and "supports_websockets" not in provider_cfg:
+                provider_tbl.add(
+                    tomlkit.comment(
+                        "第三方中转默认走稳定的 HTTP SSE；若确认中转站完整支持 Responses WebSocket，可设为 supports_websockets = true"
+                    )
+                )
         providers_super.add(provider_id, provider_tbl)
     doc.add("model_providers", providers_super)
 
@@ -357,19 +371,10 @@ def _validate_codex_provider(provider_id: str, provider: object, errors: list[st
     if requires_auth is not None and not isinstance(requires_auth, bool):
         errors.append(f"provider {provider_id} 的 requires_openai_auth 必须是布尔值")
 
-    if "supports_websockets" not in provider:
-        errors.append(
-            f"provider {provider_id} 必须显式设置 supports_websockets = true"
-            f"（Codex {CODEX_BASELINE_VERSION} 对自定义 provider 默认关闭 WebSocket）"
-        )
-    else:
+    if "supports_websockets" in provider:
         supports_ws = provider["supports_websockets"]
         if not isinstance(supports_ws, bool):
             errors.append(f"provider {provider_id} 的 supports_websockets 必须是布尔值")
-        elif supports_ws is False:
-            errors.append(
-                f"provider {provider_id} 禁止禁用 WebSocket（supports_websockets 不能为 false）"
-            )
 
     for int_key in CODEX_PROVIDER_NON_NEGATIVE_INT_KEYS:
         if int_key in provider:
@@ -457,10 +462,6 @@ def validate_codex_config(document: object) -> list[str]:
                 other_ws = other_cfg["supports_websockets"]
                 if not isinstance(other_ws, bool):
                     errors.append(f"provider {other_id} 的 supports_websockets 必须是布尔值")
-                elif other_ws is False:
-                    errors.append(
-                        f"provider {other_id} 禁止禁用 WebSocket（supports_websockets 不能为 false）"
-                    )
     elif providers is not None:
         errors.append("model_providers 必须是对象")
 

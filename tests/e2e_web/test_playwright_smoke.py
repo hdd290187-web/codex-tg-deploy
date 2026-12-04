@@ -453,9 +453,9 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness) ->
             csrf_tab2 = tab2.locator('meta[name="csrf-token"]').get_attribute("content")
             assert csrf_tab1 and csrf_tab1 == csrf_tab2
 
-            # Trigger live validation failure in Codex editor, then fix and save.
+            # Trigger live validation failure in Codex editor (non-bool supports_websockets), then fix and save.
             original_codex = tab2.input_value("#codex")
-            broken_codex = original_codex.replace("supports_websockets = true", "supports_websockets = false")
+            broken_codex = original_codex.rstrip() + '\nsupports_websockets = "yes"\n'
             tab2.fill("#codex", broken_codex)
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验失败", timeout=5000)
             sync_api.expect(tab2.locator("#codex-valid-errors")).to_be_visible()

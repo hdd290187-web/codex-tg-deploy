@@ -1,4 +1,4 @@
-# Codex TG Deployment Center & Gateway (v3.0.0)
+# Codex TG Deployment Center & Gateway (v3.0.1)
 
 面向**纯海外自有 Linux VPS（零代理直连）**的轻量一次性部署与签名发布中心 + 双引擎（**Codex** & **Claude Code**）Telegram 总指挥网关。
 
@@ -14,7 +14,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 │                                                                            │
 │  [Nginx]                                                                   │
 │   ├─ /codex-deploy/releases/*   ── alias + sendfile 静态直出（不经 Python）  │
-│   │    ├─ latest.json(.sig) & codex-tg-3.0.0.tar.gz (~100-250 KB 源码包)    │
+│   │    ├─ latest.json(.sig) & codex-tg-3.0.1.tar.gz (~100-250 KB 源码包)    │
 │   │    └─ components.json(.sig) & history/components-*.json(.sig)          │
 │   └─ /codex-deploy/*            ── 反代至 127.0.0.1:8787                    │
 │        └─ codex-deploy.service (非特权 User=codex-deploy，隔离 release 私钥) │
@@ -39,7 +39,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 │   └─ 直连官方 Anthropic GCS 校验 SHA-256 安装 Claude Code 原生二进制         │
 │                                                                            │
 │  codex-tg.service (Gateway 运行时)  +  codex-tg-update@.service (独立升级器) │
-│   ├─ CodexEngine (0.173.0+ app-server, WebSocket, goals/memories/multi_agent_v2)
+│   ├─ CodexEngine (0.173.0+ app-server, HTTP SSE / 可选 WebSocket, goals/memories/multi_agent_v2)
 │   ├─ ClaudeEngine (2.1.332+ stream-json, bypassPermissions, 5 档 effort)   │
 │   ├─ Per-cwd 私聊隔离 + 私密群组 Topics 多工作区并发调度                     │
 │   ├─ 原地刷新进度看板 + 子代理聚合 + Token 占用 + Reply/steer 实时纠偏        │
@@ -64,7 +64,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 | 维度 | Codex 引擎 | Claude Code 引擎 |
 | :--- | :--- | :--- |
 | 官方基线版本 | `openai-codex==0.173.0` + `openai-codex-cli-bin==0.173.0`（PyPI 官方源 + SHA-256 校验） | `stable 2.1.332`（Anthropic GCS 官方通道 + SHA-256 校验） |
-| 传输与协议 | `wire_api = "responses"`，显式启用 `supports_websockets = true` | 双向 `stream-json`，开启 `--autocompact` 与 `--forward-subagent-text` |
+| 传输与协议 | `wire_api = "responses"`，默认走稳定 HTTP SSE（中转站确认支持时可按需启用 `supports_websockets = true`） | 双向 `stream-json`，开启 `--autocompact` 与 `--forward-subagent-text` |
 | 全权执行基线 | `approval_policy = "never"`、`sandbox_mode = "danger-full-access"`、`web_search = "live"` | `permissions.defaultMode = "bypassPermissions"` + `--dangerously-skip-permissions` |
 | 默认模型与 Effort | `gpt-5.6-sol` · `xhigh`（支持 `none/minimal/low/medium/high/xhigh/max/ultra` 及独立 Plan Effort） | `sonnet` · `high`（支持 5 档：`low/medium/high/xhigh/max`） |
 | 生态与特性开关 | `[features]` 启用 `goals`、`memories`、`multi_agent_v2`、`plugins`、`skill_search`、`hooks`；`[agents]` `max_threads = 6` | `--setting-sources` 完整加载用户与项目级 `CLAUDE.md`、`AGENTS.md`、Skills、Plugins、Hooks；`autoCompactEnabled` / `autoMemoryEnabled` / `fileCheckpointingEnabled` / `showThinkingSummaries` |
@@ -165,7 +165,7 @@ CODEX_DEPLOY_BOOTSTRAP_PASSWORD='<strong-passphrase>' \
     --public-base-url https://<your-domain>/codex-deploy
 
 # 3. 打包并签名轻量 Gateway Release（~100-250 KB）
-.venv/bin/python release-tools/release.py release --version 3.0.0
+.venv/bin/python release-tools/release.py release --version 3.0.1
 
 # 4. 沙箱自检并签发初始 components.json(.sig)
 .venv/bin/python release-tools/component_sync_cli.py bootstrap

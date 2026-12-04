@@ -321,7 +321,7 @@ async def test_first_sync_with_empty_base_preserves_comments_and_local_additions
     assert "# inline keep" in merged_text
     parsed = tomlkit.loads(merged_text).unwrap()
     assert parsed["local_notes"] == {"owner": "ops-team"}
-    assert parsed["model_providers"]["codex_tg"]["supports_websockets"] is True
+    assert "supports_websockets" not in parsed["model_providers"]["codex_tg"]
     assert parsed["features"]["multi_agent_v2"] is True
     assert parsed["agents"]["enabled"] is True
 
@@ -549,9 +549,9 @@ async def test_ed25519_local_file_fetch_and_security_rejections(
     ("bad_codex", "bad_claude", "expected_fragment"),
     [
         (
-            render_codex_config().replace("supports_websockets = true", "supports_websockets = false"),
+            render_codex_config() + 'supports_websockets = "false"\n',
             render_claude_settings(),
-            "WebSocket",
+            "supports_websockets",
         ),
         (
             render_codex_config().replace('approval_policy = "never"', 'approval_policy = "untrusted"'),

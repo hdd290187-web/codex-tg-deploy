@@ -183,8 +183,31 @@ def test_validate_endpoint_v3_rules_positive_and_negative(center_client: TestCli
     assert ok_claude.status_code == 200
     assert ok_claude.json() == {"valid": True, "errors": []}
 
-    # Negative: Codex supports_websockets = false rejected.
-    bad_ws = config_defaults.render_codex_config().replace("supports_websockets = true", "supports_websockets = false")
+    # Positive: Codex supports_websockets = false and true are both accepted in v3.0.1.
+    ws_false = config_defaults.render_codex_config(
+        config_defaults.CodexTemplateOptions(supports_websockets=False)
+    )
+    res_ws_false = center_client.post(
+        "/codex-deploy/api/config/templates/validate",
+        json={"engine": "codex", "content": ws_false},
+        headers=headers,
+    )
+    assert res_ws_false.status_code == 200
+    assert res_ws_false.json() == {"valid": True, "errors": []}
+
+    ws_true = config_defaults.render_codex_config(
+        config_defaults.CodexTemplateOptions(supports_websockets=True)
+    )
+    res_ws_true = center_client.post(
+        "/codex-deploy/api/config/templates/validate",
+        json={"engine": "codex", "content": ws_true},
+        headers=headers,
+    )
+    assert res_ws_true.status_code == 200
+    assert res_ws_true.json() == {"valid": True, "errors": []}
+
+    # Negative: non-boolean supports_websockets rejected.
+    bad_ws = ws_true.replace("supports_websockets = true", 'supports_websockets = "yes"')
     res_ws = center_client.post(
         "/codex-deploy/api/config/templates/validate",
         json={"engine": "codex", "content": bad_ws},

@@ -102,7 +102,7 @@ class CodexEngine:
         return self._sdk_config
 
     def build_sdk_config(self) -> CodexConfig:
-        """Build a clean :class:`CodexConfig` with WebSocket forced on and MCP injected."""
+        """Build a clean :class:`CodexConfig` respecting config.toml transport settings and injecting MCP."""
         return build_sdk_config(self.config)
 
     def sync_pre_instructions(

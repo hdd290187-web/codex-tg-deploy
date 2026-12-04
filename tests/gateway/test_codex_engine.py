@@ -605,12 +605,12 @@ async def test_protocol_conformance_capabilities_and_health() -> None:
     before = await engine.health_check()
     assert before.healthy is False
 
-    # After start: healthy with version metadata
+    # After start: healthy with version metadata (default HTTP SSE -> websockets_enabled=False)
     await engine.start()
     ready = await engine.health_check()
     assert ready.healthy is True
     assert ready.version == CODEX_BASELINE_VERSION
-    assert ready.metadata["websockets_enabled"] is True
+    assert ready.metadata["websockets_enabled"] is False
 
     # Metadata failure reports unhealthy safely
     clients[0].metadata_error = RuntimeError("broken pipe")
@@ -768,7 +768,8 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     assert sdk_cfg.env["CODEX_HOME"] == str(codex_home)
 
     overrides = set(sdk_cfg.config_overrides)
-    assert 'model_providers.codex_tg.supports_websockets=true' in overrides
+    # v3.0.1: build_sdk_config never injects supports_websockets=true; config.toml governs transport.
+    assert not any("supports_websockets" in item for item in overrides)
     assert 'model_providers.codex_tg.wire_api="responses"' in overrides
     assert 'model_providers.codex_tg.requires_openai_auth=false' in overrides
     assert 'model_providers.codex_tg.base_url="https://relay.example.com/v1"' in overrides
@@ -778,6 +779,11 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     assert "mcp_servers.telegram.tool_timeout_sec=120" in overrides
     assert 'mcp_servers.telegram.env.CHAT_ID="12345"' in overrides
     assert "model_auto_compact_token_limit=850000" in overrides
+
+    # Without endpoint_base_url, build_sdk_config also never injects supports_websockets=true
+    no_ep_engine, _ = _make_engine(CodexEngineConfig(codex_home=codex_home))
+    no_ep_overrides = no_ep_engine.build_sdk_config().config_overrides
+    assert not any("supports_websockets" in item for item in no_ep_overrides)
 
     # AGENTS.md preserves user content and syncs managed block
     synced_agents = agents_file.read_text(encoding="utf-8")
@@ -823,14 +829,80 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     assert fallback.session_id != "stale-thread"
     assert fallback.metadata["resumed_fallback_from"] == "stale-thread"
 
-    # Attempting to disable websockets via extra_config_overrides is rejected
-    bad_engine, _ = _make_engine(
+    # Explicit extra_config_overrides for supports_websockets=false / true pass through verbatim
+    ws_false_engine, _ = _make_engine(
         CodexEngineConfig(
-            extra_config_overrides=("model_providers.codex_tg.supports_websockets=false",)
+            codex_home=codex_home,
+            extra_config_overrides=("model_providers.codex_tg.supports_websockets=false",),
         )
     )
-    with pytest.raises(ValueError, match="Disabling WebSockets is forbidden"):
-        bad_engine.build_sdk_config()
+    assert (
+        "model_providers.codex_tg.supports_websockets=false"
+        in ws_false_engine.build_sdk_config().config_overrides
+    )
+    ws_true_engine, _ = _make_engine(
+        CodexEngineConfig(
+            codex_home=codex_home,
+            extra_config_overrides=("model_providers.codex_tg.supports_websockets=true",),
+        )
+    )
+    assert (
+        "model_providers.codex_tg.supports_websockets=true"
+        in ws_true_engine.build_sdk_config().config_overrides
+    )
+
+    # health_check().metadata["websockets_enabled"] accurately reflects config.toml & overrides
+    cfg_file = codex_home / "config.toml"
+    cfg_file.write_text(
+        'model_provider = "codex_tg"\n[model_providers.codex_tg]\nname = "Relay"\nbase_url = "https://relay.example.com/v1"\n',
+        encoding="utf-8",
+    )
+    assert (await engine.health_check()).metadata["websockets_enabled"] is False
+
+    cfg_file.write_text(
+        'model_provider = "codex_tg"\n[model_providers.codex_tg]\nname = "Relay"\nbase_url = "https://relay.example.com/v1"\nsupports_websockets = true\n',
+        encoding="utf-8",
+    )
+    assert (await engine.health_check()).metadata["websockets_enabled"] is True
+
+    # Override supports_websockets=false takes precedence over config.toml=true
+    await ws_false_engine.start()
+    assert (await ws_false_engine.health_check()).metadata["websockets_enabled"] is False
+    await ws_false_engine.close()
+
+    # Override supports_websockets=true takes precedence over config.toml=false
+    cfg_file.write_text(
+        'model_provider = "codex_tg"\n[model_providers.codex_tg]\nname = "Relay"\nbase_url = "https://relay.example.com/v1"\nsupports_websockets = false\n',
+        encoding="utf-8",
+    )
+    assert (await engine.health_check()).metadata["websockets_enabled"] is False
+    await ws_true_engine.start()
+    assert (await ws_true_engine.health_check()).metadata["websockets_enabled"] is True
+    await ws_true_engine.close()
+
+    # Non-matching provider override, custom model_provider fallback, and malformed config.toml
+    other_prov_engine, _ = _make_engine(
+        CodexEngineConfig(
+            codex_home=codex_home,
+            extra_config_overrides=(
+                "",
+                "model_providers.other.supports_websockets=true",
+            ),
+        )
+    )
+    await other_prov_engine.start()
+    assert (await other_prov_engine.health_check()).metadata["websockets_enabled"] is False
+
+    # When endpoint_base_url is unset and default provider_id is absent, fall back to config.toml's model_provider
+    cfg_file.write_text(
+        'model_provider = "custom_relay"\n[model_providers.custom_relay]\nname = "Custom"\nbase_url = "https://custom.example.com/v1"\nsupports_websockets = true\n',
+        encoding="utf-8",
+    )
+    assert (await other_prov_engine.health_check()).metadata["websockets_enabled"] is True
+
+    cfg_file.write_text("broken = [toml", encoding="utf-8")
+    assert (await other_prov_engine.health_check()).metadata["websockets_enabled"] is False
+    await other_prov_engine.close()
 
 
 # ---------------------------------------------------------------------------

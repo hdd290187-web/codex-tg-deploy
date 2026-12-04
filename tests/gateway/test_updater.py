@@ -21,7 +21,12 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from codex_tg.activity import acquire_activity
-from codex_tg.config_defaults import CLAUDE_EFFORT_LEVELS, render_claude_settings, render_codex_config
+from codex_tg.config_defaults import (
+    CLAUDE_EFFORT_LEVELS,
+    CodexTemplateOptions,
+    render_claude_settings,
+    render_codex_config,
+)
 from codex_tg.operations import is_updater_locked
 from codex_tg.storage import UnifiedStorage
 from codex_tg.telegram import Telegram, resolve_telegram_api_base
@@ -1082,9 +1087,43 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
     assert codex_cfg["model_provider"] == "codex_tg"
     assert codex_cfg["model"] == "gpt-5.6-sol"
     assert codex_cfg["plan_mode_reasoning_effort"] == "max"
-    assert codex_cfg["model_providers"]["codex_tg"]["supports_websockets"] is True
+    assert "supports_websockets" not in codex_cfg["model_providers"]["codex_tg"]
     assert codex_cfg["model_providers"]["codex_tg"]["wire_api"] == "responses"
     assert codex_cfg["model_providers"]["codex_tg"]["base_url"] == "https://codex.invalid/v1"
+
+    # Explicit supports_websockets = true / false in template must be preserved verbatim.
+    ws_true_rendered = render_and_merge_codex_config(
+        dict(
+            claim,
+            codex_config_template=render_codex_config(
+                CodexTemplateOptions(supports_websockets=True)
+            ),
+        )
+    )
+    assert tomllib.loads(ws_true_rendered)["model_providers"]["codex_tg"]["supports_websockets"] is True
+
+    ws_false_rendered = render_and_merge_codex_config(
+        dict(
+            claim,
+            codex_config_template=render_codex_config(
+                CodexTemplateOptions(supports_websockets=False)
+            ),
+        )
+    )
+    assert tomllib.loads(ws_false_rendered)["model_providers"]["codex_tg"]["supports_websockets"] is False
+
+    # Omitting template falls back to default (no supports_websockets), while claim bool overrides cleanly.
+    no_tpl_claim = {k: v for k, v in claim.items() if k != "codex_config_template"}
+    default_rendered = render_and_merge_codex_config(no_tpl_claim)
+    assert "supports_websockets" not in tomllib.loads(default_rendered)["model_providers"]["codex_tg"]
+    claim_ws_true = render_and_merge_codex_config(
+        dict(no_tpl_claim, supports_websockets=True)
+    )
+    assert tomllib.loads(claim_ws_true)["model_providers"]["codex_tg"]["supports_websockets"] is True
+    with pytest.raises(ValueError, match="supports_websockets 必须是布尔值"):
+        render_and_merge_codex_config(
+            dict(no_tpl_claim, supports_websockets="yes")
+        )
 
     claude_cfg = json.loads(paths.claude_settings_path.read_text(encoding="utf-8"))
     assert claude_cfg["model"] == "claude-sonnet-4-6"

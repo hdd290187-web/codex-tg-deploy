@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## 3.0.1
+
+### Codex WebSocket Compatibility & Transport Defaults
+- **HTTP SSE Default for Custom Relays**: Updated `gateway/codex_tg/config_defaults.py` (`CodexTemplateOptions.supports_websockets: bool | None = None`) so the default Codex `config.toml` template omits `supports_websockets` (using Codex's native HTTP SSE default for third-party relays) and documents opt-in `supports_websockets = true` via an inline TOML comment, without injecting deprecated `features.responses_websockets`.
+- **Flexible Validation & Accurate Audit**: Relaxed `validate_codex_config` so `supports_websockets` may be omitted, `false`, or `true` (still strictly rejecting non-boolean values on both primary and secondary providers), and updated `config_audit.audit_codex` to report `WebSocket=enabled`, `WebSocket=disabled`, or `WebSocket=default(HTTP SSE)`.
+- **Respect `config.toml` in Installer & Engine**: Removed forced `supports_websockets = True` injection from `updater/config_init.py` and `engine/codex_ops.py` (`build_sdk_config`), removed `_is_forbidden_websocket_override` so explicit `extra_config_overrides` pass through cleanly, and updated `check_codex_health` metadata (`websockets_enabled`) to reflect actual `extra_config_overrides` and `codex_home/config.toml` settings.
+- **Deployment Center Smooth Migration (`003_v301_codex_websocket_default`)**: Added idempotent SQLite migration 003 in `deployment-center/codex_deploy/db.py` to append the v3.0.1 default Codex template when an existing instance still carries an unmodified v3.0.0 default template (preserving history and refreshing the Ed25519 signed snapshot on startup), while leaving customized templates, fresh databases, and direct v2.4.1 → v3.0.1 upgrades untouched.
+
 ## 3.0.0
 
 ### Architecture & Positioning

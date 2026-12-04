@@ -54,8 +54,8 @@ jobs:
         run: .venv/bin/python -m compileall -q gateway/ deployment-center/ release-tools/ scripts/
       - name: Shell syntax and ShellCheck
         run: |
-          bash -n installer/install.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
-          shellcheck installer/install.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
+          bash -n installer/install.sh installer/migrate-v3.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
+          shellcheck installer/install.sh installer/migrate-v3.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
       - name: Dependency CVE audit with pip-audit
         run: |
           /tmp/codex-tg-audit-venv/bin/pip-audit -r gateway/requirements.lock --no-deps

@@ -317,6 +317,31 @@ class DeploymentService:
             .replace("__RELEASE_PUBLIC_KEY_B64__", public_key_encoded)
         )
 
+    def render_migrate_script(self) -> str:
+        """Render the public v2.x-to-v3.x in-place migration script with public placeholders only."""
+        template_path = self.settings.resolved_migrate_template
+        if not template_path.is_file():
+            raise DeployServiceError(503, "迁移脚本模板缺失")
+        try:
+            template = template_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise DeployServiceError(503, "迁移脚本模板缺失") from exc
+
+        try:
+            config_pub_pem = public_key_pem(self.settings.config_public_key_path)
+        except (OSError, ValueError) as exc:
+            raise DeployServiceError(503, "配置模板公钥缺失或无效") from exc
+
+        config_pub_b64 = base64.b64encode(config_pub_pem.encode("ascii")).decode("ascii")
+        rendered = template.replace(
+            "__PUBLIC_BASE_URL__", self.settings.public_base_url
+        ).replace(
+            "__CONFIG_PUBLIC_KEY_B64__", config_pub_b64
+        )
+        if "__PUBLIC_BASE_URL__" in rendered or "__CONFIG_PUBLIC_KEY_B64__" in rendered:
+            raise DeployServiceError(503, "迁移脚本模板占位符渲染失败")
+        return rendered
+
     def claim_deployment(self, raw_token: str, claim_meta: ClaimMetadata) -> dict[str, Any]:
         install_token = random_token(32)
         install_hash = token_hash(install_token, self.settings.token_pepper)

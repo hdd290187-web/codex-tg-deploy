@@ -57,6 +57,14 @@ class Settings:
     config_signing_private_key_path: Path = Path("/opt/codex-deploy/keys/config-template-private.pem")
     config_public_key_path: Path = Path("/opt/codex-deploy/keys/config-template-public.pem")
     component_trigger_path: Path | None = None
+    migrate_template: Path | None = None
+
+    @property
+    def resolved_migrate_template(self) -> Path:
+        """Path to the public v2.x-to-v3.x migration script template."""
+        if self.migrate_template is not None:
+            return self.migrate_template
+        return self.installer_template.parent / "migrate-v3.sh"
 
     @property
     def trigger_path(self) -> Path:
@@ -95,6 +103,8 @@ class Settings:
         database_path = Path(os.getenv("CODEX_DEPLOY_DATABASE", "/opt/codex-deploy/data/deploy.db"))
         trigger_raw = os.getenv("CODEX_DEPLOY_TRIGGER_FILE", "").strip()
         trigger_path = Path(trigger_raw) if trigger_raw else (database_path.parent / "component-sync.trigger")
+        migrate_raw = os.getenv("CODEX_DEPLOY_MIGRATE_SCRIPT", "").strip()
+        migrate_template = Path(migrate_raw) if migrate_raw else None
 
         return cls(
             password_hash=required["CODEX_DEPLOY_PASSWORD_HASH"],
@@ -123,4 +133,5 @@ class Settings:
                 )
             ),
             component_trigger_path=trigger_path,
+            migrate_template=migrate_template,
         )

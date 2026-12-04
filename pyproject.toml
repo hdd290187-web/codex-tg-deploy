@@ -1,6 +1,6 @@
 [project]
 name = "codex-tg-deploy"
-version = "3.1.0"
+version = "3.1.1"
 description = "Dual-engine Codex & Claude Code Telegram Gateway and Deployment Center"
 requires-python = ">=3.10"
 
@@ -46,6 +46,7 @@ module = [
     "codex_tg.config_audit",
     "codex_tg.engine.*",
     "codex_tg.storage.*",
+    "codex_tg.updater.migrate_helper",
     "codex_deploy.security",
     "codex_deploy.config",
     "codex_deploy.services.*",

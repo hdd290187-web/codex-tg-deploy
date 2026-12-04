@@ -25,6 +25,8 @@ CODEX_BACKUP_DIR=''
 OLD_CURRENT=''
 OLD_VERSION=''
 OLD_SERVICE_ACTIVE=0
+OLD_PROXY_ACTIVE=0
+OLD_PROXY_TIMER_ACTIVE=0
 OLD_CLAUDE_CURRENT=''
 
 STAGING_RELEASE=''
@@ -38,6 +40,7 @@ CONFIG_WRITTEN=0
 INSTALL_FILES_WRITTEN=0
 SWITCHED_CURRENT=0
 CODEX_WRAPPER_WRITTEN=0
+PROXY_DROPIN_REMOVED=0
 LEGACY_PROXY_CLEANED=0
 FAILURE_DETAIL=''
 
@@ -60,7 +63,8 @@ cleanup() {
 }
 
 release_curl() {
-    env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY \
+        -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
         "$SYSTEM_CURL" --noproxy '*' "$@"
 }
 
@@ -167,6 +171,10 @@ backup_managed_file() {
 restore_managed_file() {
     local path="$1" backup_name="$2"
     if [ -L "$BACKUP_DIR/$backup_name.link" ]; then
+        mkdir -p -- "$(dirname -- "$path")"
+        if [ ! -L "$path" ]; then
+            cp -a -- "$BACKUP_DIR/$backup_name.link" "$path"
+        fi
         local real_target
         real_target=$(readlink -f -- "$path" 2>/dev/null || true)
         if [ -n "$real_target" ] && [ -f "$BACKUP_DIR/$backup_name.real" ]; then
@@ -184,7 +192,11 @@ backup_legacy_proxy_artifacts() {
     local dest="$BACKUP_DIR/legacy-proxy"
     mkdir -p "$dest"
     local path
-    for path in /etc/systemd/system/codex-tg-proxy* /usr/local/bin/codex-tg-proxy* /etc/codex-tg-proxy*; do
+    for path in \
+        /etc/systemd/system/codex-tg-proxy* \
+        /usr/local/bin/codex-tg-proxy* \
+        /etc/codex-tg-proxy* \
+        /opt/codex-tg-proxy; do
         if [ -e "$path" ] || [ -L "$path" ]; then
             local rel="${path#/}"
             mkdir -p -- "$dest/$(dirname -- "$rel")"
@@ -196,14 +208,22 @@ backup_legacy_proxy_artifacts() {
 restore_legacy_proxy_artifacts() {
     local src="$BACKUP_DIR/legacy-proxy"
     [ -d "$src" ] || return 0
-    (
-        cd "$src" || exit 0
-        find . -mindepth 1 \( -type f -o -type l \) | while IFS= read -r rel; do
-            local clean="${rel#./}"
-            mkdir -p -- "/$(dirname -- "$clean")"
-            cp -a -- "$src/$clean" "/$clean"
-        done
-    )
+    local item rel target
+    for item in \
+        "$src"/etc/systemd/system/codex-tg-proxy* \
+        "$src"/usr/local/bin/codex-tg-proxy* \
+        "$src"/etc/codex-tg-proxy* \
+        "$src"/opt/codex-tg-proxy; do
+        if [ -e "$item" ] || [ -L "$item" ]; then
+            rel="${item#"$src/"}"
+            target="/$rel"
+            mkdir -p -- "$(dirname -- "$target")"
+            if [ -d "$item" ] && [ ! -L "$item" ]; then
+                rm -rf -- "$target"
+            fi
+            cp -a -- "$item" "$target"
+        fi
+    done
 }
 
 cleanup_legacy_proxy_units() {
@@ -216,14 +236,24 @@ cleanup_legacy_proxy_units() {
             rm -f -- "$unit"
         fi
     done
-    for path in /usr/local/bin/codex-tg-proxy* /etc/codex-tg-proxy*; do
+    for path in /usr/local/bin/codex-tg-proxy* /etc/codex-tg-proxy* /opt/codex-tg-proxy; do
         if [ -e "$path" ] || [ -L "$path" ]; then
             found=1
             rm -rf -- "$path"
         fi
     done
+    if [ -e /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf ] \
+        || [ -L /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf ]; then
+        found=1
+        rm -f -- /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf
+        PROXY_DROPIN_REMOVED=1
+    fi
+    if [ -d /etc/systemd/system/codex-tg.service.d ]; then
+        rmdir /etc/systemd/system/codex-tg.service.d 2>/dev/null || true
+    fi
     if [ "$found" -eq 1 ]; then
         LEGACY_PROXY_CLEANED=1
+        systemctl daemon-reload >/dev/null 2>&1 || true
     fi
 }
 
@@ -282,6 +312,9 @@ RESTOREPROMPT
         restore_managed_file /etc/systemd/system/codex-tg-update@.service update-unit
         restore_managed_file /usr/local/bin/codex-tg-updater updater-bin
     fi
+    if { [ "$PROXY_DROPIN_REMOVED" -eq 1 ] || [ "$INSTALL_FILES_WRITTEN" -eq 1 ]; } && [ -n "$BACKUP_DIR" ]; then
+        restore_managed_file /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf proxy-dropin
+    fi
     if [ "$LEGACY_PROXY_CLEANED" -eq 1 ] && [ -n "$BACKUP_DIR" ]; then
         restore_legacy_proxy_artifacts
     fi
@@ -297,8 +330,23 @@ RESTOREPROMPT
     elif [ "$SWITCHED_CURRENT" -eq 1 ]; then
         rm -f -- "$INSTALL_ROOT/current"
     fi
-    if [ "$INSTALL_FILES_WRITTEN" -eq 1 ] || [ "$LEGACY_PROXY_CLEANED" -eq 1 ] || [ "$SWITCHED_CURRENT" -eq 1 ]; then
+    if [ "$INSTALL_FILES_WRITTEN" -eq 1 ] || [ "$PROXY_DROPIN_REMOVED" -eq 1 ] \
+        || [ "$LEGACY_PROXY_CLEANED" -eq 1 ] || [ "$SWITCHED_CURRENT" -eq 1 ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [ "$OLD_PROXY_ACTIVE" -eq 1 ] \
+        && { [ "$LEGACY_PROXY_CLEANED" -eq 1 ] || ! systemctl is-active --quiet codex-tg-proxy.service 2>/dev/null; }; then
+        if [ "$LEGACY_PROXY_CLEANED" -eq 1 ]; then
+            systemctl enable codex-tg-proxy.service >/dev/null 2>&1 || true
+        fi
+        systemctl restart codex-tg-proxy.service >/dev/null 2>&1 || true
+    fi
+    if [ "$OLD_PROXY_TIMER_ACTIVE" -eq 1 ] \
+        && { [ "$LEGACY_PROXY_CLEANED" -eq 1 ] || ! systemctl is-active --quiet codex-tg-proxy-refresh.timer 2>/dev/null; }; then
+        if [ "$LEGACY_PROXY_CLEANED" -eq 1 ]; then
+            systemctl enable codex-tg-proxy-refresh.timer >/dev/null 2>&1 || true
+        fi
+        systemctl start codex-tg-proxy-refresh.timer >/dev/null 2>&1 || true
     fi
     if [ "$OLD_SERVICE_ACTIVE" -eq 1 ] && [ "$SERVICE_STOPPED" -eq 1 ]; then
         systemctl restart codex-tg.service >/dev/null 2>&1 || true
@@ -443,6 +491,7 @@ BACKUPPROMPT
     backup_managed_file /etc/codex-tg-config.pub config-template-public-key "$BACKUP_DIR"
     backup_managed_file /etc/systemd/system/codex-tg.service service-unit "$BACKUP_DIR"
     backup_managed_file /etc/systemd/system/codex-tg-update@.service update-unit "$BACKUP_DIR"
+    backup_managed_file /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf proxy-dropin "$BACKUP_DIR"
     backup_managed_file /usr/local/bin/codex-tg-updater updater-bin "$BACKUP_DIR"
     cp -a -- "$CODEX_BACKUP_DIR/config."* "$BACKUP_DIR/" 2>/dev/null || true
     cp -a -- "$CODEX_BACKUP_DIR/dot-env."* "$BACKUP_DIR/" 2>/dev/null || true
@@ -459,6 +508,12 @@ BACKUPPROMPT
     fi
     if systemctl is-active --quiet codex-tg.service 2>/dev/null; then
         OLD_SERVICE_ACTIVE=1
+    fi
+    if systemctl is-active --quiet codex-tg-proxy.service 2>/dev/null; then
+        OLD_PROXY_ACTIVE=1
+    fi
+    if systemctl is-active --quiet codex-tg-proxy-refresh.timer 2>/dev/null; then
+        OLD_PROXY_TIMER_ACTIVE=1
     fi
     report CODEX_BACKUP "existing configuration backed up"
 }
@@ -736,7 +791,12 @@ CODEXWRAPPER
     install -o root -g root -m 0755 "$TMP_DIR/codex-cli-wrapper" /root/.local/bin/codex
     /root/.local/bin/codex --version >/dev/null
 
-    cleanup_legacy_proxy_units
+    if [ -e /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf ] \
+        || [ -L /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf ]; then
+        rm -f -- /etc/systemd/system/codex-tg.service.d/telegram-proxy.conf
+        PROXY_DROPIN_REMOVED=1
+        rmdir /etc/systemd/system/codex-tg.service.d 2>/dev/null || true
+    fi
     systemctl daemon-reload
     systemctl enable codex-tg.service >/dev/null
     report SYSTEMD "service files installed"
@@ -770,6 +830,7 @@ start_and_verify_service() {
         --expected-version "$GATEWAY_VERSION" \
         --attempts 30 \
         --interval 2 >/dev/null || die "Gateway 启动后健康检查未通过"
+    cleanup_legacy_proxy_units
     report SUCCESS "all checks passed"
     finish_report true
 

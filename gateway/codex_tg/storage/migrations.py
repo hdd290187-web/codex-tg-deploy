@@ -9,11 +9,17 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+from ..config_defaults import (
+    CLAUDE_EFFORT_LEVELS,
+    CODEX_REASONING_EFFORTS,
+    is_valid_model_name,
+)
 from .sanitize import sanitize_goal_detail, sanitize_metadata_json
 
 
@@ -423,6 +429,246 @@ def _apply_v4_sanitize_goal_metadata(conn: sqlite3.Connection) -> None:
             )
 
 
+# ---------------------------------------------------------------------------
+# Version 5: Idempotent backfill of legacy v2.4.1 chats into DM workspaces
+# ---------------------------------------------------------------------------
+
+_V5_SEED_MARKER = "v5_backfill_legacy_chat_workspaces:chats->workspaces+dm_cwd_sessions"
+_V5_REQUIRED_TABLES: tuple[str, ...] = ("chats", "workspaces", "dm_cwd_sessions")
+_V5_CHAT_SELECT_COLUMNS: tuple[str, ...] = (
+    "chat_id",
+    "thread_id",
+    "model",
+    "reasoning_effort",
+    "plan_reasoning_effort",
+    "active_engine",
+    "claude_session_id",
+    "claude_model",
+    "claude_effort",
+    "codex_cwd",
+    "claude_cwd",
+    "cwd",
+    "created_at",
+    "last_active_at",
+)
+
+
+def _normalize_v5_cwd(primary: object, fallback: object) -> str:
+    for candidate in (primary, fallback):
+        if not isinstance(candidate, str):
+            continue
+        if any(ch in candidate for ch in ("\x00", "\r", "\n")):
+            continue
+        trimmed = candidate.strip()
+        if trimmed.startswith("/"):
+            return trimmed
+    return "/"
+
+
+def _normalize_v5_model(raw: object) -> tuple[str | None, str | None]:
+    if not isinstance(raw, str):
+        return None, None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None, None
+    if trimmed.lower() == "default" or not is_valid_model_name(trimmed):
+        return None, trimmed[:128]
+    return trimmed, None
+
+
+def _normalize_v5_effort(raw: object, allowed: tuple[str, ...]) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip().lower()
+    return normalized if normalized in allowed else None
+
+
+def _normalize_v5_session_id(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    return trimmed or None
+
+
+def _normalize_v5_timestamp(raw: object, default: int) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = int(raw.strip())
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return default
+
+
+def _apply_v5_backfill_legacy_chat_workspaces(conn: sqlite3.Connection) -> None:
+    existing_tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if not set(_V5_REQUIRED_TABLES).issubset(existing_tables):
+        return
+
+    chat_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(chats)")}
+    if "chat_id" not in chat_columns:
+        return
+
+    group_chat_ids: set[int] = set()
+    if "authorized_groups" in existing_tables:
+        for row in conn.execute("SELECT chat_id FROM authorized_groups"):
+            try:
+                group_chat_ids.add(int(row[0]))
+            except (TypeError, ValueError):
+                continue
+
+    selected_columns = [col for col in _V5_CHAT_SELECT_COLUMNS if col in chat_columns]
+    cols_sql = ", ".join(selected_columns)
+    rows = conn.execute(f"SELECT {cols_sql} FROM chats ORDER BY chat_id ASC").fetchall()
+    now = int(time.time())
+
+    for raw_row in rows:
+        row_map: dict[str, object] = dict(zip(selected_columns, raw_row, strict=True))
+        raw_chat_id = row_map.get("chat_id")
+        if isinstance(raw_chat_id, bool) or not isinstance(raw_chat_id, (int, str)):
+            continue
+        try:
+            chat_id = int(raw_chat_id)
+        except ValueError:
+            continue
+        if chat_id <= 0 or chat_id in group_chat_ids:
+            continue
+
+        workspace_key = f"dm:{chat_id}"
+        raw_engine = row_map.get("active_engine")
+        engine = (
+            "claude"
+            if isinstance(raw_engine, str) and raw_engine.strip().lower() == "claude"
+            else "codex"
+        )
+
+        fallback_cwd = row_map.get("cwd")
+        codex_cwd = _normalize_v5_cwd(row_map.get("codex_cwd"), fallback_cwd)
+        claude_cwd = _normalize_v5_cwd(row_map.get("claude_cwd"), fallback_cwd)
+        active_cwd = claude_cwd if engine == "claude" else codex_cwd
+
+        codex_model, legacy_raw_model = _normalize_v5_model(row_map.get("model"))
+        codex_effort = _normalize_v5_effort(
+            row_map.get("reasoning_effort"), CODEX_REASONING_EFFORTS
+        )
+        codex_plan_effort = (
+            _normalize_v5_effort(
+                row_map.get("plan_reasoning_effort"), CODEX_REASONING_EFFORTS
+            )
+            or codex_effort
+        )
+        claude_model, legacy_raw_claude_model = _normalize_v5_model(
+            row_map.get("claude_model")
+        )
+        claude_effort = _normalize_v5_effort(
+            row_map.get("claude_effort"), CLAUDE_EFFORT_LEVELS
+        )
+
+        codex_session_id = _normalize_v5_session_id(row_map.get("thread_id"))
+        claude_session_id = _normalize_v5_session_id(row_map.get("claude_session_id"))
+
+        active_model = claude_model if engine == "claude" else codex_model
+        active_effort = claude_effort if engine == "claude" else codex_effort
+        active_plan_effort = codex_plan_effort if engine == "codex" else None
+        active_session_id = claude_session_id if engine == "claude" else codex_session_id
+
+        sessions_meta: dict[str, str] = {}
+        cwd_sessions_meta: dict[str, dict[str, str]] = {}
+        if codex_session_id is not None:
+            sessions_meta["codex"] = codex_session_id
+            cwd_sessions_meta["codex"] = {codex_cwd: codex_session_id}
+        if claude_session_id is not None:
+            sessions_meta["claude"] = claude_session_id
+            cwd_sessions_meta["claude"] = {claude_cwd: claude_session_id}
+
+        metadata: dict[str, object] = {
+            "sessions": sessions_meta,
+            "engine_settings": {
+                "codex": {
+                    "model": codex_model,
+                    "effort": codex_effort,
+                    "plan_effort": codex_plan_effort,
+                },
+                "claude": {
+                    "model": claude_model,
+                    "effort": claude_effort,
+                    "plan_effort": None,
+                },
+            },
+            "cwd_sessions": cwd_sessions_meta,
+            "migrated_from_legacy_chats": True,
+        }
+        if legacy_raw_model is not None:
+            metadata["legacy_raw_model"] = legacy_raw_model
+        if legacy_raw_claude_model is not None:
+            metadata["legacy_raw_claude_model"] = legacy_raw_claude_model
+
+        created_at = _normalize_v5_timestamp(row_map.get("created_at"), now)
+        updated_at = _normalize_v5_timestamp(row_map.get("last_active_at"), created_at)
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO workspaces(
+                workspace_key, chat_id, topic_id, mode, cwd, engine,
+                model, effort, plan_effort, session_id, metadata_json,
+                created_at, updated_at
+            ) VALUES(?, ?, NULL, 'dm', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                workspace_key,
+                chat_id,
+                active_cwd,
+                engine,
+                active_model,
+                active_effort,
+                active_plan_effort,
+                active_session_id,
+                json.dumps(metadata, ensure_ascii=False, separators=(",", ":")),
+                created_at,
+                updated_at,
+            ),
+        )
+
+        if codex_session_id is not None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dm_cwd_sessions(
+                    chat_id, engine, cwd, session_id, model, effort, updated_at
+                ) VALUES(?, 'codex', ?, ?, ?, ?, ?)
+                """,
+                (
+                    chat_id,
+                    codex_cwd,
+                    codex_session_id,
+                    codex_model,
+                    codex_effort,
+                    updated_at,
+                ),
+            )
+        if claude_session_id is not None:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dm_cwd_sessions(
+                    chat_id, engine, cwd, session_id, model, effort, updated_at
+                ) VALUES(?, 'claude', ?, ?, ?, ?, ?)
+                """,
+                (
+                    chat_id,
+                    claude_cwd,
+                    claude_session_id,
+                    claude_model,
+                    claude_effort,
+                    updated_at,
+                ),
+            )
+
+
 def _build_seed(*parts: object) -> str:
     return "\n---\n".join(str(part).replace("\r\n", "\n").strip() for part in parts)
 
@@ -464,6 +710,13 @@ MIGRATIONS: tuple[Migration, ...] = (
         description="Strip persisted sensitive keys and redact secret patterns from goals metadata and detail.",
         apply=_apply_v4_sanitize_goal_metadata,
         checksum_seed=_build_seed(_V4_SEED_MARKER),
+    ),
+    Migration(
+        version=5,
+        name="v5_backfill_legacy_chat_workspaces",
+        description="Backfill legacy v2.4.1 chats rows into DM workspaces and dm_cwd_sessions idempotently.",
+        apply=_apply_v5_backfill_legacy_chat_workspaces,
+        checksum_seed=_build_seed(_V5_SEED_MARKER),
     ),
 )
 

@@ -1,4 +1,4 @@
-# Codex TG Deployment Center & Gateway (v3.1.0)
+# Codex TG Deployment Center & Gateway (v3.1.1)
 
 面向**纯海外自有 Linux VPS（零代理直连）**的轻量一次性部署与签名发布中心 + 双引擎（**Codex** & **Claude Code**）Telegram 总指挥网关。
 
@@ -14,7 +14,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 │                                                                            │
 │  [Nginx]                                                                   │
 │   ├─ /codex-deploy/releases/*   ── alias + sendfile 静态直出（不经 Python）  │
-│   │    ├─ latest.json(.sig) & codex-tg-3.1.0.tar.gz (~100-250 KB 源码包)    │
+│   │    ├─ latest.json(.sig) & codex-tg-3.1.1.tar.gz (~100-250 KB 源码包)    │
 │   │    └─ components.json(.sig) & history/components-*.json(.sig)          │
 │   └─ /codex-deploy/*            ── 反代至 127.0.0.1:8787                    │
 │        └─ codex-deploy.service (非特权 User=codex-deploy，隔离 release 私钥) │
@@ -170,7 +170,7 @@ CODEX_DEPLOY_BOOTSTRAP_PASSWORD='<strong-passphrase>' \
     --public-base-url https://<your-domain>/codex-deploy
 
 # 3. 打包并签名轻量 Gateway Release（~100-250 KB）
-.venv/bin/python release-tools/release.py release --version 3.1.0
+.venv/bin/python release-tools/release.py release --version 3.1.1
 
 # 4. 沙箱自检并签发初始 components.json(.sig)
 .venv/bin/python release-tools/component_sync_cli.py bootstrap
@@ -185,17 +185,31 @@ systemctl enable --now codex-deploy.service \
 
 ---
 
-## 7. 从 v2.4.1 重装升级到 v3.0 指南
+## 7. 从 v2.4.1 升级迁移到 v3.1.1 指南
 
-v3.0 支持在已有 `v2.4.1` 海外 Linux VPS 上**直接重跑 Deployment Center 生成的新一键安装命令覆盖升级**，无需手工迁移数据库或清空环境：
+### 7.1 免重填凭据一键就地迁移（推荐，v3.1.1 新增）
 
-1. 在已升级至 v3.0 的 Deployment Center 面板完成登录与表单配置，生成一次性安装命令并在目标 VPS 以 `root` 执行。
-2. 安装脚本 [install.sh](installer/install.sh) 会自动完成：
-   - **完整保留用户资产**：保留 `/root/.codex`、`/root/.claude` 历史会话、用户业务代码目录与既有 SQLite 数据（Gateway 启动时自动完成 `v2.4.1 → v3.0` 无损 Schema 迁移）；
-   - **自动清理旧代理残留**：安全停用并移除历史代理 systemd 单元，确保 Gateway 直连官方与中转站；
-   - **隔离构建与自检**：在暂存目录构建全新 `.venv`、直连官方源并逐项校验 SHA-256 安装 Codex 与 Claude Code、启动自检验证健康端点；
-   - **失败自动回滚**：任一步骤失败（含服务启动或自检异常），自动恢复原有 `/opt/codex-tg/current` 符号链接、旧配置与旧服务状态，不破坏线上可用性。
-3. 升级完成后，在 Telegram 发送 `/status` 与 `/diagnose` 确认双引擎版本与连通性正常。
+对于已部署 `v2.4.1` 且位于**海外直连网络**的 Linux VPS，无需重新绑定 Telegram Bot 或重新填写中转站 API Key，以 `root` 执行一条命令即可原地无损升级至 `v3.1.1`：
+
+```bash
+curl -fsSL https://gpt.cevyo.com/codex-deploy/migrate-v3.sh | bash
+```
+
+> 自建 Deployment Center 请将域名替换为你的 `PUBLIC_BASE_URL`（例如 `https://<your-domain>/codex-deploy/migrate-v3.sh`），亦可在部署中心首页右侧边栏展开「从 v2.x 老版本一键迁移」一键复制。若机器已是 `v3.x`，脚本会安全提示直接在 Telegram 使用 `/update` 升级（如需强制执行可附加 `--force`）。
+
+迁移脚本 [migrate-v3.sh](installer/migrate-v3.sh) 配合 [migrate_helper.py](gateway/codex_tg/updater/migrate_helper.py) 自动完成：
+- **零改动直连预检**：剥离全部代理环境变量直连探测 Telegram API 与 Release 源；无法直连海外网络的机器立即安全中止、零磁盘改动，原有 `v2.4.1` 完好运行。
+- **全量 `0700` 冷备与 SQLite 热备**：变更前完整备份旧版 `env`、systemd 单元、`telegram-proxy.conf`、旧代理目录与 `gateway.db`（含停服后字节级快照），任意步骤或自检失败自动原子回滚恢复原 `v2.4.1` 服务。
+- **免重填凭据与工作区无损继承**：使用本机 `/etc/codex-tg-release.pub` Ed25519 强验签拉取 `v3.1.1` 与官方 Codex/Claude 组件，原样保留 Bot Token、`ALLOWED_*`、中转站凭据、`credentials.json`、`auth.json`、`~/.codex/sessions`、`~/.claude` 与业务目录，自动安装 `/etc/codex-tg-config.pub`、清洗旧代理/Mihomo/Tavily/`ResponsesAdapter` 配置残留，并通过 SQLite 显式迁移 `v5` 自动回填 `dm:<chat_id>` 工作区与 `dm_cwd_sessions` 历史会话。
+- **健康验收后再清理旧代理**：确认新 Gateway 自检与 `/health` 通过后，彻底停用并删除旧 `codex-tg-proxy*`、`/opt/codex-tg-proxy` 与 `codex-tg.service.d/telegram-proxy.conf`。
+
+### 7.2 覆盖重装升级（重新配置凭据场景）
+
+如需在 `v2.4.1` 海外 VPS 上更换 Bot 或中转站凭据，亦可直接重跑 Deployment Center 首页生成的新一键安装命令覆盖升级：
+
+1. 在已升级至 v3.1.1 的 Deployment Center 面板完成登录与表单配置，生成一次性安装命令并在目标 VPS 以 `root` 执行。
+2. 安装脚本 [install.sh](installer/install.sh) 会自动备份旧配置与旧代理 drop-in、保留 `/root/.codex` 与 `/root/.claude` 历史会话及既有 SQLite 数据（自动完成 `v1 → v5` 迁移）、构建隔离 `.venv` 并校验安装官方组件；待自检与 `/health` 全部通过后彻底清理旧代理单元、`/opt/codex-tg-proxy` 与 `telegram-proxy.conf`，失败自动原子回滚。
+3. 升级完成后，在 Telegram 发送 `/status` 与 `/diagnose` 确认双引擎版本、配置模板同步与连通性正常。
 
 ---
 
@@ -245,10 +259,10 @@ systemctl restart codex-tg.service
 
 - `deployment-center/`：FastAPI 部署中心（含拆分后的 `services/component_sync/` 包、模板、静态资源、Nginx 片段与 `systemd/` 规范单元）
 - `gateway/`：Telegram Gateway 运行时（双引擎、调度器、统一存储、进度看板、路由器、独立升级器与自检脚本）
-- `installer/`：海外 VPS 直连官方源的一键安装脚本模板（`install.sh`）
+- `installer/`：海外 VPS 直连官方源的一键安装脚本（`install.sh`）与 `v2.4.x → v3.x` 免重填凭据一键就地迁移脚本（`migrate-v3.sh`）
 - `release-tools/`：密钥生成（`bootstrap_keys.py`）、环境初始化（`bootstrap_center.py`）、轻量发版（`release.py`）、组件巡检签名 CLI（`component_sync_cli.py`）与保留清理（`prune_releases.py`）
 - `scripts/`：静态密钥泄露扫描等工程脚本（`secret_scan.py`）
-- `tests/`：Gateway 单元/协议测试、Deployment Center 安全/迁移/组件同步测试、Playwright 浏览器 E2E 冒烟测试、Docker 3 OS × 4 场景安装器矩阵测试
+- `tests/`：Gateway 单元/协议/迁移测试、Deployment Center 安全/迁移/组件同步测试、Playwright 浏览器 E2E 冒烟测试、Docker 3 OS × 5 场景安装与就地迁移矩阵测试
 
 ---
 
@@ -267,9 +281,9 @@ mypy --python-version 3.10 gateway/codex_tg/ deployment-center/codex_deploy/ rel
 # 3. 字节码编译检查
 python -m compileall -q gateway/ deployment-center/ release-tools/ scripts/
 
-# 4. Shell 语法与 ShellCheck 检查（全部 4 个脚本）
-bash -n installer/install.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
-shellcheck installer/install.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
+# 4. Shell 语法与 ShellCheck 检查（全部 5 个脚本）
+bash -n installer/install.sh installer/migrate-v3.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
+shellcheck installer/install.sh installer/migrate-v3.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
 
 # 5. 依赖漏洞审计（独立隔离 venv 安装 pip-audit，与 CI 保持一致）与敏感凭据扫描
 python3 -m venv /tmp/codex-tg-audit-venv
@@ -286,7 +300,7 @@ pytest --ignore=tests/e2e_web --cov --cov-report=term-missing --cov-fail-under=8
 # 7. Deployment Center 浏览器 E2E 冒烟（Playwright）
 pytest tests/e2e_web/test_playwright_smoke.py -v
 
-# 8. 隔离 Docker 安装器矩阵（Ubuntu 22.04 / Ubuntu 24.04 / Debian 12 × 4 场景 = 12 用例）
+# 8. 隔离 Docker 安装与就地迁移矩阵（Ubuntu 22.04 / Ubuntu 24.04 / Debian 12 × 5 场景 A–E = 15 用例）
 bash tests/installer_matrix/run_matrix.sh --os ubuntu:22.04
 ```
 

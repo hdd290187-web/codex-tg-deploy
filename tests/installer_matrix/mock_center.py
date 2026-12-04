@@ -39,11 +39,13 @@ class MatrixState:
         fixtures_dir: Path,
         cache_dir: Path | None,
         state_dir: Path,
+        migrate_script_path: Path | None = None,
         active_version: str = "3.0.0",
         component_source: str = "upstream",
     ) -> None:
         self.public_base_url = public_base_url.rstrip("/")
         self.installer_path = installer_path
+        self.migrate_script_path = migrate_script_path
         self.releases_dir = releases_dir.resolve()
         self.fixtures_dir = fixtures_dir.resolve()
         self.cache_dir = cache_dir.resolve() if cache_dir is not None else None
@@ -52,6 +54,15 @@ class MatrixState:
 
         self.public_key_pem = (self.fixtures_dir / "release-public.pem").read_bytes()
         self.public_key_b64 = base64.b64encode(self.public_key_pem).decode("ascii")
+        config_pub_path = self.fixtures_dir / "config-template-public.pem"
+        self.config_public_key_pem: bytes | None = (
+            config_pub_path.read_bytes() if config_pub_path.is_file() else None
+        )
+        self.config_public_key_b64: str = (
+            base64.b64encode(self.config_public_key_pem).decode("ascii")
+            if self.config_public_key_pem is not None
+            else ""
+        )
         self.claim_template: dict[str, Any] = json.loads(
             (self.fixtures_dir / "claim-template.json").read_text(encoding="utf-8")
         )
@@ -120,6 +131,17 @@ class MatrixState:
             template.replace("__PUBLIC_BASE_URL__", self.public_base_url)
             .replace("__CLAIM_TOKEN__", token)
             .replace("__RELEASE_PUBLIC_KEY_B64__", self.public_key_b64)
+        )
+        return HTTPStatus.OK, rendered
+
+    def render_migrate_script(self) -> tuple[int, str]:
+        if self.migrate_script_path is None or not self.migrate_script_path.is_file():
+            return HTTPStatus.SERVICE_UNAVAILABLE, "migrate script template missing\n"
+        if not self.config_public_key_b64:
+            return HTTPStatus.SERVICE_UNAVAILABLE, "config template public key missing\n"
+        template = self.migrate_script_path.read_text(encoding="utf-8")
+        rendered = template.replace("__PUBLIC_BASE_URL__", self.public_base_url).replace(
+            "__CONFIG_PUBLIC_KEY_B64__", self.config_public_key_b64
         )
         return HTTPStatus.OK, rendered
 
@@ -317,10 +339,20 @@ def _make_handler(state: MatrixState) -> type[BaseHTTPRequestHandler]:
                 return {}
             return parsed if isinstance(parsed, dict) else {}
 
-        def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+        def _send_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            *,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             try:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
+                if extra_headers:
+                    for header_name, header_val in extra_headers.items():
+                        self.send_header(header_name, header_val)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -368,6 +400,15 @@ def _make_handler(state: MatrixState) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.NOT_FOUND, {"detail": "not found"})
                 else:
                     self._send_json(HTTPStatus.OK, record)
+                return
+            if path == "/codex-deploy/migrate-v3.sh":
+                status, text = state.render_migrate_script()
+                self._send_bytes(
+                    status,
+                    text.encode("utf-8"),
+                    "text/x-shellscript; charset=utf-8",
+                    extra_headers={"Cache-Control": "no-store"},
+                )
                 return
             if path.startswith("/codex-deploy/i/"):
                 token = path.split("/codex-deploy/i/", 1)[1]
@@ -444,6 +485,7 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--installer", type=Path, required=True)
+    parser.add_argument("--migrate-script", type=Path, default=None)
     parser.add_argument("--releases-dir", type=Path, required=True)
     parser.add_argument("--fixtures-dir", type=Path, required=True)
     parser.add_argument("--cache-dir", type=Path, default=None)
@@ -455,6 +497,7 @@ def main() -> int:
     state = MatrixState(
         public_base_url=f"http://{args.host}:{args.port}/codex-deploy",
         installer_path=args.installer,
+        migrate_script_path=args.migrate_script,
         releases_dir=args.releases_dir,
         fixtures_dir=args.fixtures_dir,
         cache_dir=args.cache_dir,

@@ -379,3 +379,31 @@ flowchart TB
   - 冷备 `v3.0.4` 线上 `deploy.db` 后在 `23.95.30.178:/opt/codex-deploy` 拉取 `v3.1.0`、执行迁移 `004`、签发 `codex-tg-3.1.0.tar.gz` + `latest.json(.sig)` 并重启 `codex-deploy.service`；
   - 线上实测核验 `https://gpt.cevyo.com/codex-deploy/` 新 UI 渲染、`/config-templates/latest.json(.sig)`（默认 `gpt-6.2-sol` 无 1.05M 写死且验签通过）与 `/releases/latest.json(.sig)`（`3.1.0` 静态直出）。
 - **可客观验证的验收标准**：GitHub Actions `v3.1.0` CI 7/7 绿灯；线上 `gpt.cevyo.com/codex-deploy/` 新 UI 实看无异常、公网签名资产验签全绿、`codex-deploy.service` & `component-sync.{timer,path}` 全 `active` 零报错。
+
+
+---
+
+## 八、`v3.1.1` 迭代计划：旧版 `v2.4.1` 免重填凭据一键就地迁移方案（方案 A）
+
+> **已由用户确认**：采用方案 A，提供托管在 Deployment Center 的 `curl -fsSL https://gpt.cevyo.com/codex-deploy/migrate-v3.sh | bash` 一键就地迁移脚本，无需重新绑 Bot 或重填中转站 Key，并同步修复 `install.sh` 漏删 `telegram-proxy.conf` 的 Bug。
+
+### 阶段 12（`v3.1.1`）：`migrate-v3.sh`、旧库工作区回填、`install.sh` 代理残留修复、CI/Docker 验收与线上发布
+- **依赖**：阶段 11
+- **交付物**：
+  1. **修复 `installer/install.sh` 遗漏项**：`cleanup_legacy_proxy_units()` 补充清理 `/etc/systemd/system/codex-tg.service.d/telegram-proxy.conf`（空目录一并清理）与 `/opt/codex-tg-proxy`，确保曾开过代理的老机覆盖重装不因 `Requires=codex-tg-proxy.service` 回滚；
+  2. **`gateway.db` v2.4.1 平滑工作区回填（显式迁移 `v5`）**：当迁移自旧 v2.4.1 库存在 `chats` 记录且尚无对应 `workspaces` 行时，自动回填 `dm:<chat_id>` 的 `cwd`、`engine`、`model`、`reasoning_effort`、`plan_reasoning_effort`、`claude_model`、`claude_effort` 与 `dm_cwd_sessions` 历史会话映射，迁移后无需手动 `/cd` / `/sessions`；
+  3. **一键就地迁移脚本 `installer/migrate-v3.sh` + `gateway/codex_tg/updater/migrate_helper.py`**（由 `GET /codex-deploy/migrate-v3.sh` 公开渲染输出，内嵌 `config-template-public.pem` 与 `PUBLIC_BASE_URL`，零凭据）：
+     - 前置安全校验：root/架构/Python 3.10+ 检查、旧环境检查、去代理环境变量直连 `api.telegram.org` 连通性预检（国内必须依赖代理的机器直接安全中止且零改动）、排他锁；
+     - 变更前完整 `0700` 冷备（含旧 `current`、`env`、systemd units + `telegram-proxy.conf`、`gateway.db` SQLite 热备、`config.toml`、`settings.json`、`codex-tg-updater`），任意失败触发自动原子回滚；
+     - 用老机现存 `/etc/codex-tg-release.pub` Ed25519 验签拉取 `latest.json(.sig)` 与 `components.json(.sig)`，安装新 venv + `Codex` + `Claude`（先于自检），保留原 Bot Token / `ALLOWED_*` / 中转站 `base_url` & API Key / `credentials.json` / `auth.json` / `~/.codex/sessions` / `~/.claude` / 用户目录，安全清洗旧代理与 `ResponsesAdapter` 遗留配置并写入 `/etc/codex-tg-config.pub`；
+     - 自检 + `/health` 通过后清理旧代理单元，升完后 `/update` 与 `/syncconfig` 立即可用；
+  4. **Deployment Center 路由与克制 UI 入口**：新增 `GET /codex-deploy/migrate-v3.sh` 并在首页右侧边栏增加可折叠的「从 v2.x 老版本一键迁移」复制卡片（保持 Linear/Vercel 极简风格零破坏）；
+  5. **完整测试、Docker 迁移验收矩阵与上线**：
+     - 单元测试覆盖迁移 `v5` 回填、`migrate_helper` 清洗旧 `config.toml`/`env`、`GET /codex-deploy/migrate-v3.sh` 与 Playwright 冒烟回归；
+     - 在 `tests/installer_matrix/` 扩展老版 v2.4.1 就地迁移场景（成功迁移保凭据/保会话/清 `telegram-proxy.conf`/回填工作区 + 自检失败 100% 原子回滚 + 不可直连 Telegram 零改动中止）；
+     - 升级版本至 `3.1.1`，推送 `main`/`v3.0`/Tag `v3.1.1`，确认 **GitHub Actions CI 7/7 绿灯**，冷备线上 DB 后切流部署至 `23.95.30.178` 并签发 `codex-tg-3.1.1.tar.gz`，公网复验 `https://gpt.cevyo.com/codex-deploy/migrate-v3.sh` 200 OK 且 `bash -n` 通过。
+- **可客观验证的验收标准**：
+  1. `bash -n` 与 `shellcheck` 检查 `installer/install.sh` 与 `installer/migrate-v3.sh` 零错误零警告；
+  2. 全量 `pytest`（覆盖率 ≥ 80%）、`ruff`、`mypy`（Py3.12 & Py3.10）、`compileall`、`secret_scan.py`、Playwright 冒烟全绿；
+  3. GitHub Actions `v3.1.1` CI 全部 **7/7 Job `completed / success`**（含 Ubuntu 22.04 / 24.04 / Debian 12 全量 Docker 矩阵含 v2.4.1 迁移与回滚用例）；
+  4. `23.95.30.178` 线上运行 `v3.1.1`，公网 `https://gpt.cevyo.com/codex-deploy/migrate-v3.sh` 返回 200 OK 且 `releases/latest.json(.sig)`（`3.1.1`）Ed25519 验签通过、服务零报错。

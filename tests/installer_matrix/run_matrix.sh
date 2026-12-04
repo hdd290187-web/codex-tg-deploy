@@ -5,7 +5,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 
 OS_CSV="ubuntu:22.04,ubuntu:24.04,debian:12"
-SCENARIOS_CSV="A,B,C,D"
+SCENARIOS_CSV="A,B,C,D,E"
 WORK_DIR=""
 DIRECT_UPSTREAM=0
 KEEP_WORK_DIR=0
@@ -20,7 +20,7 @@ Usage: run_matrix.sh [options]
 
 Options:
   --os <csv>            Comma-separated base OS images (default: ubuntu:22.04,ubuntu:24.04,debian:12)
-  --scenarios <csv>     Comma-separated scenarios from A,B,C,D (default: A,B,C,D)
+  --scenarios <csv>     Comma-separated scenarios from A,B,C,D,E (default: A,B,C,D,E)
   --work-dir <path>     Temporary working directory (default: /tmp/codex-tg-v3-matrix-XXXXXX)
   --direct-upstream     Disable shared asset cache; download upstream HTTPS in all scenarios
   --keep-work-dir       Do not delete the working directory on exit (debugging only)
@@ -119,7 +119,7 @@ if [ "$DIRECT_UPSTREAM" -eq 1 ]; then
     PREPARE_ARGS+=(--direct-upstream)
 fi
 
-printf '[matrix] Preparing signed Gateway 3.0.0/3.0.1 releases and upstream components.json...\n'
+printf '[matrix] Preparing signed Gateway 3.0.0/3.0.1/3.1.1 releases and upstream components.json...\n'
 "$HOST_PYTHON" "${PREPARE_ARGS[@]}"
 
 IFS=',' read -r -a OS_LIST <<<"$OS_CSV"
@@ -169,6 +169,7 @@ EOF
             -e MATRIX_SCENARIO="$scenario" \
             -e MATRIX_DIRECT_UPSTREAM="$DIRECT_UPSTREAM" \
             -v "$REPO_ROOT/installer/install.sh:/matrix-src/install.sh:ro" \
+            -v "$REPO_ROOT/installer/migrate-v3.sh:/matrix-src/migrate-v3.sh:ro" \
             -v "$SCRIPT_DIR:/matrix-bin:ro" \
             -v "$WORK_DIR/matrix:/matrix-data:ro" \
             -v "$WORK_DIR/pip-cache:/pip-cache" \

@@ -34,15 +34,16 @@ def test_fresh_database_pragmas_schema_and_idempotent_migrations(tmp_path: Path)
     db_path = tmp_path / "gateway.db"
     with UnifiedStorage(db_path, busy_timeout_ms=7500) as storage:
         assert storage.healthy() is True
-        assert storage.schema_version() == LATEST_SCHEMA_VERSION == 4
+        assert storage.schema_version() == LATEST_SCHEMA_VERSION == 5
 
         applied = storage.applied_migrations()
-        assert [m.version for m in applied] == [1, 2, 3, 4]
+        assert [m.version for m in applied] == [1, 2, 3, 4, 5]
         assert [m.name for m in applied] == [
             "v1_unified_core_schema",
             "v2_workspaces_groups_dm_cwd",
             "v3_goals_and_runtime_indexes",
             "v4_sanitize_goal_metadata",
+            "v5_backfill_legacy_chat_workspaces",
         ]
         for record, definition in zip(applied, MIGRATIONS, strict=True):
             assert record.checksum == compute_migration_checksum(definition)
@@ -135,28 +136,32 @@ def test_incremental_target_version_and_atomic_rollback_on_failure(tmp_path: Pat
         assert [m.version for m in applied_v3] == [3]
         assert db.schema_version() == 3
 
-        applied_v4 = db.migrate()
+        applied_v4 = db.migrate(target_version=4)
         assert [m.version for m in applied_v4] == [4]
         assert db.schema_version() == 4
 
-        # A failing custom migration v5 must roll back all DDL atomically.
-        def broken_v5(conn: sqlite3.Connection) -> None:
+        applied_v5 = db.migrate()
+        assert [m.version for m in applied_v5] == [5]
+        assert db.schema_version() == 5
+
+        # A failing custom migration v6 must roll back all DDL atomically.
+        def broken_v6(conn: sqlite3.Connection) -> None:
             conn.execute("CREATE TABLE temp_broken_table (id INTEGER PRIMARY KEY)")
-            raise RuntimeError("boom during v5")
+            raise RuntimeError("boom during v6")
 
         custom_catalog = (
             *MIGRATIONS,
             Migration(
-                version=5,
-                name="v5_broken",
+                version=6,
+                name="v6_broken",
                 description="Intentionally fails mid-transaction",
-                apply=broken_v5,
+                apply=broken_v6,
             ),
         )
-        with pytest.raises(RuntimeError, match="boom during v5"):
+        with pytest.raises(RuntimeError, match="boom during v6"):
             db.migrate(migrations=custom_catalog)
 
-        assert db.schema_version() == 4
+        assert db.schema_version() == 5
         with db.connect() as conn:
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_broken_table'"
@@ -230,12 +235,17 @@ def test_legacy_v241_database_upgrades_losslessly_and_guards_integrity(tmp_path:
         raw.close()
 
     with UnifiedStorage(db_path) as storage:
-        assert storage.schema_version() == 4
+        assert storage.schema_version() == 5
 
         # Legacy chat & task rows are preserved with default values for newly added columns.
         assert storage.sessions.thread_id(9) == "thr_legacy"
         assert storage.sessions.workdir(9, "codex") == "/"
         assert storage.sessions.workdir(9, "claude") == "/"
+        backfilled = storage.sessions.get_workspace(make_dm_workspace_key(9))
+        assert backfilled is not None
+        assert backfilled.session_id == "thr_legacy"
+        assert backfilled.cwd == "/"
+        assert backfilled.engine == "codex"
         legacy_task = storage.tasks.task(1, 9)
         assert legacy_task is not None
         assert legacy_task["text"] == "legacy v241 task"
@@ -957,7 +967,7 @@ async def test_async_repositories_delivered_resend_and_closed_db_guard(tmp_path:
     try:
         assert await storage.ahealthy() is True
         assert await storage.aschema_version() == LATEST_SCHEMA_VERSION
-        assert len(await storage.aapplied_migrations()) == 4
+        assert len(await storage.aapplied_migrations()) == 5
 
         await storage.db.aset_meta_batch({"alpha": "1", "beta": "2"})
         assert await storage.db.aget_meta("alpha") == "1"
@@ -1377,7 +1387,7 @@ def test_migration_v4_sanitizes_legacy_goal_metadata_and_is_idempotent(tmp_path:
         )
 
         # Upgrade smoothly from v3 -> v4.
-        applied_v4 = apply_migrations(conn)
+        applied_v4 = apply_migrations(conn, target_version=4)
         assert [m.version for m in applied_v4] == [4]
         assert applied_v4[0].name == "v4_sanitize_goal_metadata"
         assert int(conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]) == 4
@@ -1433,8 +1443,8 @@ def test_migration_v4_sanitizes_legacy_goal_metadata_and_is_idempotent(tmp_path:
         assert rows["g-non-dict"][0] == "{}"
         assert rows["g-corrupt"][0] == "{}"
 
-        # Re-running apply_migrations is strictly idempotent.
-        assert apply_migrations(conn) == []
+        # Re-running apply_migrations up to v4 is strictly idempotent.
+        assert apply_migrations(conn, target_version=4) == []
         rows_again = {
             str(r[0]): (str(r[1]), r[2])
             for r in conn.execute("SELECT goal_id, metadata_json, detail FROM goals").fetchall()
@@ -1527,6 +1537,312 @@ def test_redact_secret_patterns_adversarial_urls_headers_pem_and_basic_auth() ->
         redact_secret_patterns(creds_and_query_url)
         == "https://[REDACTED]@relay.example.com/v1?email=alice@example.com"
     )
+
+
+# ---------------------------------------------------------------------------
+# 9. Migration v5: Legacy v2.4.1 (1883594) backfill, idempotency & v1-v4 checksum lock
+# ---------------------------------------------------------------------------
+
+
+def test_historical_v1_to_v4_migration_checksums_remain_immutable() -> None:
+    expected = {
+        1: ("v1_unified_core_schema", "91c7fcecce82fa704c2a069a4cac6f2f2b4e962ca86c1b2bb6f86cb82e4f64bb"),
+        2: ("v2_workspaces_groups_dm_cwd", "17c2f5e643998b7ae3b89eb0ac14c9734e275d31f28950219e74243eddfa944d"),
+        3: ("v3_goals_and_runtime_indexes", "a1ee812fdcea76ad846c9def33a79429c539f6a844ef343f04dc4232f8f8d8b0"),
+        4: ("v4_sanitize_goal_metadata", "d2fd8fa9466b2b07a2eb6b5b3a88f7167b2a23ba3e6229124aa98ed0d28930c2"),
+    }
+    by_version = {m.version: m for m in MIGRATIONS}
+    for version, (name, checksum) in expected.items():
+        migration = by_version[version]
+        assert migration.name == name
+        assert compute_migration_checksum(migration) == checksum
+
+
+def test_migration_v5_backfills_authentic_v241_schema_and_protects_groups(tmp_path: Path) -> None:
+    from codex_tg.storage.migrations import _apply_v5_backfill_legacy_chat_workspaces
+    from codex_tg.workspace.manager import _copy_meta_dict
+
+    # Missing tables must be handled cleanly without error.
+    empty_conn = sqlite3.connect(tmp_path / "empty.db")
+    try:
+        _apply_v5_backfill_legacy_chat_workspaces(empty_conn)
+    finally:
+        empty_conn.close()
+
+    # Construct authentic v2.4.1 (commit 1883594) 10 tables + inbound_updates.
+    db_path = tmp_path / "authentic_v241.db"
+    raw = sqlite3.connect(db_path)
+    try:
+        raw.executescript(
+            """
+            CREATE TABLE chats (
+                chat_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                thread_id TEXT,
+                model TEXT,
+                reasoning_effort TEXT,
+                plan_reasoning_effort TEXT,
+                model_verified INTEGER NOT NULL DEFAULT 0,
+                active_engine TEXT NOT NULL DEFAULT 'codex',
+                claude_session_id TEXT,
+                claude_conversation_key TEXT,
+                claude_model TEXT,
+                claude_effort TEXT,
+                claude_verified INTEGER NOT NULL DEFAULT 0,
+                tavily_enabled INTEGER NOT NULL DEFAULT 0,
+                codex_cwd TEXT NOT NULL DEFAULT '/',
+                claude_cwd TEXT NOT NULL DEFAULT '/',
+                created_at INTEGER NOT NULL,
+                last_active_at INTEGER NOT NULL
+            );
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                thread_id TEXT,
+                thread_task_number INTEGER,
+                model TEXT,
+                reasoning_effort TEXT,
+                plan_reasoning_effort TEXT,
+                engine TEXT NOT NULL DEFAULT 'codex',
+                session_id TEXT,
+                effort TEXT,
+                text TEXT NOT NULL,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                completed_at INTEGER,
+                error TEXT,
+                final_response TEXT,
+                codex_prompt_ref TEXT,
+                endpoint_ref TEXT,
+                search_ref TEXT,
+                cwd TEXT NOT NULL DEFAULT '/',
+                output_dir TEXT,
+                files_collected INTEGER NOT NULL DEFAULT 0,
+                kind TEXT NOT NULL DEFAULT 'task',
+                source_ref TEXT,
+                FOREIGN KEY(chat_id) REFERENCES chats(chat_id)
+            );
+            CREATE TABLE thread_counters (
+                thread_id TEXT PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                last_task_number INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                last_selected_at INTEGER NOT NULL
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER,
+                kind TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE codex_prompt_state (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER,
+                length INTEGER NOT NULL DEFAULT 0,
+                sha256 TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER REFERENCES tasks(id),
+                chat_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                source_path TEXT NOT NULL,
+                stored_path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'READY',
+                error TEXT,
+                created_at INTEGER NOT NULL,
+                delivered_at INTEGER,
+                UNIQUE(task_id, source_path, sha256)
+            );
+            CREATE TABLE artifact_parts (
+                artifact_id INTEGER NOT NULL REFERENCES artifacts(id),
+                number INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                message_id INTEGER,
+                file_id TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(artifact_id, number)
+            );
+            CREATE TABLE upload_batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER UNIQUE REFERENCES tasks(id),
+                chat_id INTEGER NOT NULL,
+                mode TEXT NOT NULL,
+                group_id TEXT,
+                state TEXT NOT NULL DEFAULT 'OPEN',
+                updated_at REAL NOT NULL,
+                progress_id INTEGER
+            );
+            CREATE TABLE upload_members (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                batch_id INTEGER NOT NULL REFERENCES upload_batches(id),
+                message_json TEXT NOT NULL,
+                attachments_json TEXT,
+                error TEXT,
+                state TEXT NOT NULL DEFAULT 'PENDING',
+                PRIMARY KEY(chat_id, message_id)
+            );
+            CREATE TABLE inbound_updates (
+                update_id INTEGER PRIMARY KEY,
+                payload BLOB,
+                state TEXT NOT NULL,
+                replayable INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                error TEXT
+            );
+            INSERT INTO chats(
+                chat_id, user_id, thread_id, model, reasoning_effort, plan_reasoning_effort,
+                model_verified, active_engine, claude_session_id, claude_conversation_key,
+                claude_model, claude_effort, claude_verified, tavily_enabled,
+                codex_cwd, claude_cwd, created_at, last_active_at
+            ) VALUES
+                (101, 1001, 'thr_v241_codex', 'gpt-5.4', 'high', 'xhigh', 1, 'codex',
+                 'cld_v241_sess', 'cld_v241_sess', 'opus[1m]', 'max', 1, 1,
+                 '/srv/legacy-demo', '/srv/legacy-claude', 1700001000, 1700002000),
+                (202, 1002, 'thr_dirty', 'default', 'turbo-invalid', 'ultra', 0, 'claude',
+                 'cld_202_sess', 'cld_202_sess', 'bad model!!', 'godmode', 0, 1,
+                 'relative/unsafe', '/srv/newline\ninject', 1700003000, 1700004000),
+                (-100999888, 1001, 'thr_group_legacy', 'gpt-5.4', 'high', 'high', 0, 'codex',
+                 NULL, NULL, NULL, NULL, 0, 0,
+                 '/srv/group', '/srv/group', 1700005000, 1700006000);
+            INSERT INTO meta(key, value) VALUES('telegram_offset', '888');
+            """
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    with UnifiedStorage(db_path) as storage:
+        assert storage.schema_version() == 5
+        assert storage.inbox.get_offset() == 888
+
+        # Normal DM chat 101: both Codex and Claude settings/sessions backfilled accurately.
+        ws101 = storage.sessions.get_workspace("dm:101")
+        assert ws101 is not None
+        assert ws101.mode == "dm"
+        assert ws101.topic_id is None
+        assert ws101.engine == "codex"
+        assert ws101.cwd == "/srv/legacy-demo"
+        assert ws101.model == "gpt-5.4"
+        assert ws101.effort == "high"
+        assert ws101.plan_effort == "xhigh"
+        assert ws101.session_id == "thr_v241_codex"
+        assert ws101.created_at == 1700001000
+        assert ws101.updated_at == 1700002000
+        assert ws101.metadata["migrated_from_legacy_chats"] is True
+        assert ws101.metadata["sessions"] == {"codex": "thr_v241_codex", "claude": "cld_v241_sess"}
+        assert ws101.metadata["engine_settings"] == {
+            "codex": {"model": "gpt-5.4", "effort": "high", "plan_effort": "xhigh"},
+            "claude": {"model": "opus[1m]", "effort": "max", "plan_effort": None},
+        }
+        assert ws101.metadata["cwd_sessions"] == {
+            "codex": {"/srv/legacy-demo": "thr_v241_codex"},
+            "claude": {"/srv/legacy-claude": "cld_v241_sess"},
+        }
+        copied_meta = _copy_meta_dict(ws101.metadata)
+        assert copied_meta["engine_settings"] == ws101.metadata["engine_settings"]
+        assert copied_meta["sessions"] == ws101.metadata["sessions"]
+
+        dm_codex = storage.sessions.get_dm_cwd_session(101, "codex", "/srv/legacy-demo")
+        assert dm_codex is not None
+        assert dm_codex.session_id == "thr_v241_codex"
+        assert dm_codex.model == "gpt-5.4"
+        assert dm_codex.effort == "high"
+
+        dm_claude = storage.sessions.get_dm_cwd_session(101, "claude", "/srv/legacy-claude")
+        assert dm_claude is not None
+        assert dm_claude.session_id == "cld_v241_sess"
+        assert dm_claude.model == "opus[1m]"
+        assert dm_claude.effort == "max"
+
+        # Chat 202: invalid/"default" models, invalid efforts, and unsafe cwds safely sanitized.
+        ws202 = storage.sessions.get_workspace("dm:202")
+        assert ws202 is not None
+        assert ws202.engine == "claude"
+        assert ws202.cwd == "/"
+        assert ws202.model is None
+        assert ws202.effort is None
+        assert ws202.plan_effort is None
+        assert ws202.session_id == "cld_202_sess"
+        assert ws202.metadata["legacy_raw_model"] == "default"
+        assert ws202.metadata["legacy_raw_claude_model"] == "bad model!!"
+        assert ws202.metadata["engine_settings"]["codex"] == {
+            "model": None,
+            "effort": None,
+            "plan_effort": "ultra",
+        }
+        assert storage.sessions.get_dm_cwd_session(202, "codex", "/") is not None
+        assert storage.sessions.get_dm_cwd_session(202, "claude", "/") is not None
+
+        # Negative group chat_id must NEVER produce a fake dm: workspace.
+        assert storage.sessions.get_workspace("dm:-100999888") is None
+
+        # Strictly idempotent on re-run.
+        assert storage.db.migrate() == []
+        assert storage.sessions.get_workspace("dm:101") == ws101
+
+
+def test_migration_v5_preserves_existing_v3_workspaces_and_skips_authorized_groups(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "v4_to_v5_upgrade.db"
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        apply_migrations(conn, target_version=4)
+        now = int(time.time())
+        # Pre-existing v3 chat + workspace dm:303 with newer v3 settings.
+        conn.execute(
+            """
+            INSERT INTO chats(chat_id, user_id, thread_id, model, active_engine, codex_cwd, claude_cwd, created_at, last_active_at)
+            VALUES(303, 7, 'thr_old_should_not_overwrite', 'gpt-5.4', 'codex', '/old/path', '/', ?, ?),
+                  (404, 7, 'thr_bound_group_positive', 'gpt-5.4', 'codex', '/group/path', '/', ?, ?)
+            """,
+            (now, now, now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO workspaces(
+                workspace_key, chat_id, topic_id, mode, cwd, engine,
+                model, effort, plan_effort, session_id, metadata_json, created_at, updated_at
+            ) VALUES('dm:303', 303, NULL, 'dm', '/srv/v3-current', 'claude',
+                     'sonnet', 'high', NULL, 'cld_v3_active', '{"v3":true}', ?, ?)
+            """,
+            (now, now),
+        )
+        conn.execute(
+            "INSERT INTO authorized_groups(chat_id, title, bound_by_user_id, bound_at, active) VALUES(404, 'Bound', 7, ?, 1)",
+            (now,),
+        )
+
+        applied = apply_migrations(conn)
+        assert [m.version for m in applied] == [5]
+        assert applied[0].name == "v5_backfill_legacy_chat_workspaces"
+
+        # Existing v3 workspace dm:303 must stay untouched.
+        row303 = conn.execute(
+            "SELECT cwd, engine, session_id, metadata_json FROM workspaces WHERE workspace_key='dm:303'"
+        ).fetchone()
+        assert row303 == ("/srv/v3-current", "claude", "cld_v3_active", '{"v3":true}')
+
+        # Chat 404 registered in authorized_groups must NOT be backfilled into dm:404.
+        assert conn.execute("SELECT 1 FROM workspaces WHERE workspace_key='dm:404'").fetchone() is None
+    finally:
+        conn.close()
+
 
 
 

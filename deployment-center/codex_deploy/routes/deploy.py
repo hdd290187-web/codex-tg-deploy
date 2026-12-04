@@ -174,6 +174,19 @@ async def installer(request: Request, raw_token: str) -> PlainTextResponse:
     return PlainTextResponse(script, media_type="text/x-shellscript")
 
 
+@router.get(f"{PREFIX}/migrate-v3.sh", response_class=PlainTextResponse)
+async def migrate_v3_script(request: Request) -> PlainTextResponse:
+    try:
+        script = get_deploy_service(request).render_migrate_script()
+    except DeployServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from None
+    return PlainTextResponse(
+        script,
+        media_type="text/x-shellscript",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.post(f"{PREFIX}/api/install/claim/{{raw_token}}")
 async def claim(request: Request, raw_token: str, body: ClaimMetadata) -> dict[str, Any]:
     try:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build signed Gateway 3.0.0/3.0.1 releases, upstream components.json, and claim fixtures for Docker matrix."""
+"""Build signed Gateway 3.0.0/3.0.1/3.1.1 releases, upstream components.json, and claim fixtures for Docker matrix."""
 from __future__ import annotations
 
 import argparse
@@ -392,8 +392,11 @@ def prepare_matrix(
     private_key, public_key, public_pem = _generate_signing_keys(keys_dir, repo_root)
     pub_fixture = fixtures_dir / "release-public.pem"
     pub_fixture.write_bytes(public_pem)
+    cfg_pub_fixture = fixtures_dir / "config-template-public.pem"
+    shutil.copy2(keys_dir / "config-template-public.pem", cfg_pub_fixture)
     if os.name != "nt":
         pub_fixture.chmod(0o644)
+        cfg_pub_fixture.chmod(0o644)
 
     release_mod = _load_release_module(repo_root)
     manifest_300 = release_mod.publish(
@@ -408,7 +411,13 @@ def prepare_matrix(
         release_dir=releases_dir,
         keys_dir=keys_dir,
     )
-    for ver, man in (("3.0.0", manifest_300), ("3.0.1", manifest_301)):
+    manifest_311 = release_mod.publish(
+        "3.1.1",
+        project_root=repo_root,
+        release_dir=releases_dir,
+        keys_dir=keys_dir,
+    )
+    for ver, man in (("3.0.0", manifest_300), ("3.0.1", manifest_301), ("3.1.1", manifest_311)):
         size = int(man["size"])
         if size > MAX_GATEWAY_ARCHIVE_BYTES:
             raise RuntimeError(f"Gateway release {ver} exceeds 500 KiB limit ({size} bytes)")
@@ -482,6 +491,7 @@ def prepare_matrix(
         "gateway_releases": {
             "3.0.0": {"size": manifest_300["size"], "sha256": manifest_300["sha256"]},
             "3.0.1": {"size": manifest_301["size"], "sha256": manifest_301["sha256"]},
+            "3.1.1": {"size": manifest_311["size"], "sha256": manifest_311["sha256"]},
         },
         "codex_version": codex_section["version"],
         "claude_version": claude_section["version"],

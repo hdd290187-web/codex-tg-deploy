@@ -230,6 +230,11 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
         "#!/usr/bin/env bash\nBASE='__PUBLIC_BASE_URL__'\nTOKEN='__CLAIM_TOKEN__'\nKEY='__RELEASE_PUBLIC_KEY_B64__'\n",
         encoding="utf-8",
     )
+    migrate_script = tmp_path / "migrate-v3.sh"
+    migrate_script.write_text(
+        "#!/usr/bin/env bash\nPUBLIC_BASE_URL='__PUBLIC_BASE_URL__'\nCONFIG_PUBLIC_KEY_B64='__CONFIG_PUBLIC_KEY_B64__'\n",
+        encoding="utf-8",
+    )
 
     data_dir = tmp_path / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -506,6 +511,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#step-1-card")).to_be_visible(timeout=10000)
             sync_api.expect(tab1.locator("#components-card")).to_be_visible()
             sync_api.expect(tab1.locator("#recent-deployments")).to_be_visible()
+            sync_api.expect(tab1.locator("#legacy-migrate-card")).to_be_visible()
 
             # 2) Home layout order & collapsible optional cards defaults.
             step1_box = tab1.locator("#step-1-card").bounding_box()
@@ -517,6 +523,9 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             for step_num in (2, 3, 4):
                 assert tab1.locator(f"#toggle-step-{step_num}").get_attribute("aria-expanded") == "false"
                 sync_api.expect(tab1.locator(f"#panel-step-{step_num}")).to_be_hidden()
+            assert tab1.locator("#toggle-legacy-migrate").get_attribute("aria-expanded") == "false"
+            sync_api.expect(tab1.locator("#panel-legacy-migrate")).to_be_hidden()
+
             sync_api.expect(tab1.locator("#step-2-summary")).to_contain_text("gpt-6.2-sol")
             sync_api.expect(tab1.locator("#step-3-summary")).to_contain_text("sonnet")
             sync_api.expect(tab1.locator("#generate")).to_be_disabled()
@@ -524,6 +533,21 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
 
             # Verify no raw English status words anywhere on Home page.
             _assert_responsive_csp_and_clean(tab1, {"width": 1440, "height": 900}, "home-initial-desktop")
+
+            # Expand collapsible legacy v2.x migration card: verify command, copy interaction & zero overflow on desktop + mobile.
+            expected_migrate_cmd = f"curl -fsSL {live_center.base_url}/migrate-v3.sh | bash"
+            tab1.click("#toggle-legacy-migrate")
+            assert tab1.locator("#toggle-legacy-migrate").get_attribute("aria-expanded") == "true"
+            sync_api.expect(tab1.locator("#panel-legacy-migrate")).to_be_visible()
+            sync_api.expect(tab1.locator("#migrate-command")).to_have_text(expected_migrate_cmd)
+            tab1.click("#copy-migrate-command")
+            sync_api.expect(tab1.locator("#copy-migrate-command")).to_contain_text("已复制", timeout=3000)
+            _assert_responsive_csp_and_clean(tab1, {"width": 1440, "height": 900}, "home-migrate-expanded-desktop")
+            _assert_responsive_csp_and_clean(tab1, {"width": 390, "height": 844}, "home-migrate-expanded-mobile")
+            tab1.set_viewport_size({"width": 1440, "height": 900})
+            tab1.click("#toggle-legacy-migrate")
+            assert tab1.locator("#toggle-legacy-migrate").get_attribute("aria-expanded") == "false"
+            sync_api.expect(tab1.locator("#panel-legacy-migrate")).to_be_hidden()
 
             # 3) Step 1 Telegram verification -> pending start_url + copy -> reload preserves pending -> bind -> reload restores bound!
             tab1.fill("#bot-token", "888001:" + "E" * 30)

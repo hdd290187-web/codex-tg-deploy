@@ -38,6 +38,7 @@ async def home(request: Request) -> Response:
         "index.html",
         csrf=csrf,
         insecure=not settings.secure_cookie,
+        public_base_url=settings.public_base_url,
         latest_version=latest_version,
         efforts=MODEL_EFFORTS,
         plan_efforts=PLAN_EFFORTS,

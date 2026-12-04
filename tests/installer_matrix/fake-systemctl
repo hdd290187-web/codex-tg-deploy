@@ -99,6 +99,40 @@ stop_unit() {
     rm -f -- "$pid_file"
 }
 
+collect_requires() {
+    local unit="$1"
+    python3 - "/etc/systemd/system/$unit" "/etc/systemd/system/${unit}.d" <<'PY'
+import pathlib
+import sys
+
+unit_path = pathlib.Path(sys.argv[1])
+dropin_dir = pathlib.Path(sys.argv[2])
+files = [unit_path]
+if dropin_dir.is_dir():
+    files.extend(sorted(p for p in dropin_dir.glob("*.conf") if p.is_file()))
+
+requires = []
+for path in files:
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key.strip() == "Requires":
+            val = value.strip()
+            if not val:
+                requires.clear()
+            else:
+                requires.extend(val.split())
+
+seen = set()
+for item in requires:
+    if item not in seen:
+        seen.add(item)
+        print(item)
+PY
+}
+
 start_unit() {
     local unit="$1"
     if unit_is_active "$unit"; then
@@ -109,6 +143,33 @@ start_unit() {
         printf 'fake-systemctl: unit file not found: %s\n' "$unit_file" >&2
         return 1
     fi
+    case ":${FAKE_SYSTEMCTL_STACK:-}:" in
+        *":$unit:"*)
+            return 0
+            ;;
+    esac
+    local prev_stack="${FAKE_SYSTEMCTL_STACK:-}"
+    FAKE_SYSTEMCTL_STACK="${prev_stack:+${prev_stack}:}$unit"
+
+    local dep norm_dep
+    while IFS= read -r dep; do
+        [ -n "$dep" ] || continue
+        norm_dep=$(normalize_unit "$dep")
+        if ! unit_is_active "$norm_dep"; then
+            if [ ! -f "/etc/systemd/system/$norm_dep" ]; then
+                printf 'fake-systemctl: %s requires missing unit %s\n' "$unit" "$norm_dep" >&2
+                FAKE_SYSTEMCTL_STACK="$prev_stack"
+                return 1
+            fi
+            if ! start_unit "$norm_dep" || ! unit_is_active "$norm_dep"; then
+                printf 'fake-systemctl: %s failed to start required unit %s\n' "$unit" "$norm_dep" >&2
+                FAKE_SYSTEMCTL_STACK="$prev_stack"
+                return 1
+            fi
+        fi
+    done < <(collect_requires "$unit")
+    FAKE_SYSTEMCTL_STACK="$prev_stack"
+
     local pid_file="$STATE_DIR/$unit.pid"
     local log_file="$STATE_DIR/$unit.log"
     python3 - "$unit_file" "$pid_file" "$log_file" <<'PY'
@@ -121,6 +182,7 @@ import sys
 unit_path = pathlib.Path(sys.argv[1])
 pid_path = pathlib.Path(sys.argv[2])
 log_path = pathlib.Path(sys.argv[3])
+dropin_dir = unit_path.parent / f"{unit_path.name}.d"
 
 env = {
     "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -132,21 +194,32 @@ exec_start = ""
 env_files = []
 extra_envs = []
 
-for raw_line in unit_path.read_text(encoding="utf-8").splitlines():
-    line = raw_line.strip()
-    if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
-        continue
-    key, value = line.split("=", 1)
-    key = key.strip()
-    value = value.strip()
-    if key == "EnvironmentFile":
-        env_files.append(value)
-    elif key == "Environment":
-        extra_envs.append(value)
-    elif key == "WorkingDirectory":
-        workdir = value
-    elif key == "ExecStart":
-        exec_start = value
+config_files = [unit_path]
+if dropin_dir.is_dir():
+    config_files.extend(sorted(p for p in dropin_dir.glob("*.conf") if p.is_file()))
+
+for cfg_path in config_files:
+    for raw_line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key == "EnvironmentFile":
+            if not value:
+                env_files.clear()
+            else:
+                env_files.append(value)
+        elif key == "Environment":
+            if not value:
+                extra_envs.clear()
+            else:
+                extra_envs.append(value)
+        elif key == "WorkingDirectory":
+            workdir = value
+        elif key == "ExecStart":
+            exec_start = value
 
 for env_file in env_files:
     optional = env_file.startswith("-")
@@ -190,8 +263,19 @@ PY
 }
 
 case "$ACTION" in
-    daemon-reload)
+    daemon-reload|reset-failed)
         exit 0
+        ;;
+    is-enabled)
+        [ -n "$UNIT" ] || exit 1
+        norm=$(normalize_unit "$UNIT")
+        if [ -f "$STATE_DIR/$norm.enabled" ]; then
+            [ "$QUIET" -eq 1 ] || printf 'enabled\n'
+            exit 0
+        else
+            [ "$QUIET" -eq 1 ] || printf 'disabled\n'
+            exit 1
+        fi
         ;;
     is-active)
         [ -n "$UNIT" ] || exit 3

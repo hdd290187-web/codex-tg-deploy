@@ -975,19 +975,64 @@
     byId("deploy-form").scrollIntoView({ behavior: "smooth", block: "start" });
   });
 
-  byId("copy-command").addEventListener("click", async () => {
-    const text = byId("command").textContent;
-    const btn = byId("copy-command");
-    try {
-      await navigator.clipboard.writeText(text);
-      btn.textContent = "已复制";
-    } catch (_) {
-      btn.textContent = "请手动复制";
+  async function copyWithButtonFeedback(text, btn, defaultLabel) {
+    if (!btn) return;
+    const value = String(text || "").trim();
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      } catch (_) {
+        copied = false;
+      }
     }
-    setTimeout(() => {
-      btn.textContent = "复制命令";
+    if (!copied) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.className = "sr-only";
+        document.body.append(ta);
+        ta.select();
+        copied = Boolean(document.execCommand && document.execCommand("copy"));
+        ta.remove();
+      } catch (_) {
+        copied = false;
+      }
+    }
+    btn.textContent = copied ? "已复制" : "请手动复制";
+    if (btn._copyResetTimer) {
+      clearTimeout(btn._copyResetTimer);
+    }
+    btn._copyResetTimer = setTimeout(() => {
+      btn.textContent = defaultLabel;
+      btn._copyResetTimer = null;
     }, 1500);
+  }
+
+  byId("copy-command").addEventListener("click", async () => {
+    await copyWithButtonFeedback(byId("command").textContent, byId("copy-command"), "复制命令");
   });
+
+  /* Sidebar: Collapsible v2.x migration card */
+  const legacyMigrateTrigger = byId("toggle-legacy-migrate");
+  const legacyMigratePanel = byId("panel-legacy-migrate");
+  if (legacyMigrateTrigger && legacyMigratePanel) {
+    legacyMigrateTrigger.addEventListener("click", () => {
+      const currentlyOpen = legacyMigrateTrigger.getAttribute("aria-expanded") === "true";
+      legacyMigrateTrigger.setAttribute("aria-expanded", currentlyOpen ? "false" : "true");
+      legacyMigratePanel.classList.toggle("hidden", currentlyOpen);
+    });
+  }
+
+  const copyMigrateBtn = byId("copy-migrate-command");
+  if (copyMigrateBtn) {
+    copyMigrateBtn.addEventListener("click", async () => {
+      const cmdEl = byId("migrate-command");
+      await copyWithButtonFeedback(cmdEl ? cmdEl.textContent : "", copyMigrateBtn, "复制迁移命令");
+    });
+  }
 
   /* Sidebar: Components auto-tracking card */
   function setComponentFeedback(text, kind = "ok") {

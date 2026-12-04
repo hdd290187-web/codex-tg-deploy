@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.1.1]
+
+### In-Place `v2.4.1` → `v3.1.1` Credential-Preserving Migration (`migrate-v3.sh`)
+- **Zero-Reentry In-Place Migration Script (`installer/migrate-v3.sh`) & Config Upgrade Engine (`gateway/codex_tg/updater/migrate_helper.py`)**:
+  - Added a standalone in-place migration script hosted publicly by Deployment Center (`curl -fsSL https://<domain>/codex-deploy/migrate-v3.sh | bash`) so existing overseas direct-connect `v2.4.x` VPS installations can upgrade directly to `v3.x` without rebinding the Telegram Bot or re-entering relay API keys.
+  - Added read-only pre-flight guards (root/arch/Python 3.10+, existing install verification, `v3.x` idempotency guard advising `/update` unless `--force`, and proxy-stripped direct reachability probes to Telegram API & `latest.json` that abort with zero disk mutations on unreachable networks).
+  - Implemented `0700` pre-mutation cold backup (managed files, legacy proxy units/directories, SQLite online `.backup()` + post-stop byte-level snapshot), Ed25519 signature verification against the host's `/etc/codex-tg-release.pub`, SHA-256 verified Codex SDK/CLI & Claude Code CLI installation prior to selftest, `/etc/codex-tg-config.pub` provisioning, lossless config upgrades (`migrate_helper.py` preserving credentials while stripping proxy/Mihomo/Tavily/Adapter vars, recovering real upstream `base_url` from `credentials.json` when `config.toml` pointed at `127.0.0.1`, removing deprecated `multi_agent` / `1050000` / `850000` / `supports_websockets = false`, migrating `modelSettings.effortLevel`), and full byte-for-byte atomic rollback on any failure.
+- **Idempotent SQLite Schema Migration `v5` (`v5_backfill_legacy_chat_workspaces`)**:
+  - Added explicit migration `v5` in `gateway/codex_tg/storage/migrations.py` (keeping `v1`–`v4` definitions and checksums byte-for-byte immutable) to automatically backfill legacy `v2.4.1` `chats` rows (`codex_cwd`, `claude_cwd`, `active_engine`, `model`, `reasoning_effort`, `plan_reasoning_effort`, `claude_model`, `claude_effort`, `thread_id`, `claude_session_id`) into `workspaces` (`dm:<chat_id>`) and `dm_cwd_sessions` using `INSERT OR IGNORE`, while sanitizing invalid models/efforts/paths and strictly skipping negative or bound group `chat_id`s.
+- **Fixed `installer/install.sh` Legacy Proxy Drop-In Cleanup & Rollback Ordering**:
+  - Included `/etc/systemd/system/codex-tg.service.d/telegram-proxy.conf` and `/opt/codex-tg-proxy` in pre-install backup and rollback restoration, recorded legacy proxy active state (`OLD_PROXY_ACTIVE` / `OLD_PROXY_TIMER_ACTIVE`), removed `telegram-proxy.conf` before `systemctl daemon-reload` and service restart, and deferred destructive `cleanup_legacy_proxy_units()` until after selftest and `/health` pass so failures roll back cleanly to the previous proxy + Gateway stack.
+- **Deployment Center Public Route & Minimal Homepage Card**:
+  - Added unauthenticated `GET /codex-deploy/migrate-v3.sh` (`text/x-shellscript`, `Cache-Control: no-store`) rendering `PUBLIC_BASE_URL` and base64-encoded `config-template-public.pem` with strict PEM/placeholder guards and zero secret leakage.
+  - Added a collapsible "从 v2.x 老版本一键迁移" copy card to the homepage sidebar (`index.html`, `app.js`, `app.css`) with Playwright smoke coverage (`tests/e2e_web/test_playwright_smoke.py`).
+- **Expanded 3-OS Docker Installer & Migration Verification Matrix (Scenario E)**:
+  - Upgraded `tests/installer_matrix/fake-systemctl` to enforce `Requires=` drop-ins and extended `tests/installer_matrix/` (`run_scenario.sh`, `mock_center.py`, `prepare_matrix.py`, `run_matrix.sh`, `.github/workflows/quality.yml`) with Scenario B drop-in regression checks and Scenario E (`E3` pre-flight zero-mutation abort, `E2` forced selftest failure 100% atomic rollback to `v2.4.1`, and `E1` full `v2.4.1 → v3.1.1` migration + `v5` DB backfill + zero secret leakage) across Ubuntu 22.04, Ubuntu 24.04, and Debian 12.
+
 ## [3.1.0]
 
 ### Single-Source Model Defaults & Authoritative Config Template Cleanup

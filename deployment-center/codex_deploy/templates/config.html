@@ -5,23 +5,40 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf }}">
   <title>配置模板管理 · Codex TG 部署中心</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='18' font-weight='700' fill='%23ffffff'%3EC%3C/text%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Cpath d='M10 11l6 5-6 5M17 21h5' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="{{ prefix }}/static/app.css">
 </head>
 <body class="config-page">
+  {% set comp_cur = components_status.current %}
+  {% set comp_base = components_status.baseline %}
+
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <span class="brand-mark">C</span>
-        <div class="brand-meta">
-          <h1>配置模板管理</h1>
-          <p>Codex TG Deployment Center · v3.0 签名配置基线</p>
-        </div>
+      <div class="topbar-left">
+        <a class="brand" href="{{ prefix }}/">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="6 8 11 12 6 16"></polyline>
+              <line x1="13" y1="16" x2="18" y2="16"></line>
+            </svg>
+          </span>
+          <span class="brand-title">Codex TG 部署中心</span>
+        </a>
+        <nav class="topbar-nav" aria-label="主导航">
+          <a class="nav-tab" href="{{ prefix }}/">部署中心</a>
+          <a class="nav-tab is-active" href="{{ prefix }}/config" aria-current="page">配置模板</a>
+        </nav>
       </div>
-      <div class="header-actions">
-        <a class="header-nav-link" href="{{ prefix }}/">← 部署中心</a>
-        <span class="pill pill-success secure-badge-desktop">Ed25519 签名模板</span>
-        <button id="logout" class="button-quiet" type="button">退出</button>
+
+      <div class="topbar-right">
+        <div class="version-capsule" aria-label="组件版本摘要">
+          <span class="vc-item"><span class="vc-label">Gateway</span><span class="mono vc-val">{% if latest_version and latest_version[0].isdigit() %}v{{ latest_version }}{% else %}{{ latest_version }}{% endif %}</span></span>
+          <span class="vc-sep" aria-hidden="true"></span>
+          <span class="vc-item"><span class="vc-label">Codex</span><span class="mono vc-val">{{ comp_cur.codex_version or comp_base.codex_version }}</span></span>
+          <span class="vc-sep" aria-hidden="true"></span>
+          <span class="vc-item"><span class="vc-label">Claude</span><span class="mono vc-val">{{ comp_cur.claude_version or comp_base.claude_version }}</span></span>
+        </div>
+        <button id="logout" class="button-ghost" type="button">退出登录</button>
       </div>
     </div>
   </header>
@@ -31,100 +48,199 @@
     <div class="warning-banner">当前未启用 HTTPS，建议仅在受信任内网或本地调试环境使用。</div>
     {% endif %}
 
-    <section class="config-banner" aria-label="配置模板概览">
-      <div class="config-banner-copy">
-        <p class="eyebrow">SIGNED CONFIG TEMPLATES</p>
-        <h2>双引擎权威配置模板</h2>
-        <p>每次保存或回滚都会按 v3.0 规则校验并原子刷新 Ed25519 签名快照。新 VPS 安装自动应用当前模板；已有 VPS 在 Telegram 中执行 <code>/syncconfig</code> 进行三方安全合并。</p>
+    <section class="config-page-head" aria-label="配置模板概览">
+      <div class="config-head-copy">
+        <h1>权威配置模板</h1>
+        <p>每次保存或回滚均按 v3.1 规范校验并原子签发 Ed25519 快照；新 VPS 自动应用，已有 VPS 在 Telegram 执行 <code class="mono">/syncconfig</code> 三方安全合并。</p>
       </div>
-      <div class="banner-stat">
-        <span>签名清单版本</span>
-        <strong id="manifest-version" class="mono">读取中…</strong>
-        <small>三方合并 · 保留本地无冲突修改</small>
+      <div class="config-head-badges">
+        <span id="manifest-version" class="pill pill-accent mono">Manifest v0</span>
+        <span class="pill pill-success">Ed25519 签名就绪</span>
       </div>
     </section>
 
-    <div class="config-grid">
-      <section class="config-card" aria-label="Codex 配置模板">
-        <div class="config-card-head">
-          <div>
-            <span class="card-kicker">CODEX 0.174.0+</span>
-            <h2>Codex <code>config.toml</code></h2>
-            <p>模型、Provider（默认 HTTP SSE，按需启用 WebSocket）、Features 与多代理设置。</p>
+    <section class="ops-card config-workspace" aria-label="双引擎模板工作台">
+      <div class="workspace-tabs" role="tablist" aria-label="切换配置引擎">
+        <div class="workspace-tab-group">
+          <button id="tab-codex" class="engine-tab is-active" type="button" role="tab" aria-selected="true" aria-controls="pane-codex" data-engine="codex">
+            <span class="engine-tab-name">Codex</span>
+            <code class="engine-tab-file mono">config.toml</code>
+            <span id="codex-version" class="pill pill-neutral mono">v0</span>
+            <span id="codex-dirty-dot" class="dirty-dot hidden" title="有未保存修改" aria-label="Codex 有未保存修改"></span>
+          </button>
+          <button id="tab-claude" class="engine-tab" type="button" role="tab" aria-selected="false" aria-controls="pane-claude" data-engine="claude">
+            <span class="engine-tab-name">Claude Code</span>
+            <code class="engine-tab-file mono">settings.json</code>
+            <span id="claude-version" class="pill pill-neutral mono">v0</span>
+            <span id="claude-dirty-dot" class="dirty-dot hidden" title="有未保存修改" aria-label="Claude 有未保存修改"></span>
+          </button>
+        </div>
+        <span id="workspace-baseline-badge" class="baseline-tag mono">Codex {{ comp_base.codex_version }}+</span>
+      </div>
+
+      <!-- Codex Pane -->
+      <div id="pane-codex" class="workspace-pane" role="tabpanel" aria-labelledby="tab-codex">
+        <div class="managed-fields-bar" aria-label="Codex Gateway 托管字段说明">
+          <div class="managed-fields-head">
+            <span class="managed-badge">Gateway 托管字段</span>
+            <span class="managed-hint">以下字段由部署表单或 Gateway 运行时自动接管，禁止写入 API Key、Token 或私钥：</span>
           </div>
-          <span id="codex-version" class="pill pill-success mono">读取中</span>
+          <ul id="codex-managed-list" class="managed-fields-list"></ul>
         </div>
 
-        <textarea id="codex" class="code-editor" spellcheck="false" aria-label="Codex config.toml"></textarea>
+        <div class="editor-toolbar">
+          <div class="toolbar-row toolbar-history-row">
+            <select id="codex-history" class="history-select" aria-label="Codex 历史版本与归档模板"></select>
+            <div class="toolbar-btn-group">
+              <button id="load-codex" class="button-secondary" type="button">载入编辑器</button>
+              <button id="rollback-codex" class="button-secondary" type="button" disabled>回滚此版本</button>
+              <button id="diff-toggle-codex" class="button-ghost" type="button" aria-expanded="false" aria-controls="codex-diff-panel">对比 Diff</button>
+            </div>
+          </div>
 
-        <div class="editor-foot">
-          <span>禁止写入 API Key、Token 或私钥等凭据字段。</span>
-          <span id="codex-valid" class="pill pill-slate valid-state">待校验</span>
+          <p id="codex-rollback-hint" class="field-hint-sm toolbar-history-hint hidden"></p>
+
+          <div id="codex-rollback-confirm" class="inline-confirm toolbar-inline-confirm hidden" role="region" aria-label="Codex 回滚确认">
+            <p id="codex-rollback-confirm-text" class="inline-confirm-text"></p>
+            <div class="inline-confirm-actions">
+              <button id="codex-rollback-confirm-btn" class="button-danger" type="button">确认回滚</button>
+              <button id="codex-rollback-cancel-btn" class="button-ghost" type="button">取消</button>
+            </div>
+          </div>
+
+          <div class="toolbar-row toolbar-edit-row">
+            <div class="toolbar-btn-group">
+              <button id="format-codex" class="button-ghost" type="button">格式化</button>
+              <button id="reset-default-codex" class="button-ghost" type="button">恢复 v3.1 官方默认</button>
+              <button id="validate-codex" class="button-ghost" type="button">校验</button>
+            </div>
+            <div class="toolbar-publish-group">
+              <input id="codex-note" class="note-input" type="text" maxlength="240" placeholder="变更备注（可选）" aria-label="Codex 变更备注">
+              <button id="save-codex" class="button-primary" type="button">保存并签名发布</button>
+            </div>
+          </div>
         </div>
+
+        <div class="ide-wrapper">
+          <div class="ide-editor">
+            <div id="codex-gutter" class="ide-gutter mono" aria-hidden="true">1</div>
+            <div class="ide-stage">
+              <pre id="codex-highlight" class="ide-highlight mono" aria-hidden="true"><code></code></pre>
+              <textarea id="codex" class="ide-textarea code-editor mono" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off" aria-label="Codex config.toml"></textarea>
+            </div>
+          </div>
+          <div class="ide-statusbar">
+            <div class="ide-status-left">
+              <span id="codex-cursor" class="mono">行 1, 列 1</span>
+              <span class="status-sep" aria-hidden="true">·</span>
+              <span id="codex-stats" class="mono">0 行 · 0 字符</span>
+              <span id="codex-dirty-text" class="dirty-text hidden">未保存修改</span>
+            </div>
+            <div class="ide-status-right">
+              <span id="codex-valid" class="pill pill-neutral valid-state">待校验</span>
+            </div>
+          </div>
+        </div>
+
         <ul id="codex-valid-errors" class="validation-errors hidden" role="alert"></ul>
 
-        <div class="editor-actions">
-          <button id="save-codex" type="button">保存为新版本</button>
-          <select id="codex-history" aria-label="Codex 历史版本"></select>
-          <button id="rollback-codex" class="button-secondary" type="button">回滚</button>
+        <section id="codex-diff-panel" class="diff-panel hidden" aria-label="Codex 配置差异对比">
+          <div class="diff-panel-head">
+            <span id="codex-diff-title" class="diff-panel-title">差异对比</span>
+            <span id="codex-diff-stats" class="diff-panel-stats mono"></span>
+          </div>
+          <div id="codex-diff" class="diff-view mono"></div>
+        </section>
+      </div>
+
+      <!-- Claude Pane -->
+      <div id="pane-claude" class="workspace-pane hidden" role="tabpanel" aria-labelledby="tab-claude">
+        <div class="managed-fields-bar" aria-label="Claude Gateway 托管字段说明">
+          <div class="managed-fields-head">
+            <span class="managed-badge">Gateway 托管字段与 CLI 参数</span>
+            <span class="managed-hint">启动 Claude Code 时 Gateway 自动注入 CLI 参数 <code class="mono">--model</code> / <code class="mono">--effort</code> / <code class="mono">--autocompact</code> / <code class="mono">--permission-mode</code> / <code class="mono">--forward-subagent-text</code> / <code class="mono">--mcp-config</code>：</span>
+          </div>
+          <ul id="claude-managed-list" class="managed-fields-list"></ul>
         </div>
 
-        <div id="codex-rollback-confirm" class="inline-confirm hidden" role="region" aria-label="Codex 回滚确认">
-          <p id="codex-rollback-confirm-text" class="inline-confirm-text"></p>
-          <div class="inline-confirm-actions">
-            <button id="codex-rollback-confirm-btn" class="button-danger" type="button">确认回滚</button>
-            <button id="codex-rollback-cancel-btn" class="button-quiet" type="button">取消</button>
+        <div class="editor-toolbar">
+          <div class="toolbar-row toolbar-history-row">
+            <select id="claude-history" class="history-select" aria-label="Claude 历史版本与归档模板"></select>
+            <div class="toolbar-btn-group">
+              <button id="load-claude" class="button-secondary" type="button">载入编辑器</button>
+              <button id="rollback-claude" class="button-secondary" type="button" disabled>回滚此版本</button>
+              <button id="diff-toggle-claude" class="button-ghost" type="button" aria-expanded="false" aria-controls="claude-diff-panel">对比 Diff</button>
+            </div>
+          </div>
+
+          <p id="claude-rollback-hint" class="field-hint-sm toolbar-history-hint hidden"></p>
+
+          <div id="claude-rollback-confirm" class="inline-confirm toolbar-inline-confirm hidden" role="region" aria-label="Claude 回滚确认">
+            <p id="claude-rollback-confirm-text" class="inline-confirm-text"></p>
+            <div class="inline-confirm-actions">
+              <button id="claude-rollback-confirm-btn" class="button-danger" type="button">确认回滚</button>
+              <button id="claude-rollback-cancel-btn" class="button-ghost" type="button">取消</button>
+            </div>
+          </div>
+
+          <div class="toolbar-row toolbar-edit-row">
+            <div class="toolbar-btn-group">
+              <button id="format-claude" class="button-ghost" type="button">格式化</button>
+              <button id="reset-default-claude" class="button-ghost" type="button">恢复 v3.1 官方默认</button>
+              <button id="validate-claude" class="button-ghost" type="button">校验</button>
+            </div>
+            <div class="toolbar-publish-group">
+              <input id="claude-note" class="note-input" type="text" maxlength="240" placeholder="变更备注（可选）" aria-label="Claude 变更备注">
+              <button id="save-claude" class="button-primary" type="button">保存并签名发布</button>
+            </div>
           </div>
         </div>
 
-        <pre id="codex-diff" class="diff-box" aria-label="Codex 配置差异预览"></pre>
-      </section>
-
-      <section class="config-card" aria-label="Claude 配置模板">
-        <div class="config-card-head">
-          <div>
-            <span class="card-kicker">CLAUDE CODE 2.1.332+</span>
-            <h2>Claude <code>settings.json</code></h2>
-            <p>模型、5 档 Effort、权限模式、MCP 与行为开关。</p>
+        <div class="ide-wrapper">
+          <div class="ide-editor">
+            <div id="claude-gutter" class="ide-gutter mono" aria-hidden="true">1</div>
+            <div class="ide-stage">
+              <pre id="claude-highlight" class="ide-highlight mono" aria-hidden="true"><code></code></pre>
+              <textarea id="claude" class="ide-textarea code-editor mono" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" wrap="off" aria-label="Claude settings.json"></textarea>
+            </div>
           </div>
-          <span id="claude-version" class="pill pill-success mono">读取中</span>
+          <div class="ide-statusbar">
+            <div class="ide-status-left">
+              <span id="claude-cursor" class="mono">行 1, 列 1</span>
+              <span class="status-sep" aria-hidden="true">·</span>
+              <span id="claude-stats" class="mono">0 行 · 0 字符</span>
+              <span id="claude-dirty-text" class="dirty-text hidden">未保存修改</span>
+            </div>
+            <div class="ide-status-right">
+              <span id="claude-valid" class="pill pill-neutral valid-state">待校验</span>
+            </div>
+          </div>
         </div>
 
-        <textarea id="claude" class="code-editor" spellcheck="false" aria-label="Claude settings.json"></textarea>
-
-        <div class="editor-foot">
-          <span>禁止写入 API Key、Token 或私钥等凭据字段。</span>
-          <span id="claude-valid" class="pill pill-slate valid-state">待校验</span>
-        </div>
         <ul id="claude-valid-errors" class="validation-errors hidden" role="alert"></ul>
 
-        <div class="editor-actions">
-          <button id="save-claude" type="button">保存为新版本</button>
-          <select id="claude-history" aria-label="Claude 历史版本"></select>
-          <button id="rollback-claude" class="button-secondary" type="button">回滚</button>
-        </div>
-
-        <div id="claude-rollback-confirm" class="inline-confirm hidden" role="region" aria-label="Claude 回滚确认">
-          <p id="claude-rollback-confirm-text" class="inline-confirm-text"></p>
-          <div class="inline-confirm-actions">
-            <button id="claude-rollback-confirm-btn" class="button-danger" type="button">确认回滚</button>
-            <button id="claude-rollback-cancel-btn" class="button-quiet" type="button">取消</button>
+        <section id="claude-diff-panel" class="diff-panel hidden" aria-label="Claude 配置差异对比">
+          <div class="diff-panel-head">
+            <span id="claude-diff-title" class="diff-panel-title">差异对比</span>
+            <span id="claude-diff-stats" class="diff-panel-stats mono"></span>
           </div>
-        </div>
-
-        <pre id="claude-diff" class="diff-box" aria-label="Claude 配置差异预览"></pre>
-      </section>
-    </div>
-
-    <div id="config-error" class="config-toast" role="alert" aria-live="polite"></div>
+          <div id="claude-diff" class="diff-view mono"></div>
+        </section>
+      </div>
+    </section>
 
     <section class="config-help" aria-label="同步说明">
       <strong>同步与生效方式</strong>
-      <span>新部署：Installer 自动应用当前签名配置模板。</span>
-      <span>已有 VPS：在 Telegram 中执行 <code>/syncconfig</code> 触发三方安全合并与冲突处理。</span>
-      <span>迁移留存：v2.4.1 旧模板仅保留用于差异对比，按 v3.0 校验修正后方可保存。</span>
+      <span>新部署：安装脚本自动应用当前签名配置模板。</span>
+      <span>已有 VPS：在 Telegram 中执行 <code class="mono">/syncconfig</code> 触发三方安全合并与冲突处理。</span>
+      <span>归档留存：历史旧版模板仅供载入或差异对比，通过 v3.1 校验后方可签发。</span>
     </section>
   </main>
+
+  <div id="config-error" class="floating-toast hidden" role="status" aria-live="polite">
+    <span id="config-error-text" class="floating-toast-text"></span>
+    <button id="toast-close" class="toast-close-btn" type="button" aria-label="关闭提示">×</button>
+  </div>
 
   <script src="{{ prefix }}/static/config.js" defer></script>
 </body>

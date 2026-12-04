@@ -106,10 +106,12 @@ async def bind_telegram(
     except TelegramError as exc:
         raise HTTPException(status_code=409, detail=redact(str(exc), str(secret["bot_token"]))) from exc
     request.app.state.db.update_binding_poll(session.id_hash, offset, user_id, chat_id)
+    challenge = str(secret.get("challenge", ""))
     return {
         "verified": True,
         "bound": user_id is not None,
-        "start_command": "/start " + str(secret.get("challenge", "请重新验证")),
+        "start_command": "/start " + (challenge or "请重新验证"),
+        "start_url": f"https://t.me/{row['username']}?start={challenge}" if challenge else "",
         "bot": {"id": row["bot_id"], "username": row["username"], "name": row["display_name"]},
         "user_id": user_id,
         "chat_id": chat_id,

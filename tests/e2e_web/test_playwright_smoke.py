@@ -1,14 +1,15 @@
-"""Real Chromium headless E2E smoke test for Codex TG Deployment Center v3.0."""
+"""Real Chromium headless E2E test for Codex TG Deployment Center v3.1 UI & interactions."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import socket
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -32,12 +33,16 @@ from codex_deploy.services.component_sync import (
     VerificationReport,
     WheelAsset,
 )
+from codex_deploy.services.provider_service import ProviderModelsRequest, ProviderModelsService
 from codex_deploy.telegram import TelegramAPI
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
 E2E_PASSWORD = "playwright-smoke-passphrase"
 _FAST_HASH = PasswordHasher(time_cost=1, memory_cost=16384, parallelism=1).hash(E2E_PASSWORD)
+_RAW_ENGLISH_STATUS_RE = re.compile(
+    r"\b(?:IDLE|NO_UPDATE|CLAIMED|BLOCKED|WAITING|PENDING|RUNNING|SUCCEEDED|EXPIRED)\b"
+)
 
 
 def _free_port() -> int:
@@ -168,7 +173,6 @@ def _discover_local_chromium_executables() -> list[Path]:
     for root in roots:
         if not root.is_dir():
             continue
-        # Prefer full chromium builds, then headless_shell builds (newest revision first).
         for pattern in (
             "chromium-*/chrome-win*/chrome.exe",
             "chromium-*/chrome-linux*/chrome",
@@ -202,6 +206,7 @@ class LiveCenterHarness:
     base_url: str
     r1_id: str
     r2_id: str
+    allow_bind: list[bool] = field(default_factory=lambda: [False])
 
 
 @pytest.fixture
@@ -215,10 +220,10 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
     releases_dir = tmp_path / "releases"
     releases_dir.mkdir(parents=True, exist_ok=True)
     latest_bytes = json.dumps(
-        {"version": "3.0.0", "archive": "codex-tg-3.0.0.tar.gz", "sha256": "c" * 64}
+        {"version": "3.1.0", "archive": "codex-tg-3.1.0.tar.gz", "sha256": "c" * 64}
     ).encode("utf-8")
     (releases_dir / "latest.json").write_bytes(latest_bytes)
-    (releases_dir / "codex-tg-3.0.0.json").write_bytes(latest_bytes)
+    (releases_dir / "codex-tg-3.1.0.json").write_bytes(latest_bytes)
 
     installer = tmp_path / "install.sh"
     installer.write_text(
@@ -267,15 +272,34 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
         summary="沙箱自检未通过：Claude CLI 2.2.0 缺少 --autocompact / --forward-subagent-text",
     )
 
-    # Patch Telegram API for deterministic bot verification & binding.
+    # Deterministic, controllable Telegram verification & binding.
+    allow_bind = [False]
+
     async def fake_prepare(_self: TelegramAPI) -> tuple[dict[str, Any], int, bool]:
         return {"id": 888001, "username": "e2e_ops_bot", "first_name": "E2E Ops Bot"}, 1, False
 
     async def fake_poll(_self: TelegramAPI, offset: int, challenge: str) -> tuple[int, int | None, int | None]:
-        return offset + 1, 10001, 10001
+        if allow_bind[0]:
+            return offset + 1, 10001, 10001
+        return offset, None, None
 
     monkeypatch.setattr(TelegramAPI, "prepare_binding", fake_prepare)
     monkeypatch.setattr(TelegramAPI, "poll_start", fake_poll)
+
+    # Deterministic ProviderModelsService.fetch_models mock for Codex & Claude probes.
+    async def fake_fetch_models(_self: ProviderModelsService, req: ProviderModelsRequest) -> dict[str, Any]:
+        models = ["gpt-6.2-relay-pro", "gpt-6.2-sol"] if req.engine == "codex" else ["claude-opus-4-6[1m]", "sonnet"]
+        return {
+            "ok": True,
+            "engine": req.engine,
+            "latency_ms": 42,
+            "count": len(models),
+            "models": models,
+            "items": [{"id": m, "display_name": m} for m in models],
+            "endpoint": f"{req.base_url.rstrip('/')}/models",
+        }
+
+    monkeypatch.setattr(ProviderModelsService, "fetch_models", fake_fetch_models)
 
     settings = Settings(
         password_hash=_FAST_HASH,
@@ -296,7 +320,6 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
     )
     app = create_app(settings)
 
-    # Lightweight privileged worker watching trigger_path to emulate systemd .path unit.
     stop_worker = threading.Event()
 
     def trigger_worker() -> None:
@@ -336,7 +359,12 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
         raise RuntimeError("Local Uvicorn Deployment Center did not become ready in time")
 
     try:
-        yield LiveCenterHarness(base_url=base_url, r1_id=r1_id, r2_id=r2_id)
+        yield LiveCenterHarness(
+            base_url=base_url,
+            r1_id=r1_id,
+            r2_id=r2_id,
+            allow_bind=allow_bind,
+        )
     finally:
         stop_worker.set()
         server.should_exit = True
@@ -344,7 +372,7 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
         server_thread.join(timeout=5.0)
 
 
-def _assert_responsive_and_clean(page: Any, viewport: dict[str, int], label: str) -> None:
+def _assert_responsive_csp_and_clean(page: Any, viewport: dict[str, int], label: str) -> None:
     page.set_viewport_size(viewport)
     page.wait_for_timeout(120)
     metrics = page.evaluate(
@@ -362,6 +390,16 @@ def _assert_responsive_and_clean(page: Any, viewport: dict[str, int], label: str
                     smallButtons.push({ id: btn.id || btn.textContent.trim(), height: rect.height });
                 }
             }
+            const inlineStyleNodes = document.querySelectorAll('[style]').length;
+            const inlineScriptNodes = document.querySelectorAll('script:not([src])').length;
+            const inlineStyleTags = document.querySelectorAll('style').length;
+            const externalAssets = [];
+            for (const node of document.querySelectorAll('link[href], script[src], img[src]')) {
+                const url = node.getAttribute('href') || node.getAttribute('src') || '';
+                if (/^https?:\\/\\//i.test(url) && !url.startsWith(window.location.origin)) {
+                    externalAssets.push(url);
+                }
+            }
             const legacySelectors = [
                 '.network-fieldset',
                 '.segmented-control',
@@ -371,25 +409,40 @@ def _assert_responsive_and_clean(page: Any, viewport: dict[str, int], label: str
                 '[id*="proxy" i]'
             ];
             const legacyFound = legacySelectors.filter((sel) => document.querySelector(sel) !== null);
-            const bodyText = (document.body.innerText || '').toLowerCase();
-            const legacyWords = ['tavily', 'wheelhouse', '代理订阅', '/configstatus', '/endpoint'].filter((w) => bodyText.includes(w));
+            const bodyText = document.body.innerText || '';
+            const lowerBody = bodyText.toLowerCase();
+            const legacyWords = ['tavily', 'wheelhouse', '代理订阅', '/configstatus', '/endpoint'].filter(
+                (w) => lowerBody.includes(w)
+            );
             return {
                 scrollWidth: doc.scrollWidth,
                 clientWidth: doc.clientWidth,
                 overflow,
                 smallButtons,
+                inlineStyleNodes,
+                inlineScriptNodes,
+                inlineStyleTags,
+                externalAssets,
                 legacyFound,
                 legacyWords,
+                bodyText,
             };
         }"""
     )
     assert metrics["scrollWidth"] <= metrics["clientWidth"] + 1, f"{label} horizontal overflow: {metrics}"
     assert metrics["smallButtons"] == [], f"{label} buttons below 36px height: {metrics['smallButtons']}"
+    assert metrics["inlineStyleNodes"] == 0, f"{label} found inline style= attributes"
+    assert metrics["inlineScriptNodes"] == 0, f"{label} found inline <script> tags"
+    assert metrics["inlineStyleTags"] == 0, f"{label} found inline <style> tags"
+    assert metrics["externalAssets"] == [], f"{label} found external CDN assets: {metrics['externalAssets']}"
     assert metrics["legacyFound"] == [], f"{label} legacy DOM elements found: {metrics['legacyFound']}"
     assert metrics["legacyWords"] == [], f"{label} legacy text found: {metrics['legacyWords']}"
+    if label.startswith("home-"):
+        raw_hits = _RAW_ENGLISH_STATUS_RE.findall(metrics["bodyText"])
+        assert raw_hits == [], f"{label} exposed raw English status words: {raw_hits}"
 
 
-def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness) -> None:
+def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tmp_path: Path) -> None:
     console_errors: list[str] = []
     page_errors: list[str] = []
     bad_responses: list[tuple[int, str]] = []
@@ -418,115 +471,273 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness) ->
 
     with sync_api.sync_playwright() as p:
         browser = _launch_chromium(p)
-        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
         try:
-            # 1) Login page: responsive check, wrong password shows error, correct password logs in.
+            # 1) Login page: zero empty error hole, password visibility toggle, error handling, login.
             tab1 = context.new_page()
             attach_listeners(tab1)
             tab1.goto(f"{live_center.base_url}/", wait_until="networkidle")
             sync_api.expect(tab1.locator("#login-form")).to_be_visible()
-            _assert_responsive_and_clean(tab1, {"width": 390, "height": 844}, "login-mobile")
-            _assert_responsive_and_clean(tab1, {"width": 1440, "height": 1000}, "login-desktop")
+            sync_api.expect(tab1.locator("#login-error")).to_be_hidden()
+            assert tab1.locator("#login-error").bounding_box() is None
+
+            # Password eye toggle switches type & aria-pressed cleanly.
+            assert tab1.locator("#password").get_attribute("type") == "password"
+            assert tab1.locator("#toggle-password").get_attribute("aria-pressed") == "false"
+            tab1.click("#toggle-password")
+            assert tab1.locator("#password").get_attribute("type") == "text"
+            assert tab1.locator("#toggle-password").get_attribute("aria-pressed") == "true"
+            tab1.click("#toggle-password")
+            assert tab1.locator("#password").get_attribute("type") == "password"
+            assert tab1.locator("#toggle-password").get_attribute("aria-pressed") == "false"
+
+            _assert_responsive_csp_and_clean(tab1, {"width": 390, "height": 844}, "login-mobile")
+            _assert_responsive_csp_and_clean(tab1, {"width": 1440, "height": 900}, "login-desktop")
 
             allow_login_401[0] = True
             tab1.fill("#password", "wrong-password-123")
             tab1.click("#login-submit")
+            sync_api.expect(tab1.locator("#login-error")).to_be_visible()
             sync_api.expect(tab1.locator("#login-error")).to_contain_text("密码错误")
             allow_login_401[0] = False
 
             tab1.fill("#password", E2E_PASSWORD)
             tab1.press("#password", "Enter")
-            sync_api.expect(tab1.locator("#components-card")).to_be_visible(timeout=10000)
-            sync_api.expect(tab1.locator("#deploy-form")).to_be_visible()
+            sync_api.expect(tab1.locator("#step-1-card")).to_be_visible(timeout=10000)
+            sync_api.expect(tab1.locator("#components-card")).to_be_visible()
             sync_api.expect(tab1.locator("#recent-deployments")).to_be_visible()
 
-            # 2) Concurrent dual-tab workflow: open /config in Tab 2 alongside Tab 1.
+            # 2) Home layout order & collapsible optional cards defaults.
+            step1_box = tab1.locator("#step-1-card").bounding_box()
+            step2_box = tab1.locator("#step-2-card").bounding_box()
+            assert step1_box is not None and step2_box is not None
+            assert step1_box["y"] < step2_box["y"], "Step 1 Telegram card must appear above Step 2"
+
+            # Optional cards collapsed by default with authoritative template summaries.
+            for step_num in (2, 3, 4):
+                assert tab1.locator(f"#toggle-step-{step_num}").get_attribute("aria-expanded") == "false"
+                sync_api.expect(tab1.locator(f"#panel-step-{step_num}")).to_be_hidden()
+            sync_api.expect(tab1.locator("#step-2-summary")).to_contain_text("gpt-6.2-sol")
+            sync_api.expect(tab1.locator("#step-3-summary")).to_contain_text("sonnet")
+            sync_api.expect(tab1.locator("#generate")).to_be_disabled()
+            sync_api.expect(tab1.locator("#generate-hint")).to_contain_text("请先完成步骤 1")
+
+            # Verify no raw English status words anywhere on Home page.
+            _assert_responsive_csp_and_clean(tab1, {"width": 1440, "height": 900}, "home-initial-desktop")
+
+            # 3) Step 1 Telegram verification -> pending start_url + copy -> reload preserves pending -> bind -> reload restores bound!
+            tab1.fill("#bot-token", "888001:" + "E" * 30)
+            tab1.click("#verify-bot")
+            sync_api.expect(tab1.locator("#bot-start-link")).to_be_visible(timeout=5000)
+            start_href = tab1.locator("#bot-start-link").get_attribute("href")
+            assert start_href and start_href.startswith("https://t.me/e2e_ops_bot?start=")
+            sync_api.expect(tab1.locator("#copy-start-cmd")).to_be_visible()
+
+            # Reload while still waiting: GET /api/telegram/bind must restore pending state & start_url!
+            tab1.reload(wait_until="networkidle")
+            sync_api.expect(tab1.locator("#bot-start-link")).to_be_visible(timeout=5000)
+            reloaded_href = tab1.locator("#bot-start-link").get_attribute("href")
+            assert reloaded_href == start_href
+
+            # Allow Telegram bind to succeed; poll switches UI to emerald bound state & enables Generate.
+            live_center.allow_bind[0] = True
+            sync_api.expect(tab1.locator("#bot-status")).to_contain_text("User ID 已识别", timeout=8000)
+            sync_api.expect(tab1.locator("#generate")).to_be_enabled(timeout=5000)
+            sync_api.expect(tab1.locator("#generate-hint")).to_be_hidden()
+
+            # Reload after bound: GET /api/telegram/bind auto-restores bound card & enabled Generate!
+            tab1.reload(wait_until="networkidle")
+            sync_api.expect(tab1.locator("#bot-status")).to_contain_text("User ID 已识别", timeout=8000)
+            sync_api.expect(tab1.locator("#generate")).to_be_enabled(timeout=5000)
+
+            # 4) Open Tab 2 (/config) concurrently with Tab 1 to test unified config workbench & dual-tab CSRF.
             tab2 = context.new_page()
             attach_listeners(tab2)
             tab2.goto(f"{live_center.base_url}/config", wait_until="networkidle")
             sync_api.expect(tab2.locator("#codex")).to_be_visible()
-            sync_api.expect(tab2.locator("#claude")).to_be_visible()
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验通过", timeout=5000)
-            sync_api.expect(tab2.locator("#claude-valid")).to_contain_text("校验通过", timeout=5000)
+            sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
+            sync_api.expect(tab2.locator("#codex-gutter")).to_contain_text("1")
+            assert tab2.locator("#codex-highlight .tok-key, #codex-highlight .tok-section").count() > 0
 
+            # Dual-tab CSRF tokens must match identically.
             csrf_tab1 = tab1.locator('meta[name="csrf-token"]').get_attribute("content")
             csrf_tab2 = tab2.locator('meta[name="csrf-token"]').get_attribute("content")
             assert csrf_tab1 and csrf_tab1 == csrf_tab2
 
-            # Trigger live validation failure in Codex editor (non-bool supports_websockets), then fix and save.
+            # Initially zero changes -> LCS Diff panel hidden (no wasted space).
+            sync_api.expect(tab2.locator("#codex-diff-panel")).to_be_hidden()
+            sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_hidden()
+
+            # Press Tab inside editor -> inserts 2 spaces & triggers amber dirty dot.
             original_codex = tab2.input_value("#codex")
+            tab2.locator("#codex").click()
+            tab2.evaluate("() => { const el = document.getElementById('codex'); el.setSelectionRange(0, 0); }")
+            tab2.keyboard.press("Tab")
+            assert tab2.input_value("#codex").startswith("  ")
+            sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_visible()
+
+            # Live validation failure on invalid supports_websockets, then clean single-line edit.
             broken_codex = original_codex.rstrip() + '\nsupports_websockets = "yes"\n'
             tab2.fill("#codex", broken_codex)
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验失败", timeout=5000)
-            sync_api.expect(tab2.locator("#codex-valid-errors")).to_be_visible()
             sync_api.expect(tab2.locator("#codex-valid-errors")).to_contain_text("supports_websockets")
 
             updated_codex = original_codex.replace('model = "gpt-6.2-sol"', 'model = "gpt-6.2-sol-e2e"')
             tab2.fill("#codex", updated_codex)
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验通过", timeout=5000)
+
+            # True minimal LCS Diff: single-line edit must show EXACTLY 1 deleted row and 1 added row!
+            sync_api.expect(tab2.locator("#codex-diff-panel")).to_be_visible()
+            assert tab2.locator("#codex-diff .diff-del").count() == 1
+            assert tab2.locator("#codex-diff .diff-add").count() == 1
+            sync_api.expect(tab2.locator("#codex-diff-stats")).to_contain_text("+1")
+            sync_api.expect(tab2.locator("#codex-diff-stats")).to_contain_text("-1")
+
+            # Save with change note -> floating fixed top-right toast, note visible in history dropdown,
+            # and history select syncs to newly active v1 with rollback button smartly disabled.
+            tab2.fill("#codex-note", "调整默认模型为 e2e")
             tab2.click("#save-codex")
             sync_api.expect(tab2.locator("#codex-version")).to_contain_text("v1", timeout=5000)
-            sync_api.expect(tab2.locator("#config-error")).to_contain_text("codex 模板已保存为 v1")
+            sync_api.expect(tab2.locator("#codex-history")).to_have_value("1")
+            sync_api.expect(tab2.locator("#rollback-codex")).to_be_disabled()
+            sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
+            sync_api.expect(tab2.locator("#config-error")).to_be_visible()
+            sync_api.expect(tab2.locator("#config-error-text")).to_contain_text("codex 模板已保存为 v1")
+            toast_pos = tab2.evaluate("() => window.getComputedStyle(document.getElementById('config-error')).position")
+            assert toast_pos == "fixed", f"Toast must use position: fixed, got {toast_pos}"
+            sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_hidden()
+            history_labels = tab2.locator("#codex-history option").all_text_contents()
+            assert any("调整默认模型为 e2e" in lbl for lbl in history_labels), history_labels
 
-            # Edit Claude template to effortLevel "max", validate, and save.
-            original_claude = tab2.input_value("#claude")
-            updated_claude = original_claude.replace('"effortLevel": "high"', '"effortLevel": "max"')
-            tab2.fill("#claude", updated_claude)
-            sync_api.expect(tab2.locator("#claude-valid")).to_contain_text("校验通过", timeout=5000)
-            tab2.click("#save-claude")
-            sync_api.expect(tab2.locator("#claude-version")).to_contain_text("v1", timeout=5000)
+            # Reset to official v3.1 default -> restores gpt-6.2-sol, resets cursor to 行 1, 列 1 & opens 1-line diff vs v1.
+            tab2.click("#reset-default-codex")
+            sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_visible(timeout=5000)
+            sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
+            assert 'model = "gpt-6.2-sol"' in tab2.input_value("#codex")
+            assert tab2.locator("#codex-diff .diff-del").count() == 1
+            assert tab2.locator("#codex-diff .diff-add").count() == 1
 
-            # Inspect historical diff preview against v0 and execute inline-confirmed rollback.
+            # Select v0 in history -> rollback enabled -> inline confirm -> publishes v2 & syncs history select to v2.
             tab2.select_option("#codex-history", "0")
-            sync_api.expect(tab2.locator("#codex-diff")).to_contain_text("gpt-6.2-sol-e2e", timeout=5000)
-            assert tab2.locator("#codex-diff .diff-add").count() > 0
-            assert tab2.locator("#codex-diff .diff-del").count() > 0
-
+            sync_api.expect(tab2.locator("#rollback-codex")).to_be_enabled()
             tab2.click("#rollback-codex")
             sync_api.expect(tab2.locator("#codex-rollback-confirm")).to_be_visible()
             tab2.click("#codex-rollback-confirm-btn")
             sync_api.expect(tab2.locator("#codex-version")).to_contain_text("v2", timeout=5000)
+            sync_api.expect(tab2.locator("#codex-history")).to_have_value("2")
+            sync_api.expect(tab2.locator("#rollback-codex")).to_be_disabled()
             assert 'model = "gpt-6.2-sol"' in tab2.input_value("#codex")
 
-            # WITHOUT reloading Tab 1, complete Telegram verify + bind + deployment command generation!
+            # Switch to Claude Code tab -> verify cursor at 行 1, 列 1, Gateway CLI managed flags callout, edit & save.
+            tab2.click("#tab-claude")
+            sync_api.expect(tab2.locator("#pane-claude")).to_be_visible()
+            sync_api.expect(tab2.locator("#pane-codex")).to_be_hidden()
+            sync_api.expect(tab2.locator("#claude-cursor")).to_have_text("行 1, 列 1")
+            sync_api.expect(tab2.locator("#pane-claude")).to_contain_text("--autocompact")
+            sync_api.expect(tab2.locator("#pane-claude")).to_contain_text("--forward-subagent-text")
+            original_claude = tab2.input_value("#claude")
+            updated_claude = original_claude.replace('"effortLevel": "high"', '"effortLevel": "max"')
+            tab2.fill("#claude", updated_claude)
+            sync_api.expect(tab2.locator("#claude-valid")).to_contain_text("校验通过", timeout=5000)
+            assert tab2.locator("#claude-diff .diff-del").count() == 1
+            assert tab2.locator("#claude-diff .diff-add").count() == 1
+            tab2.fill("#claude-note", "升级推理强度至 max")
+            tab2.click("#save-claude")
+            sync_api.expect(tab2.locator("#claude-version")).to_contain_text("v1", timeout=5000)
+            sync_api.expect(tab2.locator("#claude-history")).to_have_value("1")
+            sync_api.expect(tab2.locator("#rollback-claude")).to_be_disabled()
+
+            # 5) Back on Tab 1 WITHOUT reloading: test Step 2 pair validation, Provider probe, Step 3, Step 4 upload, Deploy & Reset!
+            tab1.click("#toggle-step-2")
+            sync_api.expect(tab1.locator("#panel-step-2")).to_be_visible()
+
+            # Half-paired credentials show immediate inline error & block submit cleanly.
             tab1.fill("#base-url", "https://relay.example.invalid/v1")
+            sync_api.expect(tab1.locator("#codex-pair-error")).to_be_visible()
+            sync_api.expect(tab1.locator("#codex-pair-error")).to_contain_text("API Key")
             tab1.fill("#api-key", "sk-e2e-codex-12345")
+            sync_api.expect(tab1.locator("#codex-pair-error")).to_be_hidden()
+
+            # Test connection & fetch models (mocked ProviderModelsService.fetch_models).
+            tab1.click("#codex-test-models")
+            sync_api.expect(tab1.locator("#codex-probe-result")).to_be_visible(timeout=5000)
+            sync_api.expect(tab1.locator("#codex-probe-result")).to_contain_text("42 ms")
+            sync_api.expect(tab1.locator("#codex-probe-result")).to_contain_text("2 个模型")
+            codex_select_opts = tab1.locator("#codex-model-select option").all_text_contents()
+            assert any("gpt-6.2-relay-pro" in o for o in codex_select_opts), codex_select_opts
+            assert any("gpt-6.2-astra" in o for o in codex_select_opts), codex_select_opts
+            tab1.select_option("#codex-model-select", "gpt-6.2-relay-pro")
+            assert tab1.input_value("#model") == "gpt-6.2-relay-pro"
             tab1.select_option("#effort", "max")
-            tab1.check("#codex-prompt-enabled")
-            tab1.fill("#codex-pre-instructions", "Playwright E2E pre-instruction")
+
+            # Expand Step 3: verify Chinese labels & Claude probe.
+            tab1.click("#toggle-step-3")
+            sync_api.expect(tab1.locator("#panel-step-3")).to_be_visible()
+            sync_api.expect(tab1.locator("#panel-step-3")).to_contain_text("默认模型")
+            sync_api.expect(tab1.locator("#panel-step-3")).to_contain_text("推理强度")
             tab1.fill("#claude-base-url", "https://claude.example.invalid")
             tab1.fill("#claude-api-key", "sk-e2e-claude-12345")
+            tab1.click("#claude-test-models")
+            sync_api.expect(tab1.locator("#claude-probe-result")).to_contain_text("42 ms", timeout=5000)
             tab1.select_option("#claude-effort", "max")
-            tab1.fill("#bot-token", "888001:" + "E" * 30)
-            tab1.click("#verify-bot")
 
-            sync_api.expect(tab1.locator("#bot-status")).to_contain_text("User ID 已识别", timeout=8000)
-            sync_api.expect(tab1.locator("#generate")).to_be_enabled(timeout=5000)
+            # Expand Step 4: upload oversized/invalid file -> local inline error inside Step 4 (not bottom #form-error)!
+            tab1.click("#toggle-step-4")
+            sync_api.expect(tab1.locator("#panel-step-4")).to_be_visible()
+            bad_file = tmp_path / "oversized.txt"
+            bad_file.write_bytes(b"A" * (131072 + 10))
+            tab1.set_input_files("#codex-prompt-file", str(bad_file))
+            sync_api.expect(tab1.locator("#codex-prompt-error")).to_be_visible()
+            sync_api.expect(tab1.locator("#codex-prompt-error")).to_contain_text("128 KiB")
+            sync_api.expect(tab1.locator("#form-error")).to_be_hidden()
+
+            good_file = tmp_path / "AGENTS.md"
+            good_file.write_text("# Team Guidelines\nAlways write tests.\n", encoding="utf-8")
+            tab1.set_input_files("#codex-prompt-file", str(good_file))
+            sync_api.expect(tab1.locator("#codex-prompt-error")).to_be_hidden()
+            sync_api.expect(tab1.locator("#codex-prompt-file-status")).to_contain_text("AGENTS.md")
+            assert "Always write tests." in tab1.input_value("#codex-pre-instructions")
+            assert tab1.locator("#codex-prompt-enabled").is_checked()
+
+            # Generate deployment command -> live progress + Start New Deployment reset!
             tab1.click("#generate")
-
             sync_api.expect(tab1.locator("#deployment")).to_be_visible(timeout=8000)
             sync_api.expect(tab1.locator("#command")).to_contain_text("curl -fsSL")
+            sync_api.expect(tab1.locator("#deployment-state")).to_contain_text("待领取")
+            sync_api.expect(tab1.locator("#deploy-progress")).to_be_visible()
             assert tab1.input_value("#bot-token") == ""
+            assert tab1.input_value("#api-key") == ""
+            assert tab1.input_value("#claude-api-key") == ""
 
-            # 3) Components status card E2E: verify active versions -> trigger breaking check -> red alert -> rollback.
+            tab1.click("#new-deployment-btn")
+            sync_api.expect(tab1.locator("#deployment")).to_be_hidden(timeout=5000)
+            sync_api.expect(tab1.locator("#generate")).to_be_enabled(timeout=5000)
+
+            # 6) Sidebar Components card: smart disabled rollback on active -> breaking check Chinese alert -> rollback to R1.
             sync_api.expect(tab1.locator("#component-codex-version")).to_contain_text("0.174.0")
             sync_api.expect(tab1.locator("#component-claude-version")).to_contain_text("2.1.340")
             sync_api.expect(tab1.locator("#component-release-id")).to_contain_text(live_center.r2_id)
             sync_api.expect(tab1.locator("#component-sig-badge")).to_contain_text("Ed25519 已验签")
             sync_api.expect(tab1.locator("#component-alert")).to_be_hidden()
+            # Initially active version R2 is selected -> rollback button smartly disabled with hint!
+            sync_api.expect(tab1.locator("#component-rollback-btn")).to_be_disabled()
+            sync_api.expect(tab1.locator("#component-rollback-hint")).to_contain_text("当前已运行该版本")
 
-            # Click "立即检查": triggers breaking candidate -> worker marks BLOCKED -> red alert banner appears.
+            # Click "立即检查": breaking candidate -> Chinese "自检已拦截" alert (NO raw English BLOCKED!).
             tab1.click("#component-check-btn")
             sync_api.expect(tab1.locator("#component-alert")).to_be_visible(timeout=10000)
-            sync_api.expect(tab1.locator("#component-alert")).to_contain_text("BLOCKED")
+            sync_api.expect(tab1.locator("#component-alert")).to_contain_text("自检已拦截")
             sync_api.expect(tab1.locator("#component-alert")).to_contain_text("当前线上稳定基线未受影响")
             sync_api.expect(tab1.locator("#component-alert")).to_contain_text("--autocompact")
-            # Active baseline remains untouched at 0.174.0 / 2.1.340.
+            sync_api.expect(tab1.locator("#component-job-status")).to_contain_text("已拦截")
+            assert "BLOCKED" not in tab1.locator("#component-alert").inner_text()
             sync_api.expect(tab1.locator("#component-codex-version")).to_contain_text("0.174.0")
             sync_api.expect(tab1.locator("#component-claude-version")).to_contain_text("2.1.340")
 
-            # Select historical snapshot R1 (0.173.0 / 2.1.332) and perform inline-confirmed rollback.
+            # Select historical R1 -> rollback button enables -> inline confirm -> rolls back to 0.173.0 / 2.1.332!
             tab1.select_option("#component-history-select", live_center.r1_id)
+            sync_api.expect(tab1.locator("#component-rollback-btn")).to_be_enabled()
             tab1.click("#component-rollback-btn")
             sync_api.expect(tab1.locator("#component-rollback-confirm")).to_be_visible()
             tab1.click("#component-rollback-confirm-btn")
@@ -535,13 +746,15 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness) ->
             sync_api.expect(tab1.locator("#component-claude-version")).to_contain_text("2.1.332", timeout=10000)
             sync_api.expect(tab1.locator("#component-release-id")).to_contain_text(live_center.r1_id, timeout=10000)
             sync_api.expect(tab1.locator("#component-alert")).to_be_hidden(timeout=10000)
+            sync_api.expect(tab1.locator("#component-history-select")).to_have_value(live_center.r1_id, timeout=5000)
+            sync_api.expect(tab1.locator("#component-rollback-btn")).to_be_disabled(timeout=5000)
 
-            # 4) Responsive zero-overflow, button height >= 36px, and zero legacy DOM checks (desktop & mobile).
-            for vp_name, viewport in (("desktop", {"width": 1440, "height": 1000}), ("mobile", {"width": 390, "height": 844})):
-                _assert_responsive_and_clean(tab1, viewport, f"home-{vp_name}")
-                _assert_responsive_and_clean(tab2, viewport, f"config-{vp_name}")
+            # 7) Full desktop (1440x900) & mobile (390x844) responsive, CSP, button-height & zero-English-status verification.
+            for vp_name, viewport in (("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})):
+                _assert_responsive_csp_and_clean(tab1, viewport, f"home-{vp_name}")
+                _assert_responsive_csp_and_clean(tab2, viewport, f"config-{vp_name}")
 
-            # Zero CSRF 403s, zero unexpected 4xx/5xx, zero page or console errors.
+            # Zero CSRF 403s, zero unexpected HTTP errors, zero console/page errors.
             assert [r for r in bad_responses if r[0] == 403] == [], f"Unexpected 403 CSRF errors: {bad_responses}"
             assert bad_responses == [], f"Unexpected HTTP errors: {bad_responses}"
             assert page_errors == [], f"Uncaught page errors: {page_errors}"

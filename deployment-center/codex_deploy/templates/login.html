@@ -4,30 +4,56 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Codex TG 部署中心 · 登录</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f172a'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-size='18' font-weight='700' fill='%23ffffff'%3EC%3C/text%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Cpath d='M10 11l6 5-6 5M17 21h5' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="{{ prefix }}/static/app.css">
 </head>
 <body class="auth-page">
   <main class="auth-shell">
-    <header class="brand">
-      <span class="brand-mark">C</span>
-      <div class="brand-meta">
+    <header class="auth-brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="6 8 11 12 6 16"></polyline>
+          <line x1="13" y1="16" x2="18" y2="16"></line>
+        </svg>
+      </span>
+      <div class="auth-brand-meta">
         <h1>Codex TG 部署中心</h1>
-        <p>v3.0 运维控制台 · 管理员登录</p>
+        <p>v3.1 运维控制台 · 管理员登录</p>
       </div>
     </header>
+
     {% if insecure %}
     <div class="warning-banner">当前未启用 HTTPS，建议仅在受信任内网或本地调试环境使用。</div>
     {% endif %}
-    <form id="login-form" class="login-form">
-      <label for="password">
-        管理员访问密码
-        <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入访问密码" required autofocus>
-      </label>
-      <p id="login-error" class="error" role="alert"></p>
-      <button id="login-submit" type="submit">登录控制台</button>
+
+    <form id="login-form" class="login-form" novalidate>
+      <div class="field-group">
+        <label class="field-label" for="password">管理员访问密码</label>
+        <div class="password-field">
+          <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入访问密码" required autofocus>
+          <button id="toggle-password" class="input-eye-btn" type="button" aria-label="显示密码" aria-pressed="false">
+            <svg class="icon-eye-open" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"></path>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+            <svg class="icon-eye-closed" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-6.5 0-10-7-10-7a21.8 21.8 0 0 1 5.06-5.94"></path>
+              <path d="M9.9 4.24A10.94 10.94 0 0 1 12 5c6.5 0 10 7 10 7a21.8 21.8 0 0 1-2.16 3.19"></path>
+              <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"></path>
+              <line x1="2" y1="2" x2="22" y2="22"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <p id="login-error" class="inline-field-error hidden" role="alert"></p>
+
+      <button id="login-submit" class="button-primary button-lg button-full" type="submit">登录控制台</button>
     </form>
+
+    <p class="auth-footnote">会话凭据仅存于 HttpOnly Cookie，支持多标签并发操作。</p>
   </main>
+
   <script src="{{ prefix }}/static/login.js" defer></script>
 </body>
 </html>

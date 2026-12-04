@@ -42,7 +42,15 @@ async def config_page(request: Request) -> Response:
     if not row:
         return render("login.html", insecure=not settings.secure_cookie)
     csrf = session_csrf_token(request, dict(row))
-    return render("config.html", csrf=csrf, insecure=not settings.secure_cookie)
+    latest_version = request.app.state.deploy_service.display_gateway_version()
+    components_status = request.app.state.component_sync.get_status()
+    return render(
+        "config.html",
+        csrf=csrf,
+        insecure=not settings.secure_cookie,
+        latest_version=latest_version,
+        components_status=components_status,
+    )
 
 
 @router.get(f"{PREFIX}/config-templates/latest.json")

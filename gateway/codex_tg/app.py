@@ -423,6 +423,9 @@ class Gateway:
 
 async def async_main() -> None:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # Suppress httpx/httpcore INFO request logs so Telegram Bot API URLs (containing the bot token) never leak.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     gateway = Gateway(Config.from_env())
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

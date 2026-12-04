@@ -35,6 +35,27 @@ def test_updater_rejects_archive_path_traversal(tmp_path: Path) -> None:
     assert not (tmp_path.parent / "escape").exists()
 
 
+def test_updater_rejects_symlink_and_fifo_entries(tmp_path: Path) -> None:
+    updater = load_updater()
+
+    sym_archive = tmp_path / "symlink.tar.gz"
+    with tarfile.open(sym_archive, "w:gz") as bundle:
+        info = tarfile.TarInfo("link")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        bundle.addfile(info)
+    with pytest.raises(RuntimeError, match="unsupported special entry"):
+        updater.safe_extract(sym_archive, tmp_path / "extract-sym")
+
+    fifo_archive = tmp_path / "fifo.tar.gz"
+    with tarfile.open(fifo_archive, "w:gz") as bundle:
+        info = tarfile.TarInfo("pipe")
+        info.type = tarfile.FIFOTYPE
+        bundle.addfile(info, io.BytesIO())
+    with pytest.raises(RuntimeError, match="unsupported special entry"):
+        updater.safe_extract(fifo_archive, tmp_path / "extract-fifo")
+
+
 def test_published_release_has_unique_safe_entries() -> None:
     if not (ROOT / "releases/latest.json").is_file():
         pytest.skip("signed Release artifacts are intentionally omitted from public source checkout")

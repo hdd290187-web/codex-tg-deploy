@@ -17,7 +17,7 @@ from ..storage import WorkspaceRecord
 from ..ui.formatters import format_timestamp_utc, humanize_error, truncate_line
 from .context import RouterContext
 
-VALID_UPDATE_MODES: frozenset[str] = frozenset({"normal", "force", "codex", "claude"})
+VALID_UPDATE_MODES: frozenset[str] = frozenset({"normal", "force", "gateway", "codex", "claude", "all"})
 RETRYABLE_TASK_STATES: frozenset[str] = frozenset({"ERROR", "INTERRUPTED"})
 
 UpdateLauncher = Callable[[str], Awaitable[int]]
@@ -208,7 +208,9 @@ async def run_start_update(
     topic_id: int | None = None,
 ) -> None:
     if mode not in VALID_UPDATE_MODES:
-        await ctx.send(chat_id, "更新模式无效，可选：normal / force / codex / claude。", topic_id=topic_id)
+        await ctx.send(
+            chat_id, "更新模式无效，可选：normal / gateway / force / codex / claude / all。", topic_id=topic_id
+        )
         return
     if ctx.is_any_busy():
         await ctx.send(

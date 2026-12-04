@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+STATE_DIR="/run/fake-systemd"
+mkdir -p "$STATE_DIR"
+
+QUIET=0
+NOW=0
+ACTION=""
+UNIT=""
+
+for arg in "$@"; do
+    case "$arg" in
+        -q|--quiet)
+            QUIET=1
+            ;;
+        --now)
+            NOW=1
+            ;;
+        --no-block|--no-pager|--full|-l)
+            ;;
+        -*)
+            ;;
+        *)
+            if [ -z "$ACTION" ]; then
+                ACTION="$arg"
+            elif [ -z "$UNIT" ]; then
+                UNIT="$arg"
+            fi
+            ;;
+    esac
+done
+
+normalize_unit() {
+    local u="$1"
+    case "$u" in
+        *.*) printf '%s' "$u" ;;
+        *) printf '%s.service' "$u" ;;
+    esac
+}
+
+is_pid_alive() {
+    local pid="$1"
+    if [ -z "$pid" ] || ! [[ "$pid" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+        return 1
+    fi
+    if [ -r "/proc/$pid/stat" ]; then
+        local stat_line state
+        stat_line=$(cat "/proc/$pid/stat" 2>/dev/null || true)
+        state=$(printf '%s' "$stat_line" | sed -n 's/.*) \([A-Za-z]\).*/\1/p')
+        if [ "$state" = "Z" ]; then
+            return 1
+        fi
+    fi
+    return 0
+}
+
+unit_is_active() {
+    local unit="$1"
+    local pid_file="$STATE_DIR/$unit.pid"
+    if [ ! -f "$pid_file" ]; then
+        return 1
+    fi
+    local pid
+    pid=$(tr -d '[:space:]' <"$pid_file" || true)
+    if is_pid_alive "$pid"; then
+        return 0
+    fi
+    rm -f -- "$pid_file"
+    return 1
+}
+
+stop_unit() {
+    local unit="$1"
+    local pid_file="$STATE_DIR/$unit.pid"
+    if [ ! -f "$pid_file" ]; then
+        return 0
+    fi
+    local pid
+    pid=$(tr -d '[:space:]' <"$pid_file" || true)
+    if is_pid_alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null || true
+        local i=0
+        while [ "$i" -lt 75 ]; do
+            if ! is_pid_alive "$pid"; then
+                break
+            fi
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if is_pid_alive "$pid"; then
+            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+            sleep 0.2
+        fi
+    fi
+    rm -f -- "$pid_file"
+}
+
+start_unit() {
+    local unit="$1"
+    if unit_is_active "$unit"; then
+        return 0
+    fi
+    local unit_file="/etc/systemd/system/$unit"
+    if [ ! -f "$unit_file" ]; then
+        printf 'fake-systemctl: unit file not found: %s\n' "$unit_file" >&2
+        return 1
+    fi
+    local pid_file="$STATE_DIR/$unit.pid"
+    local log_file="$STATE_DIR/$unit.log"
+    python3 - "$unit_file" "$pid_file" "$log_file" <<'PY'
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+
+unit_path = pathlib.Path(sys.argv[1])
+pid_path = pathlib.Path(sys.argv[2])
+log_path = pathlib.Path(sys.argv[3])
+
+env = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/root",
+    "LANG": os.environ.get("LANG", "C.UTF-8"),
+}
+workdir = "/"
+exec_start = ""
+env_files = []
+extra_envs = []
+
+for raw_line in unit_path.read_text(encoding="utf-8").splitlines():
+    line = raw_line.strip()
+    if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
+        continue
+    key, value = line.split("=", 1)
+    key = key.strip()
+    value = value.strip()
+    if key == "EnvironmentFile":
+        env_files.append(value)
+    elif key == "Environment":
+        extra_envs.append(value)
+    elif key == "WorkingDirectory":
+        workdir = value
+    elif key == "ExecStart":
+        exec_start = value
+
+for env_file in env_files:
+    optional = env_file.startswith("-")
+    target = pathlib.Path(env_file[1:] if optional else env_file)
+    if not target.is_file():
+        if optional:
+            continue
+        raise SystemExit(f"EnvironmentFile missing: {target}")
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        parts = shlex.split(v)
+        env[k.strip()] = parts[0] if parts else ""
+
+for item in extra_envs:
+    for assignment in shlex.split(item):
+        if "=" in assignment:
+            k, v = assignment.split("=", 1)
+            env[k] = v
+
+if not exec_start:
+    raise SystemExit(f"unit {unit_path} missing ExecStart")
+
+argv = shlex.split(exec_start)
+log_path.parent.mkdir(parents=True, exist_ok=True)
+with log_path.open("ab") as log_handle:
+    proc = subprocess.Popen(
+        argv,
+        cwd=workdir if pathlib.Path(workdir).is_dir() else "/",
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        close_fds=True,
+        start_new_session=True,
+    )
+pid_path.write_text(f"{proc.pid}\n", encoding="ascii")
+PY
+}
+
+case "$ACTION" in
+    daemon-reload)
+        exit 0
+        ;;
+    is-active)
+        [ -n "$UNIT" ] || exit 3
+        norm=$(normalize_unit "$UNIT")
+        if unit_is_active "$norm"; then
+            [ "$QUIET" -eq 1 ] || printf 'active\n'
+            exit 0
+        else
+            [ "$QUIET" -eq 1 ] || printf 'inactive\n'
+            exit 3
+        fi
+        ;;
+    start)
+        [ -n "$UNIT" ] || exit 1
+        norm=$(normalize_unit "$UNIT")
+        start_unit "$norm"
+        ;;
+    stop)
+        [ -n "$UNIT" ] || exit 1
+        norm=$(normalize_unit "$UNIT")
+        stop_unit "$norm"
+        ;;
+    restart)
+        [ -n "$UNIT" ] || exit 1
+        norm=$(normalize_unit "$UNIT")
+        stop_unit "$norm"
+        start_unit "$norm"
+        ;;
+    enable)
+        [ -n "$UNIT" ] || exit 1
+        norm=$(normalize_unit "$UNIT")
+        touch "$STATE_DIR/$norm.enabled"
+        if [ "$NOW" -eq 1 ]; then
+            start_unit "$norm"
+        fi
+        ;;
+    disable)
+        [ -n "$UNIT" ] || exit 1
+        norm=$(normalize_unit "$UNIT")
+        rm -f -- "$STATE_DIR/$norm.enabled"
+        if [ "$NOW" -eq 1 ]; then
+            stop_unit "$norm"
+        fi
+        ;;
+    status)
+        [ -n "$UNIT" ] || exit 3
+        norm=$(normalize_unit "$UNIT")
+        if unit_is_active "$norm"; then
+            pid=$(tr -d '[:space:]' <"$STATE_DIR/$norm.pid")
+            printf '%s: active (pid=%s)\n' "$norm" "$pid"
+            if [ -f "$STATE_DIR/$norm.log" ]; then
+                tail -n 20 "$STATE_DIR/$norm.log"
+            fi
+            exit 0
+        else
+            printf '%s: inactive\n' "$norm"
+            if [ -f "$STATE_DIR/$norm.log" ]; then
+                tail -n 20 "$STATE_DIR/$norm.log"
+            fi
+            exit 3
+        fi
+        ;;
+    *)
+        printf 'fake-systemctl: unsupported action: %s\n' "$ACTION" >&2
+        exit 1
+        ;;
+esac

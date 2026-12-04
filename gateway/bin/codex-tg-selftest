@@ -1,27 +1,114 @@
 #!/usr/bin/env python3
+"""Comprehensive v3.0 self-test for Gateway imports, configs, SQLite, engines, health, and Telegram."""
 from __future__ import annotations
 
 import argparse
 import asyncio
+import importlib
 import os
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 
+CORE_V3_MODULES: tuple[str, ...] = (
+    "codex_tg.app",
+    "codex_tg.config_defaults",
+    "codex_tg.config_audit",
+    "codex_tg.storage",
+    "codex_tg.engine",
+    "codex_tg.workspace",
+    "codex_tg.scheduler",
+    "codex_tg.ui",
+    "codex_tg.router",
+    "codex_tg.health",
+    "codex_tg.updater",
+)
+
+
+def _ensure_gateway_path() -> None:
+    gateway_root = str(Path(__file__).resolve().parents[1])
+    if gateway_root not in sys.path:
+        sys.path.insert(0, gateway_root)
+
+
+def _telegram_api_base() -> str:
+    _ensure_gateway_path()
+    from codex_tg.telegram import resolve_telegram_api_base
+
+    return resolve_telegram_api_base()
+
+
+def _default_codex_home() -> Path:
+    env_home = os.getenv("CODEX_HOME", "").strip()
+    if env_home:
+        return Path(env_home)
+    return Path("/root/.codex") if os.name == "posix" else (Path.home() / ".codex")
+
+
+def check_imports() -> None:
+    """Verify every core v3.0 Gateway package imports cleanly."""
+    _ensure_gateway_path()
+    for module_name in CORE_V3_MODULES:
+        try:
+            importlib.import_module(module_name)
+        except Exception as exc:
+            raise RuntimeError(f"core module import failed ({module_name}): {type(exc).__name__}: {exc}") from exc
+
+
+def check_configs(only: str | None = None) -> None:
+    """Audit Codex ``config.toml`` and Claude ``settings.json`` against authoritative v3.0 rules."""
+    _ensure_gateway_path()
+    from codex_tg.config_audit import audit_claude, audit_codex
+
+    data_dir = Path(os.getenv("CODEX_TG_DATABASE", "/opt/codex-tg/data/gateway.db")).parent
+
+    if only in (None, "codex"):
+        codex_runtime: str | None = None
+        try:
+            from codex_cli_bin import bundled_codex_path
+
+            candidate = Path(bundled_codex_path())
+            if candidate.is_file():
+                codex_runtime = str(candidate)
+        except Exception:
+            codex_runtime = None
+        codex_result = audit_codex(_default_codex_home() / "config.toml", runtime=codex_runtime)
+        if codex_result.state == "异常":
+            raise RuntimeError(f"Codex config audit failed: {codex_result.detail}")
+        print(f"Codex config: {codex_result.state}")
+
+    if only in (None, "claude"):
+        claude_bin: str | None = None
+        env_bin = os.getenv("CODEX_TG_CLAUDE_BIN", "").strip()
+        if env_bin:
+            claude_bin = env_bin
+        else:
+            default_bin = Path(os.getenv("CODEX_TG_ROOT", "/opt/codex-tg")) / "claude" / "current"
+            if default_bin.exists():
+                claude_bin = str(default_bin)
+        claude_result = audit_claude(data_dir / "claude" / "settings.json", command=claude_bin)
+        if claude_result.state == "异常":
+            raise RuntimeError(f"Claude config audit failed: {claude_result.detail}")
+        print(f"Claude config: {claude_result.state}")
+
 
 async def check_telegram() -> None:
+    """Verify Telegram Bot API reachability via ``getMe`` (supports local test API base)."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
+    api_base = _telegram_api_base()
     last_error = "unknown error"
     async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
         for attempt in range(3):
             try:
-                response = await client.post(f"https://api.telegram.org/bot{token}/getMe")
+                response = await client.post(f"{api_base}/bot{token}/getMe")
                 payload = response.json()
-                if response.is_success and payload.get("ok"):
+                if response.is_success and isinstance(payload, dict) and payload.get("ok"):
                     return
-                last_error = str(payload.get("description") or f"HTTP {response.status_code}")
+                desc = payload.get("description") if isinstance(payload, dict) else None
+                last_error = str(desc or f"HTTP {response.status_code}")
             except Exception as exc:
                 last_error = str(exc)
             if attempt < 2:
@@ -29,33 +116,54 @@ async def check_telegram() -> None:
     raise RuntimeError(f"Telegram getMe failed after 3 attempts: {last_error}")
 
 
+async def check_health_url(url: str, expected_version: str | None = None) -> None:
+    """Verify a running Gateway ``/health`` HTTP endpoint matches v3.0 readiness contract."""
+    _ensure_gateway_path()
+    from codex_tg.updater.probe import is_health_payload_ready
+
+    async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+        response = await client.get(url)
+        response.raise_for_status()
+        payload: Any = response.json()
+    if not isinstance(payload, dict):
+        raise RuntimeError("Health endpoint did not return a JSON object")
+    target_version = expected_version or str(payload.get("version") or "")
+    if not target_version or not is_health_payload_ready(payload, target_version):
+        raise RuntimeError(f"Health endpoint reported unhealthy state: {payload}")
+
+
 async def check_agents(model_call: bool, only: str | None = None) -> None:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    """Instantiate Gateway, verify SQLite, engines, optional model probe, and HealthServer snapshot."""
+    _ensure_gateway_path()
     from codex_tg.app import Gateway
     from codex_tg.config import Config
     from codex_tg.storage import ChatSettingsRecord
 
     gateway = Gateway(Config.from_env())
     cfg = gateway.config
-    gateway.storage.sessions.ensure_chat(
-        cfg.allowed_user_id,
-        cfg.allowed_chat_id,
-        ChatSettingsRecord(
-            model=cfg.model,
-            reasoning_effort=cfg.reasoning_effort,
-            plan_reasoning_effort=cfg.plan_reasoning_effort,
-            active_engine="codex",
-            claude_model=cfg.claude_model,
-            claude_effort=cfg.claude_effort,
-        ),
-    )
-    workspace = gateway.workspace_manager.resolve_workspace(cfg.allowed_chat_id)
-    selected = (
-        [gateway.registry.require(only)]
-        if only is not None
-        else list(gateway.registry.all())
-    )
     try:
+        db_ok = await gateway.storage.ahealthy()
+        if not db_ok:
+            raise RuntimeError("SQLite integrity check failed")
+
+        gateway.storage.sessions.ensure_chat(
+            cfg.allowed_user_id,
+            cfg.allowed_chat_id,
+            ChatSettingsRecord(
+                model=cfg.model,
+                reasoning_effort=cfg.reasoning_effort,
+                plan_reasoning_effort=cfg.plan_reasoning_effort,
+                active_engine="codex",
+                claude_model=cfg.claude_model,
+                claude_effort=cfg.claude_effort,
+            ),
+        )
+        workspace = gateway.workspace_manager.resolve_workspace(cfg.allowed_chat_id)
+        selected = (
+            [gateway.registry.require(only)]
+            if only is not None
+            else list(gateway.registry.all())
+        )
         for engine in selected:
             eid = engine.engine_id
             name = engine.capabilities.display_name
@@ -100,27 +208,36 @@ async def check_agents(model_call: bool, only: str | None = None) -> None:
                 print(f"{name}: READY")
             else:
                 print(f"{name}: UNCONFIGURED")
+
+        snapshot = await gateway.health.snapshot()
+        if snapshot.get("db") is not True or snapshot.get("gateway") == "error":
+            raise RuntimeError(f"HealthServer snapshot unhealthy: {snapshot}")
+        engines_map = snapshot.get("engines")
+        if not isinstance(engines_map, dict):
+            raise RuntimeError("HealthServer snapshot missing engines map")
+        for engine in selected:
+            entry = engines_map.get(engine.engine_id)
+            if not isinstance(entry, dict) or entry.get("healthy") is not True:
+                raise RuntimeError(
+                    f"HealthServer snapshot reported unhealthy engine {engine.engine_id}: {entry}"
+                )
     finally:
         await gateway.close()
 
 
-async def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model-call", action="store_true")
-    parser.add_argument("--skip-telegram", action="store_true")
-    parser.add_argument("--only-engine", choices=["codex", "claude"])
-    args = parser.parse_args()
-    if not args.skip_telegram:
-        await check_telegram()
-    await check_agents(args.model_call, args.only_engine)
-    print("CODEX_TG_SELFTEST_OK")
-
-
-if __name__ == "__main__":
+def sanitize_error_message(message: str) -> str:
+    """Sanitize any secrets from selftest error output before printing to stderr."""
+    _ensure_gateway_path()
+    cleaned = str(message)
     try:
-        asyncio.run(main())
-    except Exception as exc:
-        message = str(exc)
+        from codex_tg.updater.io_ops import sanitize_detail
+
+        creds_path = (
+            Path(os.getenv("CODEX_TG_DATABASE", "/opt/codex-tg/data/gateway.db")).parent
+            / "credentials.json"
+        )
+        cleaned = sanitize_detail(cleaned, credentials_path=creds_path)
+    except Exception:
         for name in (
             "TELEGRAM_BOT_TOKEN",
             "CODEX_TG_API_KEY",
@@ -129,18 +246,36 @@ if __name__ == "__main__":
         ):
             secret = os.environ.get(name, "")
             if secret:
-                message = message.replace(secret, "[REDACTED]")
-        try:
-            from codex_tg.credentials import Credentials
+                cleaned = cleaned.replace(secret, "[REDACTED]")
+        cleaned = re.sub(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]", cleaned)
+    return cleaned
 
-            path = (
-                Path(os.getenv("CODEX_TG_DATABASE", "/opt/codex-tg/data/gateway.db")).parent
-                / "credentials.json"
-            )
-            for secret in Credentials(path).secrets():
-                message = message.replace(secret, "[REDACTED]")
-        except (OSError, ValueError):
-            pass
-        message = re.sub(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]", message)
-        print("SELFTEST_FAILED: " + message, file=sys.stderr)
-        raise SystemExit(1)
+
+async def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Codex TG Gateway v3.0 self-test runner.")
+    parser.add_argument("--model-call", action="store_true")
+    parser.add_argument("--skip-telegram", action="store_true")
+    parser.add_argument("--only-engine", choices=["codex", "claude"])
+    parser.add_argument("--check-health-url", default="", help="Optional running /health URL to validate.")
+    parser.add_argument("--expected-version", default="", help="Expected version for --check-health-url.")
+    args = parser.parse_args(argv)
+
+    if os.getenv("CODEX_TG_FORCE_SELFTEST_FAIL", "").strip() == "1":
+        raise RuntimeError("forced selftest failure via CODEX_TG_FORCE_SELFTEST_FAIL")
+
+    check_imports()
+    check_configs(args.only_engine)
+    if not args.skip_telegram:
+        await check_telegram()
+    await check_agents(args.model_call, args.only_engine)
+    if args.check_health_url:
+        await check_health_url(args.check_health_url, args.expected_version or None)
+    print("CODEX_TG_SELFTEST_OK")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        print("SELFTEST_FAILED: " + sanitize_error_message(str(exc)), file=sys.stderr)
+        raise SystemExit(1) from None

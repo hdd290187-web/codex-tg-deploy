@@ -11,7 +11,7 @@ idna==3.20
 openai-codex==0.173.0
 openai-codex-cli-bin==0.173.0
 packaging==26.4
-pycparser==3.12
+pycparser==3.11
 pydantic==2.14.4
 pydantic-core==2.50.5
 tomli==2.5.0

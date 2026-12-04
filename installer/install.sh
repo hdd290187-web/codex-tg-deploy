@@ -4,29 +4,49 @@ set -Eeuo pipefail
 PUBLIC_BASE_URL='__PUBLIC_BASE_URL__'
 CLAIM_TOKEN='__CLAIM_TOKEN__'
 RELEASE_PUBLIC_KEY_B64='__RELEASE_PUBLIC_KEY_B64__'
+
 INSTALL_ROOT='/opt/codex-tg'
-CODEX_HOME_DIR='/root/.codex'
+CODEX_HOME_DIR="${CODEX_HOME:-/root/.codex}"
+
 TMP_DIR=''
+SYSTEM_CURL=''
 DEPLOYMENT_ID=''
 INSTALL_TOKEN=''
+GATEWAY_VERSION=''
+RELEASE_MANIFEST_URL=''
+COMPONENTS_MANIFEST_URL=''
+RELEASE_BASE_URL=''
+ARCHIVE_NAME=''
+ARCHIVE_SHA256=''
+
+STAMP=''
 BACKUP_DIR=''
 CODEX_BACKUP_DIR=''
 OLD_CURRENT=''
+OLD_VERSION=''
 OLD_SERVICE_ACTIVE=0
-DISPLACED_RELEASE=''
+OLD_CLAUDE_CURRENT=''
+
+STAGING_RELEASE=''
 FINAL_RELEASE=''
+DISPLACED_RELEASE=''
+PREPARED_CLAUDE_BIN=''
+
+SERVICE_STOPPED=0
+CLAUDE_SWITCHED=0
 CONFIG_WRITTEN=0
 INSTALL_FILES_WRITTEN=0
 SWITCHED_CURRENT=0
-SUCCESS=0
-OLD_CLAUDE_CURRENT=''
-CLAUDE_SWITCHED=0
 CODEX_WRAPPER_WRITTEN=0
+LEGACY_PROXY_CLEANED=0
 FAILURE_DETAIL=''
 
 umask 077
 
-say() { printf '%s\n' "$*"; }
+say() {
+    printf '%s\n' "$*"
+}
+
 die() {
     say "错误：$*" >&2
     FAILURE_DETAIL="$*"
@@ -39,12 +59,17 @@ cleanup() {
     fi
 }
 
+release_curl() {
+    env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+        "$SYSTEM_CURL" --noproxy '*' "$@"
+}
+
 write_json() {
     local target="$1" stage="$2" detail="${3:-}"
     STAGE="$stage" DETAIL="$detail" TARGET="$target" python3 - <<'PY'
 import json, os
 with open(os.environ["TARGET"], "w", encoding="utf-8") as output:
-    json.dump({"stage": os.environ["STAGE"], "detail": os.environ["DETAIL"]}, output)
+    json.dump({"stage": os.environ["STAGE"], "detail": os.environ["DETAIL"][:240]}, output)
 PY
 }
 
@@ -52,7 +77,7 @@ report() {
     [ -n "$DEPLOYMENT_ID" ] && [ -n "$INSTALL_TOKEN" ] || return 0
     local stage="$1" detail="${2:-}" body="$TMP_DIR/progress.json"
     write_json "$body" "$stage" "$detail"
-    curl --config "$TMP_DIR/auth.curl" --request POST --data-binary "@$body" \
+    release_curl --config "$TMP_DIR/auth.curl" --request POST --data-binary "@$body" \
         "$PUBLIC_BASE_URL/api/install/$DEPLOYMENT_ID/progress" >/dev/null 2>&1 || true
 }
 
@@ -64,86 +89,79 @@ import json, os
 with open(os.environ["TARGET"], "w", encoding="utf-8") as output:
     json.dump({"success": os.environ["SUCCESS_VALUE"] == "true", "error": os.environ["ERROR_VALUE"] or None}, output)
 PY
-    curl --config "$TMP_DIR/auth.curl" --request POST --data-binary "@$body" \
+    release_curl --config "$TMP_DIR/auth.curl" --request POST --data-binary "@$body" \
         "$PUBLIC_BASE_URL/api/install/$DEPLOYMENT_ID/finish" >/dev/null 2>&1 || true
 }
 
-sanitize_codex_install_log() {
-    CLAIM_FILE="$TMP_DIR/claim.json" RAW_LOG="$TMP_DIR/codex-install.log" \
-    SAFE_LOG="$INSTALL_ROOT/logs/codex-cli-install.log" python3 - <<'PY'
-import json, os, re
+sanitize_log_file() {
+    local raw_log="$1" safe_log="$2" fallback="$3" max_chars="${4:-260}"
+    local helper_root="${FINAL_RELEASE:-$STAGING_RELEASE}"
+    if [ -n "$helper_root" ] && [ -x "$helper_root/.venv/bin/python" ] \
+        && [ -f "$helper_root/codex_tg/updater/install_helper.py" ] \
+        && PYTHONPATH="$helper_root" "$helper_root/.venv/bin/python" -m codex_tg.updater.install_helper sanitize-log \
+            --claim "$TMP_DIR/claim.json" \
+            --raw "$raw_log" \
+            --output "$safe_log" \
+            --fallback "$fallback" \
+            --max-chars "$max_chars" 2>/dev/null; then
+        return 0
+    fi
+    CLAIM_FILE="$TMP_DIR/claim.json" RAW_LOG="$raw_log" SAFE_LOG="$safe_log" \
+        FALLBACK_MSG="$fallback" MAX_CHARS="$max_chars" python3 - <<'PY'
+import json, os, pathlib, re
 
-raw = open(os.environ["RAW_LOG"], encoding="utf-8", errors="replace").read()
-claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
-for key in (
-    "api_key", "claude_api_key", "telegram_bot_token", "installation_token",
-):
-    secret = str(claim.get(key, ""))
-    if len(secret) >= 6:
-        raw = raw.replace(secret, "[REDACTED]")
-raw = re.sub(r"Bearer\s+[A-Za-z0-9._~-]+", "Bearer [REDACTED]", raw, flags=re.I)
+raw_path = pathlib.Path(os.environ["RAW_LOG"])
+raw = raw_path.read_text(encoding="utf-8", errors="replace") if raw_path.is_file() else ""
+claim_path = pathlib.Path(os.environ["CLAIM_FILE"])
+if claim_path.is_file():
+    claim = json.loads(claim_path.read_text(encoding="utf-8"))
+    for key in ("api_key", "claude_api_key", "telegram_bot_token", "installation_token"):
+        secret = str(claim.get(key, ""))
+        if len(secret) >= 6:
+            raw = raw.replace(secret, "[REDACTED]")
+raw = re.sub(r"Bearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", raw, flags=re.I)
 raw = re.sub(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]", raw)
-raw = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
-raw = raw.replace("\x00", "")[-65536:]
-safe_log = os.environ["SAFE_LOG"]
-with open(safe_log, "w", encoding="utf-8") as output:
-    output.write(raw)
-os.chmod(safe_log, 0o600)
+raw = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", raw)
+raw = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).replace("\x00", "")[-65536:]
+safe_path = pathlib.Path(os.environ["SAFE_LOG"])
+safe_path.parent.mkdir(parents=True, exist_ok=True)
+safe_path.write_text(raw, encoding="utf-8")
+os.chmod(safe_path, 0o600)
 lines = [re.sub(r"\s+", " ", line).strip() for line in raw.splitlines() if line.strip()]
-summary = " | ".join(lines[-4:]) if lines else "official Codex installer exited without output"
-print(summary[-220:])
+summary = " | ".join(lines[-4:]) if lines else os.environ["FALLBACK_MSG"]
+print(summary[-int(os.environ["MAX_CHARS"]):])
 PY
+}
+
+sanitize_codex_install_log() {
+    sanitize_log_file "$TMP_DIR/codex-install.log" "$INSTALL_ROOT/logs/codex-cli-install.log" \
+        "official Codex installer exited without output" 220
 }
 
 sanitize_gateway_install_log() {
-    CLAIM_FILE="$TMP_DIR/claim.json" \
-    RAW_LOG="$TMP_DIR/gateway-pip.log" SAFE_LOG="$INSTALL_ROOT/logs/gateway-pip-install.log" \
-    python3 - <<'PY'
-import json, os, re
-
-raw = open(os.environ["RAW_LOG"], encoding="utf-8", errors="replace").read()
-claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
-for secret in (
-    claim.get("api_key", ""),
-    claim.get("claude_api_key", ""),
-    claim.get("telegram_bot_token", ""),
-):
-    if isinstance(secret, str) and len(secret) >= 6:
-        raw = raw.replace(secret, "[REDACTED]")
-raw = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", raw)
-raw = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).replace("\x00", "")[-65536:]
-with open(os.environ["SAFE_LOG"], "w", encoding="utf-8") as output:
-    output.write(raw)
-os.chmod(os.environ["SAFE_LOG"], 0o600)
-lines = [re.sub(r"\s+", " ", line).strip() for line in raw.splitlines() if line.strip()]
-summary = " | ".join(lines[-4:]) if lines else "pip exited without output"
-print(summary[-260:])
-PY
+    sanitize_log_file "$TMP_DIR/gateway-pip.log" "$INSTALL_ROOT/logs/gateway-pip-install.log" \
+        "pip exited without output" 260
 }
 
 sanitize_config_install_log() {
-    CLAIM_FILE="$TMP_DIR/claim.json" \
-    RAW_LOG="$TMP_DIR/config-install.log" SAFE_LOG="$INSTALL_ROOT/logs/config-install.log" \
-    python3 - <<'PY'
-import json, os, re
+    sanitize_log_file "$TMP_DIR/config-install.log" "$INSTALL_ROOT/logs/config-install.log" \
+        "configuration transaction exited without output" 260
+}
 
-raw = open(os.environ["RAW_LOG"], encoding="utf-8", errors="replace").read()
-claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
-for secret in (
-    claim.get("api_key", ""),
-    claim.get("claude_api_key", ""),
-    claim.get("telegram_bot_token", ""),
-):
-    if isinstance(secret, str) and len(secret) >= 6:
-        raw = raw.replace(secret, "[REDACTED]")
-raw = re.sub(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]", raw)
-raw = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).replace("\x00", "")[-65536:]
-with open(os.environ["SAFE_LOG"], "w", encoding="utf-8") as output:
-    output.write(raw)
-os.chmod(os.environ["SAFE_LOG"], 0o600)
-lines = [re.sub(r"\s+", " ", line).strip() for line in raw.splitlines() if line.strip()]
-print((" | ".join(lines[-4:]) if lines else "configuration transaction exited without output")[-260:])
-PY
+backup_managed_file() {
+    local path="$1" name="$2" destination="$3"
+    if [ -L "$path" ]; then
+        cp -a -- "$path" "$destination/$name.link"
+        local resolved
+        resolved=$(readlink -f -- "$path")
+        [ -f "$resolved" ] || die "符号链接目标不是普通文件：$path"
+        cp -a -- "$resolved" "$destination/$name.real"
+    elif [ -e "$path" ]; then
+        [ -f "$path" ] || die "配置路径不是普通文件：$path"
+        cp -a -- "$path" "$destination/$name.file"
+    else
+        : >"$destination/$name.absent"
+    fi
 }
 
 restore_managed_file() {
@@ -162,22 +180,73 @@ restore_managed_file() {
     fi
 }
 
+backup_legacy_proxy_artifacts() {
+    local dest="$BACKUP_DIR/legacy-proxy"
+    mkdir -p "$dest"
+    local path
+    for path in /etc/systemd/system/codex-tg-proxy* /usr/local/bin/codex-tg-proxy* /etc/codex-tg-proxy*; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            local rel="${path#/}"
+            mkdir -p -- "$dest/$(dirname -- "$rel")"
+            cp -a -- "$path" "$dest/$rel"
+        fi
+    done
+}
+
+restore_legacy_proxy_artifacts() {
+    local src="$BACKUP_DIR/legacy-proxy"
+    [ -d "$src" ] || return 0
+    (
+        cd "$src" || exit 0
+        find . -mindepth 1 \( -type f -o -type l \) | while IFS= read -r rel; do
+            local clean="${rel#./}"
+            mkdir -p -- "/$(dirname -- "$clean")"
+            cp -a -- "$src/$clean" "/$clean"
+        done
+    )
+}
+
+cleanup_legacy_proxy_units() {
+    local found=0 unit unit_name path
+    for unit in /etc/systemd/system/codex-tg-proxy*.service /etc/systemd/system/codex-tg-proxy*.timer; do
+        if [ -e "$unit" ] || [ -L "$unit" ]; then
+            found=1
+            unit_name=$(basename -- "$unit")
+            systemctl disable --now "$unit_name" >/dev/null 2>&1 || true
+            rm -f -- "$unit"
+        fi
+    done
+    for path in /usr/local/bin/codex-tg-proxy* /etc/codex-tg-proxy*; do
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            found=1
+            rm -rf -- "$path"
+        fi
+    done
+    if [ "$found" -eq 1 ]; then
+        LEGACY_PROXY_CLEANED=1
+    fi
+}
+
 rollback() {
     set +e
+    rm -f -- /etc/codex-tg.env.new 2>/dev/null || true
+    if [ -n "$TMP_DIR" ]; then
+        rm -f -- "$TMP_DIR/codex-tg.env.new" 2>/dev/null || true
+    fi
     if [ "$CODEX_WRAPPER_WRITTEN" -eq 1 ]; then
         restore_managed_file /root/.local/bin/codex codex-wrapper
     fi
     if [ "$CLAUDE_SWITCHED" -eq 1 ]; then
-        if [ -n "$OLD_CLAUDE_CURRENT" ]; then
+        if [ -n "$OLD_CLAUDE_CURRENT" ] && [ -e "$OLD_CLAUDE_CURRENT" ]; then
             ln -sfn -- "$OLD_CLAUDE_CURRENT" "$INSTALL_ROOT/claude/current"
         else
-            unlink "$INSTALL_ROOT/claude/current" 2>/dev/null || true
+            rm -f -- "$INSTALL_ROOT/claude/current"
         fi
     fi
     if [ "$SWITCHED_CURRENT" -eq 1 ]; then
         systemctl stop codex-tg.service >/dev/null 2>&1 || true
     fi
-    if [ -n "${STAGING_RELEASE:-}" ] && [ -d "$STAGING_RELEASE" ]; then
+    if [ -n "$STAGING_RELEASE" ] && [ -d "$STAGING_RELEASE" ]; then
         rm -rf -- "$STAGING_RELEASE"
     fi
     if [ "$CONFIG_WRITTEN" -eq 1 ] && [ -n "$BACKUP_DIR" ]; then
@@ -192,10 +261,13 @@ rollback() {
 import json, sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as conn:
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='codex_prompt_state'").fetchone():
-        old = json.load(open(sys.argv[2]))
-        conn.execute('DELETE FROM codex_prompt_state WHERE id=1')
+        old = json.load(open(sys.argv[2], encoding="utf-8"))
+        conn.execute("DELETE FROM codex_prompt_state WHERE id=1")
         if old is not None:
-            conn.execute('INSERT INTO codex_prompt_state(id,enabled,updated_at,length,sha256) VALUES(1,?,?,?,?)', old)
+            conn.execute(
+                "INSERT INTO codex_prompt_state(id,enabled,updated_at,length,sha256) VALUES(1,?,?,?,?)",
+                old,
+            )
 RESTOREPROMPT
         fi
         restore_managed_file /etc/codex-tg.env etc-env
@@ -210,19 +282,31 @@ RESTOREPROMPT
         restore_managed_file /etc/systemd/system/codex-tg-update@.service update-unit
         restore_managed_file /usr/local/bin/codex-tg-updater updater-bin
     fi
+    if [ "$LEGACY_PROXY_CLEANED" -eq 1 ] && [ -n "$BACKUP_DIR" ]; then
+        restore_legacy_proxy_artifacts
+    fi
     if [ -n "$DISPLACED_RELEASE" ] && [ -d "$DISPLACED_RELEASE" ] && [ -n "$FINAL_RELEASE" ]; then
-        [ -d "$FINAL_RELEASE" ] && mv -- "$FINAL_RELEASE" "${FINAL_RELEASE}.failed.$(date +%s)"
+        if [ -d "$FINAL_RELEASE" ]; then
+            mv -- "$FINAL_RELEASE" "${FINAL_RELEASE}.failed.$(date +%s)"
+        fi
         mv -- "$DISPLACED_RELEASE" "$FINAL_RELEASE"
     fi
     if [ -n "$OLD_CURRENT" ] && [ -d "$OLD_CURRENT" ]; then
         ln -sfn -- "$OLD_CURRENT" "$INSTALL_ROOT/.current-rollback"
         mv -Tf -- "$INSTALL_ROOT/.current-rollback" "$INSTALL_ROOT/current"
     elif [ "$SWITCHED_CURRENT" -eq 1 ]; then
-        unlink "$INSTALL_ROOT/current" 2>/dev/null || true
+        rm -f -- "$INSTALL_ROOT/current"
     fi
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    if [ "$OLD_SERVICE_ACTIVE" -eq 1 ]; then
+    if [ "$INSTALL_FILES_WRITTEN" -eq 1 ] || [ "$LEGACY_PROXY_CLEANED" -eq 1 ] || [ "$SWITCHED_CURRENT" -eq 1 ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if [ "$OLD_SERVICE_ACTIVE" -eq 1 ] && [ "$SERVICE_STOPPED" -eq 1 ]; then
         systemctl restart codex-tg.service >/dev/null 2>&1 || true
+        if [ -n "$OLD_VERSION" ] && [ -n "$OLD_CURRENT" ] && [ -x "$OLD_CURRENT/.venv/bin/python" ] \
+            && [ -f "$OLD_CURRENT/codex_tg/updater/install_helper.py" ]; then
+            PYTHONPATH="$OLD_CURRENT" "$OLD_CURRENT/.venv/bin/python" -m codex_tg.updater.install_helper \
+                check-health --expected-version "$OLD_VERSION" --attempts 10 --interval 2 >/dev/null 2>&1 || true
+        fi
     fi
 }
 
@@ -238,33 +322,39 @@ on_error() {
     exit "$code"
 }
 
-trap 'on_error $? $LINENO' ERR
-trap cleanup EXIT
+check_environment() {
+    [ "${EUID:-$(id -u)}" -eq 0 ] || die "必须以 root 用户运行"
+    [ -r /etc/os-release ] || die "无法识别操作系统"
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    case "${ID:-}:${VERSION_ID:-}" in
+        ubuntu:22.04|ubuntu:24.04|debian:12|debian:13) ;;
+        *) die "仅支持 Ubuntu 22.04/24.04 与 Debian 12/13（当前 ${ID:-unknown} ${VERSION_ID:-unknown}）" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|aarch64|arm64) ;;
+        *) die "仅支持 x86_64 与 arm64" ;;
+    esac
+    TMP_DIR=$(mktemp -d /tmp/codex-tg-install.XXXXXX)
+    chmod 700 "$TMP_DIR"
+}
 
-[ "${EUID:-$(id -u)}" -eq 0 ] || die "必须以 root 用户运行"
-[ -r /etc/os-release ] || die "无法识别操作系统"
-# shellcheck disable=SC1091
-. /etc/os-release
-case "${ID:-}:${VERSION_ID:-}" in
-    ubuntu:22.04|ubuntu:24.04|debian:12|debian:13) ;;
-    *) die "仅支持 Ubuntu 22.04/24.04 与 Debian 12/13（当前 ${ID:-unknown} ${VERSION_ID:-unknown}）" ;;
-esac
-case "$(uname -m)" in
-    x86_64|aarch64|arm64) ;;
-    *) die "仅支持 x86_64 与 arm64" ;;
-esac
+install_system_dependencies() {
+    say "[1/12] 安装系统依赖"
+    if [ "${CODEX_TG_SKIP_APT:-0}" != "1" ]; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update -qq
+        apt-get install -y -qq ca-certificates curl git iproute2 openssl python3 python3-venv tar >/dev/null
+    fi
+    SYSTEM_CURL=$(command -v curl || true)
+    [ -n "$SYSTEM_CURL" ] || die "缺少系统依赖 curl"
+    command -v openssl >/dev/null || die "缺少系统依赖 openssl"
+    command -v python3 >/dev/null || die "缺少系统依赖 python3"
+}
 
-TMP_DIR=$(mktemp -d /tmp/codex-tg-install.XXXXXX)
-chmod 700 "$TMP_DIR"
-
-say "[1/12] 安装系统依赖"
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq ca-certificates curl git iproute2 openssl python3 python3-venv tar >/dev/null
-SYSTEM_CURL=$(command -v curl)
-
-say "[2/12] 领取一次性部署配置"
-TARGET="$TMP_DIR/claim-request.json" OS_ID="${ID:-unknown}" OS_VERSION="${VERSION_ID:-unknown}" python3 - <<'PY'
+claim_deployment() {
+    say "[2/12] 领取一次性部署配置"
+    TARGET="$TMP_DIR/claim-request.json" OS_ID="${ID:-unknown}" OS_VERSION="${VERSION_ID:-unknown}" python3 - <<'PY'
 import json, os, platform
 with open(os.environ["TARGET"], "w", encoding="utf-8") as output:
     json.dump(
@@ -277,110 +367,120 @@ with open(os.environ["TARGET"], "w", encoding="utf-8") as output:
         output,
     )
 PY
-curl -fsSL --request POST --header 'Content-Type: application/json' \
-    --data-binary "@$TMP_DIR/claim-request.json" \
-    "$PUBLIC_BASE_URL/api/install/claim/$CLAIM_TOKEN" >"$TMP_DIR/claim.json"
-chmod 600 "$TMP_DIR/claim.json"
-CLAIM_TOKEN=''
+    release_curl -fsSL --request POST --header 'Content-Type: application/json' \
+        --data-binary "@$TMP_DIR/claim-request.json" \
+        "$PUBLIC_BASE_URL/api/install/claim/$CLAIM_TOKEN" >"$TMP_DIR/claim.json"
+    chmod 600 "$TMP_DIR/claim.json"
+    CLAIM_TOKEN=''
 
-eval "$(CLAIM_FILE="$TMP_DIR/claim.json" python3 - <<'PY'
+    local parsed_exports
+    parsed_exports=$(CLAIM_FILE="$TMP_DIR/claim.json" python3 - <<'PY'
 import json, os, shlex
 data = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
 for key in ("deployment_id", "installation_token", "gateway_version", "release_manifest_url"):
     value = data.get(key)
     if not isinstance(value, str) or not value:
         raise SystemExit(f"claim response missing {key}")
+release_manifest_url = data["release_manifest_url"]
+release_base = str(data.get("release_base_url") or release_manifest_url.rsplit("/", 1)[0]).rstrip("/")
+components_url = str(data.get("components_manifest_url") or f"{release_base}/components.json")
 print("DEPLOYMENT_ID=" + shlex.quote(data["deployment_id"]))
 print("INSTALL_TOKEN=" + shlex.quote(data["installation_token"]))
 print("GATEWAY_VERSION=" + shlex.quote(data["gateway_version"]))
-print("RELEASE_MANIFEST_URL=" + shlex.quote(data["release_manifest_url"]))
+print("RELEASE_MANIFEST_URL=" + shlex.quote(release_manifest_url))
+print("RELEASE_BASE_URL=" + shlex.quote(release_base))
+print("COMPONENTS_MANIFEST_URL=" + shlex.quote(components_url))
 PY
-)"
-AUTH_TOKEN="$INSTALL_TOKEN" TARGET="$TMP_DIR/auth.curl" python3 - <<'PY'
+    )
+    eval "$parsed_exports"
+
+    AUTH_TOKEN="$INSTALL_TOKEN" TARGET="$TMP_DIR/auth.curl" python3 - <<'PY'
 import os
 token = os.environ["AUTH_TOKEN"]
 with open(os.environ["TARGET"], "w", encoding="ascii") as output:
-    output.write('silent\nshow-error\nfail\n')
+    output.write("silent\nshow-error\nfail\n")
     output.write(f'header = "Authorization: Bearer {token}"\n')
     output.write('header = "Content-Type: application/json"\n')
 PY
-chmod 600 "$TMP_DIR/auth.curl"
-report CLAIMED "configuration claimed"
-
-say "[3/12] 备份现有 Codex 与 Gateway 配置"
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-mkdir -p "$CODEX_HOME_DIR/backups/$STAMP" "$INSTALL_ROOT/backups/$STAMP" "$INSTALL_ROOT/releases" "$INSTALL_ROOT/data/uploads" "$INSTALL_ROOT/logs"
-chmod 700 "$CODEX_HOME_DIR" "$CODEX_HOME_DIR/backups" "$CODEX_HOME_DIR/backups/$STAMP" "$INSTALL_ROOT/backups/$STAMP" "$INSTALL_ROOT/data"
-CODEX_BACKUP_DIR="$CODEX_HOME_DIR/backups/$STAMP"
-BACKUP_DIR="$INSTALL_ROOT/backups/$STAMP"
-
-backup_managed_file() {
-    local path="$1" name="$2" destination="$3"
-    if [ -L "$path" ]; then
-        cp -a -- "$path" "$destination/$name.link"
-        local resolved
-        resolved=$(readlink -f -- "$path")
-        [ -f "$resolved" ] || die "符号链接目标不是普通文件：$path"
-        cp -a -- "$resolved" "$destination/$name.real"
-    elif [ -e "$path" ]; then
-        [ -f "$path" ] || die "配置路径不是普通文件：$path"
-        cp -a -- "$path" "$destination/$name.file"
-    else
-        : >"$destination/$name.absent"
-    fi
+    chmod 600 "$TMP_DIR/auth.curl"
+    report CLAIMED "configuration claimed"
 }
 
-backup_managed_file "$CODEX_HOME_DIR/config.toml" config "$CODEX_BACKUP_DIR"
-backup_managed_file "$INSTALL_ROOT/data/claude/settings.json" claude-settings "$BACKUP_DIR"
-backup_managed_file "$CODEX_HOME_DIR/.env" dot-env "$CODEX_BACKUP_DIR"
-if [ -e "$CODEX_HOME_DIR/auth.json" ] || [ -L "$CODEX_HOME_DIR/auth.json" ]; then
-    cp -a -- "$CODEX_HOME_DIR/auth.json" "$CODEX_BACKUP_DIR/auth.json"
-fi
-backup_managed_file "$INSTALL_ROOT/data/credentials.json" credentials "$BACKUP_DIR"
-backup_managed_file "$INSTALL_ROOT/data/inbox.key" inbox-key "$BACKUP_DIR"
-backup_managed_file "$INSTALL_ROOT/data/config-template-state/state.json" config-state "$BACKUP_DIR"
-backup_managed_file "$INSTALL_ROOT/data/config-template-state/codex.toml" config-state-codex "$BACKUP_DIR"
-backup_managed_file "$INSTALL_ROOT/data/config-template-state/claude.json" config-state-claude "$BACKUP_DIR"
-backup_managed_file /root/.local/bin/codex codex-wrapper "$BACKUP_DIR"
-backup_managed_file "$INSTALL_ROOT/data/codex-pre-instructions.txt" codex-pre-instructions "$BACKUP_DIR"
-python3 - "$INSTALL_ROOT/data/gateway.db" "$BACKUP_DIR/codex-prompt-state.json" <<'BACKUPPROMPT'
+backup_existing_installation() {
+    say "[3/12] 备份现有 Codex、Claude 与 Gateway 受管配置（旧服务继续运行）"
+    STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+    mkdir -p "$CODEX_HOME_DIR/backups/$STAMP" "$INSTALL_ROOT/backups/$STAMP" \
+        "$INSTALL_ROOT/releases" "$INSTALL_ROOT/data/uploads" "$INSTALL_ROOT/logs"
+    chmod 700 "$CODEX_HOME_DIR" "$CODEX_HOME_DIR/backups" "$CODEX_HOME_DIR/backups/$STAMP" \
+        "$INSTALL_ROOT/backups/$STAMP" "$INSTALL_ROOT/data"
+    CODEX_BACKUP_DIR="$CODEX_HOME_DIR/backups/$STAMP"
+    BACKUP_DIR="$INSTALL_ROOT/backups/$STAMP"
+
+    backup_managed_file "$CODEX_HOME_DIR/config.toml" config "$CODEX_BACKUP_DIR"
+    backup_managed_file "$CODEX_HOME_DIR/.env" dot-env "$CODEX_BACKUP_DIR"
+    if [ -e "$CODEX_HOME_DIR/auth.json" ] || [ -L "$CODEX_HOME_DIR/auth.json" ]; then
+        cp -a -- "$CODEX_HOME_DIR/auth.json" "$CODEX_BACKUP_DIR/auth.json"
+    fi
+    backup_managed_file "$INSTALL_ROOT/data/claude/settings.json" claude-settings "$BACKUP_DIR"
+    backup_managed_file "$INSTALL_ROOT/data/credentials.json" credentials "$BACKUP_DIR"
+    backup_managed_file "$INSTALL_ROOT/data/inbox.key" inbox-key "$BACKUP_DIR"
+    backup_managed_file "$INSTALL_ROOT/data/config-template-state/state.json" config-state "$BACKUP_DIR"
+    backup_managed_file "$INSTALL_ROOT/data/config-template-state/codex.toml" config-state-codex "$BACKUP_DIR"
+    backup_managed_file "$INSTALL_ROOT/data/config-template-state/claude.json" config-state-claude "$BACKUP_DIR"
+    backup_managed_file /root/.local/bin/codex codex-wrapper "$BACKUP_DIR"
+    backup_managed_file "$INSTALL_ROOT/data/codex-pre-instructions.txt" codex-pre-instructions "$BACKUP_DIR"
+    python3 - "$INSTALL_ROOT/data/gateway.db" "$BACKUP_DIR/codex-prompt-state.json" <<'BACKUPPROMPT'
 import json, pathlib, sqlite3, sys
 old = None
 if pathlib.Path(sys.argv[1]).exists():
     with sqlite3.connect(sys.argv[1]) as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE name='codex_prompt_state'").fetchone():
-            old = conn.execute('SELECT enabled,updated_at,length,sha256 FROM codex_prompt_state WHERE id=1').fetchone()
-pathlib.Path(sys.argv[2]).write_text(json.dumps(old))
+            old = conn.execute("SELECT enabled,updated_at,length,sha256 FROM codex_prompt_state WHERE id=1").fetchone()
+pathlib.Path(sys.argv[2]).write_text(json.dumps(old), encoding="utf-8")
 BACKUPPROMPT
-backup_managed_file /etc/codex-tg.env etc-env "$BACKUP_DIR"
-backup_managed_file /etc/codex-tg-release.pub release-public-key "$BACKUP_DIR"
-backup_managed_file /etc/codex-tg-config.pub config-template-public-key "$BACKUP_DIR"
-backup_managed_file /etc/systemd/system/codex-tg.service service-unit "$BACKUP_DIR"
-backup_managed_file /etc/systemd/system/codex-tg-update@.service update-unit "$BACKUP_DIR"
-backup_managed_file /usr/local/bin/codex-tg-updater updater-bin "$BACKUP_DIR"
-cp -a -- "$CODEX_BACKUP_DIR/config."* "$BACKUP_DIR/" 2>/dev/null || true
-cp -a -- "$CODEX_BACKUP_DIR/dot-env."* "$BACKUP_DIR/" 2>/dev/null || true
-[ -L "$INSTALL_ROOT/current" ] && OLD_CURRENT=$(readlink -f -- "$INSTALL_ROOT/current" || true)
-systemctl is-active --quiet codex-tg.service 2>/dev/null && OLD_SERVICE_ACTIVE=1 || true
-systemctl stop codex-tg.service 2>/dev/null || true
-report CODEX_BACKUP "existing configuration backed up"
+    backup_managed_file /etc/codex-tg.env etc-env "$BACKUP_DIR"
+    backup_managed_file /etc/codex-tg-release.pub release-public-key "$BACKUP_DIR"
+    backup_managed_file /etc/codex-tg-config.pub config-template-public-key "$BACKUP_DIR"
+    backup_managed_file /etc/systemd/system/codex-tg.service service-unit "$BACKUP_DIR"
+    backup_managed_file /etc/systemd/system/codex-tg-update@.service update-unit "$BACKUP_DIR"
+    backup_managed_file /usr/local/bin/codex-tg-updater updater-bin "$BACKUP_DIR"
+    cp -a -- "$CODEX_BACKUP_DIR/config."* "$BACKUP_DIR/" 2>/dev/null || true
+    cp -a -- "$CODEX_BACKUP_DIR/dot-env."* "$BACKUP_DIR/" 2>/dev/null || true
+    backup_legacy_proxy_artifacts
 
-release_curl() { "$SYSTEM_CURL" --noproxy '*' "$@"; }
+    if [ -L "$INSTALL_ROOT/current" ]; then
+        OLD_CURRENT=$(readlink -f -- "$INSTALL_ROOT/current" || true)
+        if [ -n "$OLD_CURRENT" ] && [ -f "$OLD_CURRENT/VERSION" ]; then
+            OLD_VERSION=$(tr -d '\r\n' <"$OLD_CURRENT/VERSION")
+        fi
+    fi
+    if [ -L "$INSTALL_ROOT/claude/current" ]; then
+        OLD_CLAUDE_CURRENT=$(readlink -f -- "$INSTALL_ROOT/claude/current" || true)
+    fi
+    if systemctl is-active --quiet codex-tg.service 2>/dev/null; then
+        OLD_SERVICE_ACTIVE=1
+    fi
+    report CODEX_BACKUP "existing configuration backed up"
+}
 
-say "[4/11] 验证并下载 Gateway Release v$GATEWAY_VERSION"
-printf '%s' "$RELEASE_PUBLIC_KEY_B64" | base64 -d >"$TMP_DIR/release-public.pem"
-openssl pkey -pubin -in "$TMP_DIR/release-public.pem" -noout >/dev/null
-release_curl -fsSL "$RELEASE_MANIFEST_URL" -o "$TMP_DIR/manifest.json"
-release_curl -fsSL "${RELEASE_MANIFEST_URL}.sig" -o "$TMP_DIR/manifest.json.sig"
-openssl pkeyutl -verify -pubin -inkey "$TMP_DIR/release-public.pem" -rawin \
-    -in "$TMP_DIR/manifest.json" -sigfile "$TMP_DIR/manifest.json.sig" >/dev/null
-eval "$(MANIFEST_FILE="$TMP_DIR/manifest.json" EXPECTED_VERSION="$GATEWAY_VERSION" \
-python3 - <<'PY'
+verify_and_download_manifests() {
+    say "[4/12] Ed25519 验签并下载 Gateway Release v$GATEWAY_VERSION 与组件清单"
+    printf '%s' "$RELEASE_PUBLIC_KEY_B64" | base64 -d >"$TMP_DIR/release-public.pem"
+    openssl pkey -pubin -in "$TMP_DIR/release-public.pem" -noout >/dev/null
+
+    release_curl -fsSL "$RELEASE_MANIFEST_URL" -o "$TMP_DIR/manifest.json"
+    release_curl -fsSL "${RELEASE_MANIFEST_URL}.sig" -o "$TMP_DIR/manifest.json.sig"
+    openssl pkeyutl -verify -pubin -inkey "$TMP_DIR/release-public.pem" -rawin \
+        -in "$TMP_DIR/manifest.json" -sigfile "$TMP_DIR/manifest.json.sig" >/dev/null \
+        || die "Gateway Release Ed25519 签名验证失败"
+
+    local manifest_exports
+    manifest_exports=$(MANIFEST_FILE="$TMP_DIR/manifest.json" EXPECTED_VERSION="$GATEWAY_VERSION" python3 - <<'PY'
 import json, os, re, shlex
 data = json.load(open(os.environ["MANIFEST_FILE"], encoding="utf-8"))
 version = str(data.get("version", ""))
 archive = str(data.get("archive", ""))
-digest = str(data.get("sha256", ""))
+digest = str(data.get("sha256", "")).lower()
 if version != os.environ["EXPECTED_VERSION"] or not re.fullmatch(r"\d+\.\d+\.\d+", version):
     raise SystemExit("release version mismatch")
 if archive != os.path.basename(archive) or not archive.endswith(".tar.gz"):
@@ -390,363 +490,307 @@ if not re.fullmatch(r"[0-9a-f]{64}", digest):
 print("ARCHIVE_NAME=" + shlex.quote(archive))
 print("ARCHIVE_SHA256=" + shlex.quote(digest))
 PY
-)"
-RELEASE_BASE_URL=${RELEASE_MANIFEST_URL%/*}
-release_curl -fsSL "$RELEASE_BASE_URL/$ARCHIVE_NAME" -o "$TMP_DIR/$ARCHIVE_NAME"
-printf '%s  %s\n' "$ARCHIVE_SHA256" "$TMP_DIR/$ARCHIVE_NAME" | sha256sum -c - >/dev/null
-report RELEASE "signature and SHA-256 verified"
+    )
+    eval "$manifest_exports"
 
-say "[5/11] 解压 Gateway Release"
-STAGING_RELEASE="$INSTALL_ROOT/releases/.${GATEWAY_VERSION}.$$"
-FINAL_RELEASE="$INSTALL_ROOT/releases/$GATEWAY_VERSION"
-[ ! -e "$STAGING_RELEASE" ] || die "临时 Release 目录冲突"
-mkdir -p "$STAGING_RELEASE"
-STAGING="$STAGING_RELEASE" ARCHIVE="$TMP_DIR/$ARCHIVE_NAME" python3 - <<'PY'
-import os, pathlib, tarfile
+    release_curl -fsSL "$RELEASE_BASE_URL/$ARCHIVE_NAME" -o "$TMP_DIR/$ARCHIVE_NAME"
+    printf '%s  %s\n' "$ARCHIVE_SHA256" "$TMP_DIR/$ARCHIVE_NAME" | sha256sum -c - >/dev/null \
+        || die "Gateway Release SHA-256 校验失败"
+    report RELEASE "signature and SHA-256 verified"
+
+    release_curl -fsSL "$COMPONENTS_MANIFEST_URL" -o "$TMP_DIR/components.json"
+    release_curl -fsSL "${COMPONENTS_MANIFEST_URL}.sig" -o "$TMP_DIR/components.json.sig"
+    openssl pkeyutl -verify -pubin -inkey "$TMP_DIR/release-public.pem" -rawin \
+        -in "$TMP_DIR/components.json" -sigfile "$TMP_DIR/components.json.sig" >/dev/null \
+        || die "组件清单 components.json Ed25519 签名验证失败"
+    report COMPONENTS "signed components manifest verified"
+}
+
+extract_gateway_release() {
+    say "[5/12] 安全解压 Gateway Release 到隔离暂存目录"
+    STAGING_RELEASE="$INSTALL_ROOT/releases/.${GATEWAY_VERSION}.$$"
+    FINAL_RELEASE="$INSTALL_ROOT/releases/$GATEWAY_VERSION"
+    [ ! -e "$STAGING_RELEASE" ] || die "临时 Release 目录冲突"
+    mkdir -p "$STAGING_RELEASE"
+    STAGING="$STAGING_RELEASE" ARCHIVE="$TMP_DIR/$ARCHIVE_NAME" python3 - <<'PY'
+import os, pathlib, sys, tarfile
 root = pathlib.Path(os.environ["STAGING"]).resolve()
 with tarfile.open(os.environ["ARCHIVE"], "r:gz") as archive:
-    for member in archive.getmembers():
+    members = archive.getmembers()
+    for member in members:
+        if not member.name or member.name.startswith("/") or ".." in pathlib.Path(member.name).parts:
+            raise SystemExit("unsafe release archive path")
         target = (root / member.name).resolve()
         if target != root and root not in target.parents:
             raise SystemExit("unsafe release archive path")
-        if member.issym() or member.islnk() or member.isdev():
+        if not (member.isfile() or member.isdir()):
             raise SystemExit("unsupported release archive entry")
-    archive.extractall(root)
+    if sys.version_info >= (3, 12):
+        archive.extractall(root, members=members, filter="tar")
+    else:
+        archive.extractall(root, members=members)
 PY
-[ "$(tr -d '\r\n' <"$STAGING_RELEASE/VERSION")" = "$GATEWAY_VERSION" ] || die "Release 内部版本不匹配"
+    [ "$(tr -d '\r\n' <"$STAGING_RELEASE/VERSION")" = "$GATEWAY_VERSION" ] || die "Release 内部版本不匹配"
+}
 
-say "[6/11] 直连官方源安装 Gateway 依赖与 Codex Runtime"
-python3 -m venv "$STAGING_RELEASE/.venv"
-if "$STAGING_RELEASE/.venv/bin/python" -m pip install -q \
-    -r "$STAGING_RELEASE/requirements.lock" \
-    >"$TMP_DIR/gateway-pip.log" 2>&1; then
-    sanitize_gateway_install_log >/dev/null
-else
-    PIP_SUMMARY=$(sanitize_gateway_install_log)
-    FAILURE_DETAIL="Gateway Python 依赖安装失败：$PIP_SUMMARY"
-    say "$FAILURE_DETAIL" >&2
-    false
-fi
-if env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy \
-    PYTHONPATH="$STAGING_RELEASE" "$STAGING_RELEASE/.venv/bin/python" - <<'RUNTIMEPY' >"$TMP_DIR/codex-install.log" 2>&1
-from codex_cli_bin import bundled_codex_path
-import subprocess,sys
-try:
-    result=subprocess.run([str(bundled_codex_path()), '--version'], capture_output=True, text=True, timeout=20)
-except (OSError,subprocess.TimeoutExpired) as exc:
-    print('Bundled Codex runtime verification failed: '+str(exc),file=sys.stderr)
-    raise SystemExit(1)
-print(result.stdout.strip())
-if result.returncode or not result.stdout.startswith('codex-cli '):
-    print('Bundled Codex runtime verification failed: '+result.stderr.strip()[-1500:],file=sys.stderr)
-    raise SystemExit(result.returncode or 1)
-RUNTIMEPY
-then
-    CODEX_INSTALL_STATUS=0
-else
-    CODEX_INSTALL_STATUS=$?
-fi
-if [ "$CODEX_INSTALL_STATUS" -ne 0 ]; then
-    FAILURE_DETAIL="Codex CLI：$(sanitize_codex_install_log)"
-    say "$FAILURE_DETAIL" >&2
-    false
-fi
-sanitize_codex_install_log >/dev/null
-report CODEX_CLI "official SDK bundled Codex runtime verified"
-say "[7/11] 安装官方 Claude Code CLI"
-if PYTHONPATH="$STAGING_RELEASE" "$STAGING_RELEASE/.venv/bin/python" - "$INSTALL_ROOT/claude" <<'CLAUDEPY'
-import os, pathlib, sys
-from codex_tg.native import activate, latest_official, prepare
-root = pathlib.Path(sys.argv[1])
-metadata, base = latest_official(os.environ)
-candidate = prepare(metadata, base, root, os.environ)
-activate(candidate, root)
-CLAUDEPY
-then
-    CLAUDE_SWITCHED=1
-    report CLAUDE_CLI "official Claude Code CLI installed"
-else
-    die "官方 Claude Code CLI 安装失败"
-fi
-"$STAGING_RELEASE/.venv/bin/python" -m compileall -q "$STAGING_RELEASE/codex_tg"
-if [ -d "$FINAL_RELEASE" ]; then
-    DISPLACED_RELEASE="$INSTALL_ROOT/releases/.${GATEWAY_VERSION}.previous.$STAMP"
-    mv -- "$FINAL_RELEASE" "$DISPLACED_RELEASE"
-fi
-mv -- "$STAGING_RELEASE" "$FINAL_RELEASE"
-python3 - "$STAGING_RELEASE/.venv" "$FINAL_RELEASE/.venv" <<'RELOCATEPY'
-import pathlib,sys
-old,new=sys.argv[1:]
-for script in (pathlib.Path(new)/'bin').glob('*'):
-    if script.is_file() and not script.is_symlink() and script.stat().st_size < 1024*1024:
-        raw=script.read_bytes()
-        if raw.startswith(b'#!') and old.encode() in raw:
-            script.write_bytes(raw.replace(old.encode(),new.encode()))
+install_gateway_and_codex() {
+    say "[6/12] 直连官方源构建隔离环境并校验安装 Codex SDK / Runtime"
+    python3 -m venv "$STAGING_RELEASE/.venv"
+
+    local pip_conf="$TMP_DIR/pip.conf"
+    printf '[global]\ndisable-pip-version-check = true\n' >"$pip_conf"
+    chmod 600 "$pip_conf"
+
+    local pip_env=(
+        env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy
+        -u PIP_EXTRA_INDEX_URL -u PIP_TRUSTED_HOST -u PIP_FIND_LINKS -u PIP_NO_INDEX
+        "PIP_CONFIG_FILE=$pip_conf"
+        "PIP_DISABLE_PIP_VERSION_CHECK=1"
+    )
+    if [ -n "${CODEX_TG_TEST_PIP_INDEX_URL:-}" ]; then
+        case "${CODEX_TG_TEST_PIP_INDEX_URL}" in
+            https://*)
+                pip_env+=("PIP_INDEX_URL=${CODEX_TG_TEST_PIP_INDEX_URL}")
+                ;;
+            http://127.0.0.1*|http://localhost*|http://\[::1\]*)
+                [ "${CODEX_TG_ALLOW_INSECURE_TEST_URLS:-0}" = "1" ] \
+                    || die "明文回环测试 PyPI 源需要显式启用 CODEX_TG_ALLOW_INSECURE_TEST_URLS=1"
+                pip_env+=("PIP_INDEX_URL=${CODEX_TG_TEST_PIP_INDEX_URL}")
+                case "${CODEX_TG_TEST_PIP_INDEX_URL}" in
+                    http://127.0.0.1*) pip_env+=("PIP_TRUSTED_HOST=127.0.0.1") ;;
+                    http://localhost*) pip_env+=("PIP_TRUSTED_HOST=localhost") ;;
+                    http://\[::1\]*) pip_env+=("PIP_TRUSTED_HOST=::1") ;;
+                esac
+                ;;
+            *)
+                die "CODEX_TG_TEST_PIP_INDEX_URL 必须使用 HTTPS（仅测试回环地址允许明文 HTTP）"
+                ;;
+        esac
+    else
+        pip_env+=("PIP_INDEX_URL=https://pypi.org/simple")
+    fi
+    if [ -n "${CODEX_TG_TEST_PIP_FIND_LINKS:-}" ]; then
+        pip_env+=("PIP_FIND_LINKS=${CODEX_TG_TEST_PIP_FIND_LINKS}")
+    fi
+    if [ "${CODEX_TG_TEST_NO_INDEX:-0}" = "1" ]; then
+        pip_env+=("PIP_NO_INDEX=1")
+    fi
+
+    # Filter out openai-codex / openai-codex-cli-bin before installing base deps so
+    # those two packages are installed exclusively from SHA-256-verified wheels in components.json.
+    REQ_IN="$STAGING_RELEASE/requirements.lock" REQ_OUT="$TMP_DIR/requirements-base.lock" python3 - <<'FILTERPY'
+import os, pathlib, re
+skip = {"openai-codex", "openai-codex-cli-bin"}
+lines = pathlib.Path(os.environ["REQ_IN"]).read_text(encoding="utf-8").splitlines()
+kept = []
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        kept.append(line)
+        continue
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", stripped)
+    if m and m.group(1).lower().replace("_", "-") in skip:
+        continue
+    kept.append(line)
+pathlib.Path(os.environ["REQ_OUT"]).write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+FILTERPY
+
+    if grep -Eq '^[[:space:]]*[^#[:space:]]' "$TMP_DIR/requirements-base.lock"; then
+        if "${pip_env[@]}" "$STAGING_RELEASE/.venv/bin/python" -m pip install -q \
+            -r "$TMP_DIR/requirements-base.lock" >"$TMP_DIR/gateway-pip.log" 2>&1; then
+            sanitize_gateway_install_log >/dev/null
+        else
+            local pip_summary
+            pip_summary=$(sanitize_gateway_install_log)
+            die "Gateway Python 依赖安装失败：$pip_summary"
+        fi
+    fi
+
+    if "${pip_env[@]}" PYTHONPATH="$STAGING_RELEASE" "$STAGING_RELEASE/.venv/bin/python" \
+        -m codex_tg.updater.install_helper install-codex \
+        --release "$STAGING_RELEASE" \
+        --components-manifest "$TMP_DIR/components.json" \
+        --components-sig "$TMP_DIR/components.json.sig" \
+        --public-key "$TMP_DIR/release-public.pem" \
+        --work-dir "$TMP_DIR/codex-work" >"$TMP_DIR/codex-install.log" 2>&1; then
+        sanitize_codex_install_log >/dev/null
+    else
+        local codex_summary
+        codex_summary=$(sanitize_codex_install_log)
+        die "Codex SDK / bundled Runtime 安装或校验失败：$codex_summary"
+    fi
+
+    "$STAGING_RELEASE/.venv/bin/python" -m compileall -q "$STAGING_RELEASE/codex_tg"
+    PYTHONPATH="$STAGING_RELEASE" "$STAGING_RELEASE/.venv/bin/python" -c 'import codex_tg.app'
+    report CODEX_CLI "official SHA-256 verified Codex SDK and bundled runtime ready"
+}
+
+install_claude_cli() {
+    say "[7/12] 按签名组件清单校验并准备官方 Claude Code CLI"
+    if PREPARED_CLAUDE_BIN=$(env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+        PYTHONPATH="$STAGING_RELEASE" "$STAGING_RELEASE/.venv/bin/python" \
+        -m codex_tg.updater.install_helper install-claude \
+        --claude-root "$INSTALL_ROOT/claude" \
+        --components-manifest "$TMP_DIR/components.json" \
+        --components-sig "$TMP_DIR/components.json.sig" \
+        --public-key "$TMP_DIR/release-public.pem" \
+        --no-activate 2>"$TMP_DIR/claude-install.log"); then
+        report CLAUDE_CLI "official Claude Code CLI SHA-256 and v3.0 flags verified"
+    else
+        local claude_summary
+        claude_summary=$(sanitize_log_file "$TMP_DIR/claude-install.log" "$INSTALL_ROOT/logs/claude-cli-install.log" \
+            "official Claude Code CLI verification failed" 240)
+        die "官方 Claude Code CLI 安装失败：$claude_summary"
+    fi
+}
+
+promote_staging_release() {
+    say "[8/12] 原子切换新版本 Release 与 Claude Code CLI"
+    if [ "$OLD_SERVICE_ACTIVE" -eq 1 ]; then
+        systemctl stop codex-tg.service 2>/dev/null || true
+        SERVICE_STOPPED=1
+    fi
+    if [ -d "$FINAL_RELEASE" ]; then
+        DISPLACED_RELEASE="$INSTALL_ROOT/releases/.${GATEWAY_VERSION}.previous.$STAMP"
+        mv -- "$FINAL_RELEASE" "$DISPLACED_RELEASE"
+    fi
+    mv -- "$STAGING_RELEASE" "$FINAL_RELEASE"
+    python3 - "$STAGING_RELEASE/.venv" "$FINAL_RELEASE/.venv" <<'RELOCATEPY'
+import pathlib, sys
+old, new = sys.argv[1:]
+for script in (pathlib.Path(new) / "bin").glob("*"):
+    if script.is_file() and not script.is_symlink() and script.stat().st_size < 1024 * 1024:
+        raw = script.read_bytes()
+        if raw.startswith(b"#!") and old.encode() in raw:
+            script.write_bytes(raw.replace(old.encode(), new.encode()))
 RELOCATEPY
-report GATEWAY "Gateway release installed"
+    STAGING_RELEASE=''
 
-say "[8/11] 原子写入 Codex 与 Gateway 配置"
-CONFIG_WRITTEN=1
-if ! CLAIM_FILE="$TMP_DIR/claim.json" CODEX_HOME_DIR="$CODEX_HOME_DIR" \
-TARGET_ENV="/etc/codex-tg.env.new" RELEASE_PUBLIC_KEY="$TMP_DIR/release-public.pem" \
-"$FINAL_RELEASE/.venv/bin/python" - 2>"$TMP_DIR/config-install.log" <<'PY'
-import json, os, pathlib, tempfile
+    PYTHONPATH="$FINAL_RELEASE" "$FINAL_RELEASE/.venv/bin/python" \
+        -m codex_tg.updater.install_helper activate-claude \
+        --target "$PREPARED_CLAUDE_BIN" \
+        --claude-root "$INSTALL_ROOT/claude"
+    CLAUDE_SWITCHED=1
+    report GATEWAY "Gateway release and Claude CLI promoted"
+}
 
-claim = json.load(open(os.environ["CLAIM_FILE"], encoding="utf-8"))
-home = pathlib.Path(os.environ["CODEX_HOME_DIR"])
-home.mkdir(parents=True, exist_ok=True)
+write_configurations() {
+    say "[9/12] 使用权威默认模板原子写入 Codex、Claude 与 Gateway 配置"
+    CONFIG_WRITTEN=1
+    local staged_env="$TMP_DIR/codex-tg.env.new"
+    if ! PYTHONPATH="$FINAL_RELEASE" "$FINAL_RELEASE/.venv/bin/python" \
+        -m codex_tg.updater.config_init \
+        --claim "$TMP_DIR/claim.json" \
+        --root "$INSTALL_ROOT" \
+        --codex-home "$CODEX_HOME_DIR" \
+        --env-file "$staged_env" \
+        --release-public-key /etc/codex-tg-release.pub \
+        >"$TMP_DIR/config-init.out" 2>"$TMP_DIR/config-install.log"; then
+        rm -f -- "$staged_env"
+        local config_summary
+        config_summary=$(sanitize_config_install_log)
+        die "Gateway 配置写入失败：$config_summary"
+    fi
+    install -o root -g root -m 0600 "$staged_env" /etc/codex-tg.env
+    rm -f -- "$staged_env"
+    INSTALL_FILES_WRITTEN=1
+    install -o root -g root -m 0644 "$TMP_DIR/release-public.pem" /etc/codex-tg-release.pub
+    if [ -f "$FINAL_RELEASE/config-template-public.pem" ]; then
+        install -o root -g root -m 0644 "$FINAL_RELEASE/config-template-public.pem" /etc/codex-tg-config.pub
+    fi
+    report CONFIG "configuration validated and written atomically"
+}
 
-def quote(value):
-    value = str(value)
-    if any(ch in value for ch in "\r\n\x00"):
-        raise SystemExit("secret/config value contains invalid control characters")
-    return '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
+install_systemd_and_cli() {
+    say "[10/12] 安装 systemd 单元、独立 Updater 与受管 Codex CLI 入口"
+    INSTALL_FILES_WRITTEN=1
+    install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg.service" /etc/systemd/system/codex-tg.service
+    install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg-update@.service" /etc/systemd/system/codex-tg-update@.service
+    install -o root -g root -m 0755 "$FINAL_RELEASE/bin/codex-tg-updater" /usr/local/bin/codex-tg-updater
 
-def real_target(path):
-    return path.resolve(strict=True) if path.is_symlink() else path
+    ln -sfn -- "$FINAL_RELEASE" "$INSTALL_ROOT/.current-new"
+    mv -Tf -- "$INSTALL_ROOT/.current-new" "$INSTALL_ROOT/current"
+    SWITCHED_CURRENT=1
 
-def atomic_write(path, text, mode=0o600):
-    target = real_target(path) if path.is_symlink() else path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(text)
-            output.flush()
-            os.fsync(output.fileno())
-        os.chmod(name, mode)
-        os.replace(name, target)
-    finally:
-        try: os.unlink(name)
-        except FileNotFoundError: pass
-
-env_lines = [
-    "TELEGRAM_BOT_TOKEN=" + quote(claim["telegram_bot_token"]),
-    "ALLOWED_USER_ID=" + quote(claim["allowed_user_id"]),
-    "ALLOWED_CHAT_ID=" + quote(claim["allowed_chat_id"]),
-    "CODEX_TG_API_KEY=" + quote(claim.get("api_key", "")),
-    "CODEX_TG_BASE_URL=" + quote(claim.get("base_url", "")),
-    "ANTHROPIC_BASE_URL=" + quote(claim.get("claude_base_url", "")),
-    "ANTHROPIC_API_KEY=" + quote(claim.get("claude_api_key", "")),
-    "CLAUDE_CODE_MODEL=" + quote(claim.get("claude_model", "sonnet")),
-    "CLAUDE_CODE_EFFORT=" + quote(claim.get("claude_effort", "high")),
-    "CODEX_TG_CODEX_PROMPT_ENABLED=" + quote('1' if claim.get("codex_pre_instructions") and claim.get("codex_pre_instructions_enabled", False) else '0'),
-    "CODEX_TG_MODEL=" + quote(claim["model"]),
-    "CODEX_TG_REASONING_EFFORT=" + quote(claim["reasoning_effort"]),
-    "CODEX_TG_PLAN_REASONING_EFFORT=" + quote(claim["plan_reasoning_effort"]),
-    "CODEX_TG_RELEASE_BASE_URL=" + quote(claim["release_base_url"]),
-    "CODEX_TG_RELEASE_PUBLIC_KEY=/etc/codex-tg-release.pub",
-    "CODEX_TG_DATABASE=/opt/codex-tg/data/gateway.db",
-    "CODEX_TG_UPLOAD_DIR=/opt/codex-tg/data/uploads",
-    "CODEX_TG_LOG_DIR=/opt/codex-tg/logs",
-    "CODEX_TG_UPLOAD_RETENTION_DAYS=7",
-    "CODEX_TG_HEALTH_PORT=17654",
-    "CODEX_TG_VERSION=" + quote(claim["gateway_version"]),
-]
-atomic_write(pathlib.Path(os.environ["TARGET_ENV"]), "\n".join(env_lines) + "\n")
-
-config = f'''model_provider = "codex_tg"
-model = {quote(claim["model"])}
-model_reasoning_effort = {quote(claim["reasoning_effort"])}
-plan_mode_reasoning_effort = {quote(claim["plan_reasoning_effort"])}
-model_reasoning_summary = "detailed"
-model_verbosity = "high"
-model_context_window = 1050000
-model_auto_compact_token_limit = 850000
-web_search = "live"
-personality = "pragmatic"
-approval_policy = "never"
-sandbox_mode = "danger-full-access"
-
-[model_providers.codex_tg]
-name = "Codex TG Relay"
-base_url = {quote(claim.get("base_url") or "https://api.openai.com/v1")}
-env_key = "CODEX_TG_API_KEY"
-wire_api = "responses"
-requires_openai_auth = false
-request_max_retries = 2
-stream_max_retries = 2
-stream_idle_timeout_ms = 600000
-supports_websockets = true
-'''
-template = claim.get('codex_config_template') or ''
-if template:
-    import tomlkit
-    try:
-        document = tomlkit.parse(template)
-        document['model_provider'] = 'codex_tg'
-        document['model'] = claim['model']
-        document['model_reasoning_effort'] = claim['reasoning_effort']
-        document['plan_mode_reasoning_effort'] = claim['plan_reasoning_effort']
-        providers = document.get('model_providers')
-        if providers is None:
-            providers = tomlkit.table()
-            document['model_providers'] = providers
-        provider = providers.get('codex_tg')
-        if provider is None:
-            provider = tomlkit.table()
-            providers['codex_tg'] = provider
-        provider['name'] = provider.get('name', 'Codex TG Relay')
-        provider['base_url'] = claim.get('base_url') or provider.get('base_url', 'https://api.openai.com/v1')
-        provider['env_key'] = 'CODEX_TG_API_KEY'
-        provider['wire_api'] = 'responses'
-        provider['requires_openai_auth'] = False
-        provider['supports_websockets'] = True
-        config = tomlkit.dumps(document)
-    except Exception as exc:
-        raise SystemExit('Codex 配置模板无效：' + type(exc).__name__)
-if template or (claim.get("base_url") and claim.get("api_key")):
-    atomic_write(home / "config.toml", config)
-
-claude_template = claim.get('claude_config_template') or ''
-if claude_template:
-    import json as _json
-    try:
-        document = _json.loads(claude_template)
-        if not isinstance(document, dict):
-            raise ValueError('root must be an object')
-        document['model'] = claim.get('claude_model') or document.get('model', 'sonnet')
-        if claim.get('claude_effort') in {'low', 'medium', 'high', 'xhigh', 'max'}:
-            document['effortLevel'] = claim['claude_effort']
-        permissions = document.get('permissions')
-        if permissions is None:
-            permissions = {}
-            document['permissions'] = permissions
-        if not isinstance(permissions, dict):
-            raise ValueError('permissions must be an object')
-        permissions.setdefault('defaultMode', 'bypassPermissions')
-        model_settings = document.get('modelSettings')
-        if model_settings is None:
-            document['modelSettings'] = {}
-        elif not isinstance(model_settings, dict):
-            raise ValueError('modelSettings must be an object')
-        elif 'effortLevel' in model_settings:
-            legacy_effort = model_settings.pop('effortLevel')
-            if isinstance(legacy_effort, str) and legacy_effort in {'low', 'medium', 'high', 'xhigh', 'max'}:
-                document.setdefault('effortLevel', legacy_effort)
-        claude_text = _json.dumps(document, ensure_ascii=False, indent=2) + '\n'
-    except Exception as exc:
-        raise SystemExit('Claude 配置模板无效：' + type(exc).__name__)
-    claude_settings = pathlib.Path('/opt/codex-tg/data/claude/settings.json')
-    atomic_write(claude_settings, claude_text)
-
-dotenv_path = home / ".env"
-dotenv_target = real_target(dotenv_path) if dotenv_path.is_symlink() else dotenv_path
-old_lines = dotenv_target.read_text("utf-8").splitlines() if dotenv_target.exists() else []
-kept = [line for line in old_lines if not line.startswith("CODEX_TG_API_KEY=")]
-kept.append("CODEX_TG_API_KEY=" + quote(claim.get("api_key", "")))
-if claim.get("base_url") and claim.get("api_key"):
-    atomic_write(dotenv_path, "\n".join(kept) + "\n")
-PY
-then
-    CONFIG_SUMMARY=$(sanitize_config_install_log)
-    FAILURE_DETAIL="Gateway 配置写入失败：$CONFIG_SUMMARY"
-    say "$FAILURE_DETAIL" >&2
-    false
-fi
-install -o root -g root -m 0600 /etc/codex-tg.env.new /etc/codex-tg.env
-rm -f /etc/codex-tg.env.new
-install -o root -g root -m 0644 "$TMP_DIR/release-public.pem" /etc/codex-tg-release.pub
-if [ -f "$FINAL_RELEASE/config-template-public.pem" ]; then
-    install -o root -g root -m 0644 "$FINAL_RELEASE/config-template-public.pem" /etc/codex-tg-config.pub
-fi
-CONFIG_WRITTEN=1
-CLAIM_FILE="$TMP_DIR/claim.json" PYTHONPATH="$FINAL_RELEASE" "$FINAL_RELEASE/.venv/bin/python" - <<'CONFIGPY'
-import json, os
-from pathlib import Path
-from codex_tg.credentials import Credentials
-from codex_tg.pre_instructions import PromptStore
-from codex_tg.store import Store
-from codex_tg.credentials import atomic_json
-claim = json.load(open(os.environ['CLAIM_FILE']))
-state_root = Path('/opt/codex-tg/data/config-template-state')
-state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-state = json.loads((state_root / 'state.json').read_text()) if (state_root / 'state.json').exists() else {}
-for engine, suffix in [('codex', 'toml'), ('claude', 'json')]:
-    text = claim.get(engine + '_config_template')
-    if text is not None and engine not in state:
-        path = state_root / (engine + '.' + suffix)
-        path.write_text(text)
-        path.chmod(0o600)
-        state[engine] = {'version': str(claim.get(engine + '_config_template_version', 0)), 'conflicts': []}
-atomic_json(state_root / 'state.json', state)
-vault = Credentials(Path('/opt/codex-tg/data/credentials.json'))
-for engine, prefix in [('codex', ''), ('claude', 'claude_')]:
-    if claim.get(prefix + 'api_key') or claim.get(prefix + 'base_url'):
-        vault.save(engine, claim.get(prefix + 'base_url', ''), claim.get(prefix + 'api_key', ''))
-prompt_store = PromptStore(Path('/opt/codex-tg/data/codex-pre-instructions.txt'))
-prompt = claim.get('codex_pre_instructions', '')
-if prompt or not prompt_store.path.exists():
-    revision = prompt_store.save(prompt)
-    Store(Path('/opt/codex-tg/data/gateway.db')).set_codex_prompt_state(
-        enabled=bool(prompt and claim.get('codex_pre_instructions_enabled', False)),
-        updated_at=prompt_store.now(), length=len(prompt), sha256=revision)
-CONFIGPY
-INSTALL_FILES_WRITTEN=1
-report CONFIG "configuration written atomically"
-
-say "[9/11] 安装 systemd 与独立 Updater"
-install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg.service" /etc/systemd/system/codex-tg.service
-install -o root -g root -m 0644 "$FINAL_RELEASE/systemd/codex-tg-update@.service" /etc/systemd/system/codex-tg-update@.service
-install -o root -g root -m 0755 "$FINAL_RELEASE/bin/codex-tg-updater" /usr/local/bin/codex-tg-updater
-ln -sfn -- "$FINAL_RELEASE" "$INSTALL_ROOT/.current-new"
-mv -Tf -- "$INSTALL_ROOT/.current-new" "$INSTALL_ROOT/current"
-SWITCHED_CURRENT=1
-install -d -m 0755 /root/.local/bin
-cat >"$TMP_DIR/codex-cli-wrapper" <<'CODEXWRAPPER'
+    install -d -m 0755 /root/.local/bin
+    cat >"$TMP_DIR/codex-cli-wrapper" <<'CODEXWRAPPER'
 #!/bin/sh
 # Codex TG managed: CLI and Gateway use the same bundled runtime.
 export PYTHONPATH=/opt/codex-tg/current
 exec /opt/codex-tg/current/.venv/bin/python -m codex_tg.components --exec-codex "$@"
 CODEXWRAPPER
-CODEX_WRAPPER_WRITTEN=1
-install -o root -g root -m 0755 "$TMP_DIR/codex-cli-wrapper" /root/.local/bin/codex
-/root/.local/bin/codex --version >/dev/null
-systemctl daemon-reload
-systemctl enable codex-tg.service >/dev/null
-report SYSTEMD "service files installed"
+    CODEX_WRAPPER_WRITTEN=1
+    install -o root -g root -m 0755 "$TMP_DIR/codex-cli-wrapper" /root/.local/bin/codex
+    /root/.local/bin/codex --version >/dev/null
 
-say "[10/11] 执行 Telegram 与已配置引擎自检"
-python3 - "$FINAL_RELEASE" "$CODEX_HOME_DIR" <<'SELFTESTPY'
+    cleanup_legacy_proxy_units
+    systemctl daemon-reload
+    systemctl enable codex-tg.service >/dev/null
+    report SYSTEMD "service files installed"
+}
+
+run_selftest() {
+    say "[11/12] 执行 Telegram、配置审计与双引擎自检"
+    python3 - "$FINAL_RELEASE" "$CODEX_HOME_DIR" <<'SELFTESTPY'
 import os, pathlib, shlex, sys
-for line in pathlib.Path('/etc/codex-tg.env').read_text().splitlines():
-    if line and not line.startswith('#') and '=' in line:
-        key, value = line.split('=', 1)
+for line in pathlib.Path("/etc/codex-tg.env").read_text(encoding="utf-8").splitlines():
+    if line and not line.startswith("#") and "=" in line:
+        key, value = line.split("=", 1)
         parts = shlex.split(value)
-        os.environ[key] = parts[0] if parts else ''
-os.environ['CODEX_HOME'] = sys.argv[2]
+        os.environ[key] = parts[0] if parts else ""
+os.environ["CODEX_HOME"] = sys.argv[2]
 release = pathlib.Path(sys.argv[1])
-python = str(release / '.venv/bin/python')
-os.execve(python, [python, str(release / 'bin/codex-tg-selftest'), '--model-call'], os.environ)
+python = str(release / ".venv/bin/python")
+extra = shlex.split(os.environ.get("CODEX_TG_SELFTEST_ARGS", "--model-call"))
+os.execve(python, [python, str(release / "bin/codex-tg-selftest"), *extra], os.environ)
 SELFTESTPY
-report TELEGRAM "getMe passed"
-report CODEX "installed; configured endpoint tested, otherwise UNCONFIGURED"
-report CLAUDE "installed; configured endpoint tested, otherwise UNCONFIGURED"
+    report TELEGRAM "getMe passed"
+    report CODEX "installed; configured endpoint tested, otherwise UNCONFIGURED"
+    report CLAUDE "installed; configured endpoint tested, otherwise UNCONFIGURED"
+}
 
-say "[11/11] 启动 Gateway 并检查健康状态"
-systemctl restart codex-tg.service
-for _ in $(seq 1 30); do
-    if systemctl is-active --quiet codex-tg.service && \
-       curl -fsS http://127.0.0.1:17654/health | EXPECTED_VERSION="$GATEWAY_VERSION" python3 -c 'import json,os,sys; d=json.load(sys.stdin); assert d["gateway"]=="ok" and d["db"] is True and d["codex_runtime"] is True and d["version"]==os.environ["EXPECTED_VERSION"]'; then
-        break
-    fi
-    sleep 2
-done
-systemctl is-active --quiet codex-tg.service || die "codex-tg.service 未启动"
-curl -fsS http://127.0.0.1:17654/health | EXPECTED_VERSION="$GATEWAY_VERSION" python3 -c 'import json,os,sys; d=json.load(sys.stdin); assert d["gateway"]=="ok" and d["db"] is True and d["codex_runtime"] is True and d["version"]==os.environ["EXPECTED_VERSION"]'
-report SUCCESS "all checks passed"
-finish_report true
-SUCCESS=1
+start_and_verify_service() {
+    say "[12/12] 启动 Gateway 并校验 v3.0 健康端点"
+    systemctl restart codex-tg.service
+    PYTHONPATH="$FINAL_RELEASE" "$FINAL_RELEASE/.venv/bin/python" \
+        -m codex_tg.updater.install_helper check-health \
+        --expected-version "$GATEWAY_VERSION" \
+        --attempts 30 \
+        --interval 2 >/dev/null || die "Gateway 启动后健康检查未通过"
+    report SUCCESS "all checks passed"
+    finish_report true
 
-say "部署完成"
-say ""
-say "========================"
-say "Codex TG 部署成功"
-say "========================"
-say "Gateway：正常"
-say "Telegram：正常（DIRECT）"
-say "Codex / Claude：已安装（未填写 API 的引擎为 UNCONFIGURED）"
-say "当前引擎：Codex（已有部署保留选择）"
-say "systemd：正常"
-say "当前版本：$GATEWAY_VERSION"
-say "========================"
+    say "部署完成"
+    say ""
+    say "========================"
+    say "Codex TG 部署成功"
+    say "========================"
+    say "Gateway：正常"
+    say "Telegram：正常（DIRECT）"
+    say "Codex / Claude：已安装（未填写 API 的引擎为 UNCONFIGURED）"
+    say "当前引擎：Codex（已有部署保留选择）"
+    say "systemd：正常"
+    say "当前版本：$GATEWAY_VERSION"
+    say "========================"
+}
+
+main() {
+    trap 'on_error $? $LINENO' ERR
+    trap cleanup EXIT
+
+    check_environment
+    install_system_dependencies
+    claim_deployment
+    backup_existing_installation
+    verify_and_download_manifests
+    extract_gateway_release
+    install_gateway_and_codex
+    install_claude_cli
+    promote_staging_release
+    write_configurations
+    install_systemd_and_cli
+    run_selftest
+    start_and_verify_service
+}
+
+main "$@"

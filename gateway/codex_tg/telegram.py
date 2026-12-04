@@ -2,12 +2,44 @@ from __future__ import annotations
 
 import asyncio
 import mimetypes
+import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
+
+DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def resolve_telegram_api_base(
+    env: Mapping[str, str] | None = None,
+    *,
+    raw: str | None = None,
+) -> str:
+    """Validate ``CODEX_TG_TELEGRAM_API_BASE``: HTTPS only, or loopback HTTP for local tests."""
+    source = env if env is not None else os.environ
+    value = raw if raw is not None else source.get("CODEX_TG_TELEGRAM_API_BASE", "")
+    cleaned = value.strip().rstrip("/")
+    if not cleaned:
+        return DEFAULT_TELEGRAM_API_BASE
+    if any(ch in cleaned for ch in "\r\n\x00"):
+        raise ValueError("CODEX_TG_TELEGRAM_API_BASE contains invalid control characters")
+    parsed = urlsplit(cleaned)
+    if not parsed.netloc or not parsed.hostname:
+        raise ValueError("CODEX_TG_TELEGRAM_API_BASE missing host")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("CODEX_TG_TELEGRAM_API_BASE must not contain credentials, query, or fragment")
+    if parsed.scheme == "https":
+        return cleaned
+    if parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS:
+        return cleaned
+    raise ValueError(
+        "CODEX_TG_TELEGRAM_API_BASE must use HTTPS (plaintext HTTP is only permitted for loopback hosts)"
+    )
 
 
 class TelegramError(RuntimeError):
@@ -82,8 +114,9 @@ class Telegram:
         sleeper: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.token = token
-        self.base = f"https://api.telegram.org/bot{token}"
-        self.file_base = f"https://api.telegram.org/file/bot{token}"
+        api_base = resolve_telegram_api_base()
+        self.base = f"{api_base}/bot{token}"
+        self.file_base = f"{api_base}/file/bot{token}"
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(40, connect=10),
             trust_env=False,

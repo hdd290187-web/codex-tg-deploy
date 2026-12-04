@@ -36,13 +36,16 @@ def _make_signed_manifest(
     claude_json: str,
     *,
     version: int = 1,
+    signing_key: Ed25519PrivateKey | None = None,
+    write_config_pub: bool = True,
 ) -> tuple[Path, Path]:
-    private_key = Ed25519PrivateKey.generate()
+    private_key = signing_key or Ed25519PrivateKey.generate()
     pub_pem = private_key.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    pub_path = tmp_path / "release.pub"
-    pub_path.write_bytes(pub_pem)
+    pub_path = tmp_path / "config.pub"
+    if write_config_pub:
+        pub_path.write_bytes(pub_pem)
 
     manifest = {
         "format": 1,
@@ -770,4 +773,73 @@ async def test_startup_initial_config_sync_invokes_polymorphic_engine_reload(
         assert claude.reload_count == 1
     finally:
         await gw.close()
+
+
+@pytest.mark.asyncio
+async def test_syncconfig_dual_public_key_isolation_via_command_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/syncconfig MUST verify with config.pub and reject manifests signed by release.pub's private key."""
+    codex_template = render_codex_config()
+    claude_template = render_claude_settings()
+
+    release_priv = Ed25519PrivateKey.generate()
+    config_priv = Ed25519PrivateKey.generate()
+    release_pub_pem = release_priv.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    config_pub_pem = config_priv.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    assert release_pub_pem != config_pub_pem
+
+    (tmp_path / "release.pub").write_bytes(release_pub_pem)
+    (tmp_path / "config.pub").write_bytes(config_pub_pem)
+
+    # First sign the manifest with the WRONG key (release_priv) so startup auto-sync also rejects it.
+    manifest_path, _ = _make_signed_manifest(
+        tmp_path,
+        codex_template,
+        claude_template,
+        version=5,
+        signing_key=release_priv,
+        write_config_pub=False,
+    )
+    monkeypatch.setenv("CODEX_TG_CONFIG_TEMPLATE_URL", str(manifest_path))
+
+    gw, codex, claude, tg, _catalog = await _make_env(tmp_path, monkeypatch)
+    try:
+        assert gw.config_sync.public_key == gw.config.config_public_key_path
+        assert gw.config_sync.public_key != gw.config.release_public_key_path
+        # Startup sync must NOT have accepted a release-key-signed manifest!
+        assert gw.config_sync.status("codex")["template_version"] is None
+        assert codex.reload_count == 0
+        assert claude.reload_count == 0
+
+        # /syncconfig run with release-key-signed manifest MUST fail signature verification!
+        await gw.handle_message(make_message("/syncconfig run", message_id=10))
+        assert "配置同步失败" in tg.sent[-1]["text"]
+        assert "配置模板签名校验失败" in tg.sent[-1]["text"]
+        assert codex.reload_count == 0
+        assert claude.reload_count == 0
+
+        # Re-sign with the dedicated CONFIG private key -> /syncconfig run succeeds and reloads engines!
+        _make_signed_manifest(
+            tmp_path,
+            codex_template,
+            claude_template,
+            version=5,
+            signing_key=config_priv,
+            write_config_pub=False,
+        )
+        await gw.handle_message(make_message("/syncconfig run", message_id=11))
+        assert "配置模板同步完成" in tg.sent[-1]["text"]
+        assert "v5" in tg.sent[-1]["text"]
+        assert gw.config_sync.status("codex")["template_version"] == "5"
+        assert gw.config_sync.status("claude")["template_version"] == "5"
+        assert codex.reload_count == 1
+        assert claude.reload_count == 1
+    finally:
+        await gw.close()
+
 

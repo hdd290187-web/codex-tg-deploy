@@ -697,6 +697,7 @@ write_configurations() {
         --codex-home "$CODEX_HOME_DIR" \
         --env-file "$staged_env" \
         --release-public-key /etc/codex-tg-release.pub \
+        --config-public-key /etc/codex-tg-config.pub \
         >"$TMP_DIR/config-init.out" 2>"$TMP_DIR/config-install.log"; then
         rm -f -- "$staged_env"
         local config_summary

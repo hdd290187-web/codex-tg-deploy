@@ -664,6 +664,83 @@ async def test_sync_refuses_when_activity_lock_is_held(tmp_path: Path, monkeypat
         await sync.sync()
 
 
+@pytest.mark.asyncio
+async def test_gateway_config_sync_dual_public_key_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gateway.config_sync MUST verify templates with config_public_key_path, never release_public_key_path."""
+    from _commander_doubles import FakeEngine, FakeTelegram, make_test_config
+
+    from codex_tg.app import Gateway
+
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("CODEX_TG_CONFIG_TEMPLATE_URL", raising=False)
+
+    release_priv = Ed25519PrivateKey.generate()
+    config_priv = Ed25519PrivateKey.generate()
+    release_pub_pem = release_priv.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    config_pub_pem = config_priv.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    assert release_pub_pem != config_pub_pem
+
+    cfg = make_test_config(tmp_path, release_base_url="https://center.invalid/codex-deploy/releases")
+    cfg.release_public_key_path.write_bytes(release_pub_pem)
+    cfg.config_public_key_path.write_bytes(config_pub_pem)
+
+    gw = Gateway(
+        cfg,
+        engines=[
+            FakeEngine("codex", display_name="Codex", codex_home=codex_home),
+            FakeEngine("claude", display_name="Claude Code"),
+        ],
+        telegram=FakeTelegram(),
+        default_cwd=str(tmp_path),
+    )
+    try:
+        assert gw.config_sync.public_key == cfg.config_public_key_path
+        assert gw.config_sync.public_key != cfg.release_public_key_path
+        assert gw.config_sync.endpoint() == "https://center.invalid/codex-deploy/config-templates/latest.json"
+
+        payload = _make_manifest(render_codex_config(), render_claude_settings(), version="4")
+
+        # 1) Manifest signed with the RELEASE private key MUST be rejected!
+        _patch_httpx(monkeypatch, _signed_transport(release_priv, payload))
+        with pytest.raises(ConfigSyncError, match="配置模板签名校验失败"):
+            await gw.config_sync.fetch()
+        with pytest.raises(ConfigSyncError, match="配置模板签名校验失败"):
+            await gw.config_sync.sync()
+
+        # 2) Manifest signed with the CONFIG private key MUST pass and apply cleanly!
+        requested_urls: list[str] = []
+        body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        sig = config_priv.sign(body)
+
+        async def _handler(request: httpx.Request) -> httpx.Response:
+            requested_urls.append(str(request.url))
+            if request.url.path.endswith(".sig"):
+                return httpx.Response(200, content=sig)
+            return httpx.Response(200, content=body)
+
+        _patch_httpx(monkeypatch, httpx.MockTransport(_handler))
+        fetched = await gw.config_sync.fetch()
+        assert fetched["version"] == "4"
+        assert "https://center.invalid/codex-deploy/config-templates/latest.json" in requested_urls
+        assert "https://center.invalid/codex-deploy/config-templates/latest.json.sig" in requested_urls
+
+        result = await gw.config_sync.sync()
+        assert result["version"] == "4"
+        assert result["conflicts"] == []
+        assert gw.config_sync.status("codex")["template_version"] == "4"
+        assert gw.config_sync.status("claude")["template_version"] == "4"
+    finally:
+        await gw.close()
+
+
 # ---------------------------------------------------------------------------
 # 4. Redacted export (codex & claude)
 # ---------------------------------------------------------------------------

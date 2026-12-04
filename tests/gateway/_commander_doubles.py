@@ -68,6 +68,7 @@ def make_test_config(
         claude_model="sonnet",
         claude_effort="high",
         environment_file=tmp_path / "codex-tg.env",
+        config_public_key_path=tmp_path / "config.pub",
     )
 
 

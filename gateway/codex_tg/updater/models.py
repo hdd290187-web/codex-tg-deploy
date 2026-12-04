@@ -125,11 +125,11 @@ class UpdaterPaths:
         source = env if env is not None else os.environ
         root = Path(source.get("CODEX_TG_ROOT", "/opt/codex-tg") or "/opt/codex-tg")
         release_pub = Path(
-            source.get("CODEX_TG_RELEASE_PUBLIC_KEY", "/etc/codex-tg-release.pub")
+            source.get("CODEX_TG_RELEASE_PUBLIC_KEY", "").strip()
             or "/etc/codex-tg-release.pub"
         )
         config_pub = Path(
-            source.get("CODEX_TG_CONFIG_PUBLIC_KEY", str(release_pub.parent / "codex-tg-config.pub"))
+            source.get("CODEX_TG_CONFIG_PUBLIC_KEY", "").strip()
             or str(release_pub.parent / "codex-tg-config.pub")
         )
         service_unit = Path(

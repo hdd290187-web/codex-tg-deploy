@@ -45,6 +45,7 @@ class Config:
     claude_api_key: str | None = None
     environment_file: Path | None = None
     codex_prompt_enabled: bool = False
+    config_public_key_path: Path = Path("/etc/codex-tg-config.pub")
 
     @classmethod
     def from_env(cls) -> Config:
@@ -59,13 +60,14 @@ class Config:
             ).strip(),
             release_base_url=required("CODEX_TG_RELEASE_BASE_URL").rstrip("/"),
             release_public_key_path=Path(
-                os.getenv("CODEX_TG_RELEASE_PUBLIC_KEY", "/etc/codex-tg-release.pub")
+                os.getenv("CODEX_TG_RELEASE_PUBLIC_KEY", "").strip()
+                or "/etc/codex-tg-release.pub"
             ),
             database_path=Path(os.getenv("CODEX_TG_DATABASE", "/opt/codex-tg/data/gateway.db")),
             upload_dir=Path(os.getenv("CODEX_TG_UPLOAD_DIR", "/opt/codex-tg/data/uploads")),
             log_dir=Path(os.getenv("CODEX_TG_LOG_DIR", "/opt/codex-tg/logs")),
             health_port=int(os.getenv("CODEX_TG_HEALTH_PORT", "17654")),
-            version=version_from_release_file(os.getenv("CODEX_TG_VERSION", "3.0.1")),
+            version=version_from_release_file(os.getenv("CODEX_TG_VERSION", "3.0.2")),
             max_upload_bytes=int(os.getenv("CODEX_TG_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024))),
             upload_retention_days=max(1, int(os.getenv("CODEX_TG_UPLOAD_RETENTION_DAYS", "7"))),
             claude_model=os.getenv("CLAUDE_CODE_MODEL", "sonnet").strip()
@@ -79,4 +81,8 @@ class Config:
             ),
             environment_file=Path(os.getenv("CODEX_TG_ENV_FILE", "/etc/codex-tg.env")),
             codex_prompt_enabled=os.getenv("CODEX_TG_CODEX_PROMPT_ENABLED", "0").strip().lower() not in {"0", "false", "off", "no"},
+            config_public_key_path=Path(
+                os.getenv("CODEX_TG_CONFIG_PUBLIC_KEY", "").strip()
+                or "/etc/codex-tg-config.pub"
+            ),
         )

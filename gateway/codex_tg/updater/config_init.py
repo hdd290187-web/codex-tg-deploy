@@ -205,6 +205,7 @@ def build_env_file_content(
         "CODEX_TG_PLAN_REASONING_EFFORT=" + _quote_env_value(plan_effort),
         "CODEX_TG_RELEASE_BASE_URL=" + _quote_env_value(claim["release_base_url"]),
         f"CODEX_TG_RELEASE_PUBLIC_KEY={paths.release_public_key}",
+        f"CODEX_TG_CONFIG_PUBLIC_KEY={paths.config_public_key}",
         f"CODEX_TG_DATABASE={paths.database_path}",
         f"CODEX_TG_UPLOAD_DIR={paths.uploads_dir}",
         f"CODEX_TG_LOG_DIR={paths.logs_dir}",
@@ -348,6 +349,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--codex-home", type=Path, default=Path("/root/.codex"))
     parser.add_argument("--env-file", type=Path, default=Path("/etc/codex-tg.env"))
     parser.add_argument("--release-public-key", type=Path, default=Path("/etc/codex-tg-release.pub"))
+    parser.add_argument("--config-public-key", type=Path, default=Path("/etc/codex-tg-config.pub"))
     parser.add_argument("--skip-state", action="store_true", help="Write config/env files only without DB/vault state.")
     return parser
 
@@ -369,6 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             codex_home=args.codex_home,
             env_file=args.env_file,
             release_public_key=args.release_public_key,
+            config_public_key=args.config_public_key,
         )
         summary = initialize_configurations(
             claim_raw,

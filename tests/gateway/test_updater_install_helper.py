@@ -1147,13 +1147,28 @@ def test_config_init_cli_and_workflow_helpers(
             str(env_dest),
             "--release-public-key",
             str(tmp_path / "pub.pem"),
+            "--config-public-key",
+            str(tmp_path / "cfg.pub"),
             "--skip-state",
         ]
     )
     assert rc == 0
     summary = json.loads(capsys.readouterr().out)
     assert summary["codex_config_written"] is True
-    assert "CODEX_TG_TELEGRAM_API_BASE" in env_dest.read_text(encoding="utf-8")
+    env_text = env_dest.read_text(encoding="utf-8")
+    assert "CODEX_TG_TELEGRAM_API_BASE" in env_text
+    assert f"CODEX_TG_RELEASE_PUBLIC_KEY={tmp_path / 'pub.pem'}" in env_text
+    assert f"CODEX_TG_CONFIG_PUBLIC_KEY={tmp_path / 'cfg.pub'}" in env_text
+
+    # UpdaterPaths.from_env whitespace fallback for release/config public key vars
+    fallback_paths = UpdaterPaths.from_env(
+        {
+            "CODEX_TG_RELEASE_PUBLIC_KEY": "   ",
+            "CODEX_TG_CONFIG_PUBLIC_KEY": "   ",
+        }
+    )
+    assert fallback_paths.release_public_key == Path("/etc/codex-tg-release.pub")
+    assert fallback_paths.config_public_key == Path("/etc/codex-tg-config.pub")
 
     # Non-dict claim fails cleanly
     bad_claim = tmp_path / "bad_claim.json"

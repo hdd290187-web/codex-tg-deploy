@@ -457,30 +457,43 @@ async def test_diagnostics_systemd_release_verify_and_error_branches(
     monkeypatch.setattr(diagnostics.asyncio, "create_subprocess_exec", fake_exec_oserr)
     assert await diagnostics.systemd_state("codex-tg.service") == "systemctl 不可用"
 
-    # Full diagnose() covering Ed25519 release verification, telegram failure, artifact status, backup read failure
+    # Full diagnose() covering dual-key Ed25519 verification (release + config template), telegram failure, artifact status, backup read failure
     gw, _codex, _claude, tg = await _make_gw(tmp_path, monkeypatch)
     try:
-        priv = Ed25519PrivateKey.generate()
+        release_priv = Ed25519PrivateKey.generate()
+        config_priv = Ed25519PrivateKey.generate()
         gw.config.release_public_key_path.write_bytes(
-            priv.public_key().public_bytes(
+            release_priv.public_key().public_bytes(
                 serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
             )
         )
-        manifest_bytes = json.dumps({"version": "3.0.0"}).encode()
-        sig_bytes = priv.sign(manifest_bytes)
+        gw.config.config_public_key_path.write_bytes(
+            config_priv.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+        )
+        rel_manifest_bytes = json.dumps({"version": "3.0.2"}).encode()
+        rel_sig_bytes = release_priv.sign(rel_manifest_bytes)
+        cfg_manifest_bytes = json.dumps({"format": 1, "version": "5"}).encode()
+        cfg_sig_bytes = config_priv.sign(cfg_manifest_bytes)
 
-        def rel_handler(req: httpx.Request) -> httpx.Response:
-            if req.url.path.endswith("/latest.json"):
-                return httpx.Response(200, content=manifest_bytes)
-            if req.url.path.endswith("/latest.json.sig"):
-                return httpx.Response(200, content=sig_bytes)
+        def dual_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/releases/latest.json"):
+                return httpx.Response(200, content=rel_manifest_bytes)
+            if req.url.path.endswith("/releases/latest.json.sig"):
+                return httpx.Response(200, content=rel_sig_bytes)
+            if req.url.path.endswith("/config-templates/latest.json"):
+                return httpx.Response(200, content=cfg_manifest_bytes)
+            if req.url.path.endswith("/config-templates/latest.json.sig"):
+                return httpx.Response(200, content=cfg_sig_bytes)
             return httpx.Response(404)
 
         real_async = httpx.AsyncClient
+        monkeypatch.delenv("CODEX_TG_CONFIG_TEMPLATE_URL", raising=False)
         monkeypatch.setattr(
             diagnostics.httpx,
             "AsyncClient",
-            lambda **_kw: real_async(transport=httpx.MockTransport(rel_handler)),
+            lambda **_kw: real_async(transport=httpx.MockTransport(dual_handler)),
         )
         monkeypatch.setattr(tg, "get_me", lambda: (_ for _ in ()).throw(RuntimeError("tg unreachable")))
 
@@ -492,9 +505,30 @@ async def test_diagnostics_systemd_release_verify_and_error_branches(
         await gw.delivery.register_manual_file(sample, 2002, workspace_key="dm:2002:/tmp")
 
         report, _repairable = await diagnostics.diagnose(gw.router_ctx)
-        assert "最新 3.0.0 / Ed25519 验签通过" in report
+        assert "最新 3.0.2 / Ed25519 验签通过" in report
+        assert "配置模板：正常 · 最新 v5 / Ed25519 验签通过" in report
         assert "Telegram Bot API：异常" in report
         assert "解密校验失败" in report
         assert "最近文件 a.txt" in report
+
+        # Config template signed by release_priv (wrong key) MUST fail while Release still passes!
+        cfg_sig_bytes = release_priv.sign(cfg_manifest_bytes)
+        bad_cfg_report, _ = await diagnostics.diagnose(gw.router_ctx)
+        assert "最新 3.0.2 / Ed25519 验签通过" in bad_cfg_report
+        assert "配置模板：异常 · 下载或验签失败：InvalidSignature" in bad_cfg_report
+
+        # Local CODEX_TG_CONFIG_TEMPLATE_URL file verification path
+        local_manifest = tmp_path / "local-template.json"
+        local_manifest.write_bytes(cfg_manifest_bytes)
+        local_manifest.with_name(local_manifest.name + ".sig").write_bytes(config_priv.sign(cfg_manifest_bytes))
+        monkeypatch.setenv("CODEX_TG_CONFIG_TEMPLATE_URL", str(local_manifest))
+        local_report, _ = await diagnostics.diagnose(gw.router_ctx)
+        assert "配置模板：正常 · 最新 v5 / Ed25519 验签通过" in local_report
+        monkeypatch.delenv("CODEX_TG_CONFIG_TEMPLATE_URL", raising=False)
+
+        # Missing config public key reports 未配置
+        gw.config.config_public_key_path.unlink()
+        missing_cfg_report, _ = await diagnostics.diagnose(gw.router_ctx)
+        assert "配置模板：未配置 · 未找到配置模板签名公钥" in missing_cfg_report
     finally:
         await gw.close()

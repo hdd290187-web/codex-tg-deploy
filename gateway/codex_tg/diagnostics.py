@@ -14,11 +14,13 @@ from typing import Any, Protocol
 
 import httpx
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .backups import Backups
 from .components import codex_components
 from .config import Config
 from .config_audit import AuditResult, audit_claude, audit_codex
+from .config_sync import ConfigSync, _resolve_local_endpoint
 from .credentials import Credentials
 from .engine.registry import EngineRegistry
 from .operations import DeliveryService
@@ -279,6 +281,34 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
             item("Release", "异常", f"下载或验签失败：{type(exc).__name__}")
     else:
         item("Release", "未配置", "未找到发布签名公钥")
+
+    if cfg.config_public_key_path.is_file():
+        try:
+            config_endpoint = ConfigSync(
+                data_dir, cfg.release_base_url, cfg.config_public_key_path
+            ).endpoint()
+            local_manifest = _resolve_local_endpoint(config_endpoint)
+            if local_manifest is not None:
+                cfg_manifest_bytes, cfg_sig_bytes = ConfigSync._read_local_manifest_pair(local_manifest)
+            else:
+                async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
+                    cfg_manifest, cfg_signature = await asyncio.gather(
+                        client.get(config_endpoint),
+                        client.get(config_endpoint + ".sig"),
+                    )
+                    cfg_manifest.raise_for_status()
+                    cfg_signature.raise_for_status()
+                cfg_manifest_bytes, cfg_sig_bytes = cfg_manifest.content, cfg_signature.content
+            cfg_public_key = serialization.load_pem_public_key(cfg.config_public_key_path.read_bytes())
+            if not isinstance(cfg_public_key, Ed25519PublicKey):
+                raise ValueError("unsupported public key")
+            cfg_public_key.verify(cfg_sig_bytes, cfg_manifest_bytes)
+            cfg_ver = json.loads(cfg_manifest_bytes).get("version", "unknown")
+            item("配置模板", "正常", f"最新 v{cfg_ver} / Ed25519 验签通过")
+        except Exception as exc:
+            item("配置模板", "异常", f"下载或验签失败：{type(exc).__name__}")
+    else:
+        item("配置模板", "未配置", "未找到配置模板签名公钥")
 
     prompt = target.prompt_state()
     item(

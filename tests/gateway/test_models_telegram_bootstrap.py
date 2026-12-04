@@ -568,10 +568,48 @@ def test_config_from_env_and_engine_lazy_exports(
     monkeypatch.setenv("ALLOWED_CHAT_ID", "2002")
     monkeypatch.setenv("CODEX_TG_RELEASE_BASE_URL", "https://rel.invalid/")
     monkeypatch.setenv("CODEX_TG_CODEX_PROMPT_ENABLED", "1")
+    monkeypatch.delenv("CODEX_TG_VERSION", raising=False)
+    monkeypatch.delenv("CODEX_TG_RELEASE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("CODEX_TG_CONFIG_PUBLIC_KEY", raising=False)
     loaded = config.Config.from_env()
     assert loaded.allowed_user_id == 1001
     assert loaded.release_base_url == "https://rel.invalid"
     assert loaded.codex_prompt_enabled is True
+    assert loaded.version == "3.0.2"
+    assert loaded.release_public_key_path == Path("/etc/codex-tg-release.pub")
+    assert loaded.config_public_key_path == Path("/etc/codex-tg-config.pub")
+
+    # Explicit CODEX_TG_CONFIG_PUBLIC_KEY override
+    custom_cfg_pub = tmp_path / "custom-config.pub"
+    monkeypatch.setenv("CODEX_TG_CONFIG_PUBLIC_KEY", str(custom_cfg_pub))
+    assert config.Config.from_env().config_public_key_path == custom_cfg_pub
+
+    # Empty / whitespace-only key env vars safely fall back to production defaults
+    monkeypatch.setenv("CODEX_TG_CONFIG_PUBLIC_KEY", "   ")
+    monkeypatch.setenv("CODEX_TG_RELEASE_PUBLIC_KEY", "")
+    fallback_loaded = config.Config.from_env()
+    assert fallback_loaded.config_public_key_path == Path("/etc/codex-tg-config.pub")
+    assert fallback_loaded.release_public_key_path == Path("/etc/codex-tg-release.pub")
+
+    # Backward-compatible Config(...) construction without config_public_key_path
+    compat_cfg = config.Config(
+        telegram_token="123:tok",
+        allowed_user_id=1001,
+        allowed_chat_id=2002,
+        model="gpt-5.6-sol",
+        reasoning_effort="xhigh",
+        plan_reasoning_effort="high",
+        release_base_url="https://rel.invalid",
+        release_public_key_path=tmp_path / "rel.pub",
+        database_path=tmp_path / "gw.db",
+        upload_dir=tmp_path / "up",
+        log_dir=tmp_path / "logs",
+        health_port=0,
+        version="3.0.2",
+        max_upload_bytes=1024,
+        upload_retention_days=7,
+    )
+    assert compat_cfg.config_public_key_path == Path("/etc/codex-tg-config.pub")
 
     # engine/__init__.py lazy exports
     assert engine_pkg.CodexEngine.__name__ == "CodexEngine"

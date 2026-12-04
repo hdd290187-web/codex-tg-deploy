@@ -83,7 +83,7 @@ class Gateway:
         self.prompt_store = PromptStore(self.data_dir / "codex-pre-instructions.txt")
         self.telegram: Any = telegram if telegram is not None else Telegram(config.telegram_token)
         self.model_catalog = model_catalog if model_catalog is not None else ModelCatalog()
-        self.config_sync = ConfigSync(self.data_dir, config.release_base_url, config.release_public_key_path)
+        self.config_sync = ConfigSync(self.data_dir, config.release_base_url, config.config_public_key_path)
         self.backups = Backups(
             self.data_dir, config.environment_file or Path("/etc/codex-tg.env"), codex_home=default_codex_home()
         )

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.0.2]
+
+### ConfigSync Dual Public Key Isolation Fix
+- **Separate Config Template Public Key (`config_public_key_path`)**: Added `Config.config_public_key_path: Path = Path("/etc/codex-tg-config.pub")` in `gateway/codex_tg/config.py` (reading `CODEX_TG_CONFIG_PUBLIC_KEY` in `Config.from_env()` with whitespace-safe fallback to `/etc/codex-tg-config.pub`, and preserving backward compatibility for existing `Config(...)` construction).
+- **Fixed `Gateway.config_sync` Key Wiring**: Updated `gateway/codex_tg/app.py` to initialize `ConfigSync` with `config.config_public_key_path` instead of `config.release_public_key_path`, restoring Ed25519 verification of Deployment Center `/config-templates/latest.json(.sig)` snapshots signed by the dedicated config-template key while strictly rejecting release-key signatures.
+- **Installer, Config Init & Diagnostics Parity**: Updated `gateway/codex_tg/updater/config_init.py` (`--config-public-key` and `CODEX_TG_CONFIG_PUBLIC_KEY` in `/etc/codex-tg.env`), `installer/install.sh` (passing `--config-public-key /etc/codex-tg-config.pub`), `gateway/codex_tg/updater/models.py` (whitespace-safe key env fallback), and `gateway/codex_tg/diagnostics.py` (independent Ed25519 verification of `/config-templates/latest.json(.sig)` against `config_public_key_path` during `/diagnose`).
+- **Dual-Key Regression Tests**: Added isolated two-keypair regression tests across `tests/gateway/test_config_sync.py`, `tests/gateway/test_commands_callbacks.py`, `tests/gateway/test_router_callbacks_and_ops.py`, `tests/gateway/test_models_telegram_bootstrap.py`, and `tests/gateway/test_updater_install_helper.py`.
+
 ## 3.0.1
 
 ### Codex WebSocket Compatibility & Transport Defaults

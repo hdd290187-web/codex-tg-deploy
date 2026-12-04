@@ -70,6 +70,7 @@ def _make_config(tmp_path: Path, *, user_id: int = 7, chat_id: int = 9) -> Confi
         upload_retention_days=7,
         claude_model="sonnet",
         claude_effort="high",
+        config_public_key_path=tmp_path / "config.pub",
     )
 
 

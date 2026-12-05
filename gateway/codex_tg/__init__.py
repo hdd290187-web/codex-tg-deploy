@@ -1,3 +1,3 @@
 """Dual-engine Codex & Claude Code Telegram Gateway."""
 
-__version__ = "3.1.2"
+__version__ = "3.1.3"

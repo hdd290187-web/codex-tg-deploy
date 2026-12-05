@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.1.3]
+
+### Fix `/syncconfig` Alias, Deprecated Key & Paired Limit Three-Way Merge Deadlocks
+- **Single-Source Idempotent Config Normalization (`gateway/codex_tg/_config_normalize.py`, re-exported via `gateway/codex_tg/config_defaults.py`)**:
+  - Added `normalize_config_for_sync(engine, doc)` (and `normalize_config_with_report(engine, doc)`) returning an immutable deep-copied, idempotent normalized mapping for both `codex` and `claude` engines:
+    - **Codex**: canonicalizes `[agents].max_concurrent_threads_per_session` to `[agents].max_threads` (preferring `max_threads` when both coexist) and removes deprecated `[features].multi_agent` (migrating strictly boolean `True` to `[features].multi_agent_v2 = True` only when `multi_agent_v2` is absent).
+    - **Claude**: pops legacy `modelSettings.effortLevel` (backfilling normalized valid effort when top-level `effortLevel` is missing/`None`/blank), strips nested `modelSettings.<model>.maxEffortLevel` (removing emptied model entries and removing `modelSettings` when emptied by deprecated key cleanup), and pops top-level `maxEffortLevel` without ever overwriting an existing valid top-level `effortLevel`.
+  - Consolidated `gateway/codex_tg/updater/config_init.py` and `gateway/codex_tg/updater/migrate_helper.py` onto the same single source of truth while preserving `migrate_helper.py` `stripped` audit reporting and TOML comment preservation.
+- **Modular Merge & `tomlkit` AST Write-Back Cleanup (`gateway/codex_tg/_config_merge.py`, `gateway/codex_tg/config_sync.py`)**:
+  - Extracted pure three-way merge, `tomlkit` AST rendering, and paired context-limit invariant helpers into `gateway/codex_tg/_config_merge.py` (with full backward-compatible re-exports in `config_sync.py`), keeping both modules well below 550 lines.
+  - Normalized `base_doc` / `local_doc` / `template_doc` in `ConfigSync._apply()` and `current_doc` / `base_doc` in `ConfigSync.status()` so equivalent aliases merge on `agents.max_threads` without false modification flags or dual-key deadlocks in either direction.
+  - Updated `render_toml()` to migrate/remove legacy `[agents].max_concurrent_threads_per_session` and `[features].multi_agent` in-place in the `tomlkit` AST (covering standard tables, inline tables, dotted keys, and `OutOfOrderTableProxy` split sections) while preserving header, section, and inline comments.
+  - Added paired invariant protection for `model_context_window` / `model_auto_compact_token_limit` (`CONTEXT_LIMITS_CONFLICT_PATH = "model_context_window/model_auto_compact_token_limit"`): when merging two individually valid sides yields `compact >= ctx`, `ConfigSync._apply()` surfaces a secret-free paired conflict or atomically applies the chosen `local` / `template` pair (including key removal when absent on the chosen side) instead of deadlocking at post-merge validation.
+- **Regression Tests (`tests/gateway/test_config_sync.py`)**:
+  - Added 10 comprehensive regression tests covering single-source normalization, local-vs-remote alias merges in both directions, `[features].multi_agent` & `OutOfOrderTableProxy`/`InlineTable`/dotted-key AST cleanup (including nested inline tables, explicit legacy-key preservation, and round-trip structural fallback), Claude legacy `modelSettings.effortLevel`/`maxEffortLevel` cleanup, and all `model_context_window` / `model_auto_compact_token_limit` paired invariant scenarios.
+
 ## [3.1.2]
 
 ### ProgressBoard Live Heartbeat, Thinking/Streaming Feedback, Terminal Dedup & Per-Chat 429 Gate

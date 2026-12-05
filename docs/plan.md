@@ -435,3 +435,25 @@ flowchart TB
   2. 全量 `pytest --ignore=tests/e2e_web --cov --cov-fail-under=80`、`ruff`、`mypy`（Py3.12 & Py3.10）、`compileall`、`secret_scan`、Playwright 冒烟全绿；
   3. GitHub Actions `v3.1.2` CI **7/7 Job `completed / success`**；
   4. `23.95.30.178` 线上 `/releases/latest.json(.sig)` 指向 `3.1.2`（< 500 KB，Nginx 静态直出，Ed25519 验签通过），`codex-deploy.service` 与 `component-sync.{timer,path}` 均 `active` 零报错。
+
+
+---
+
+## 十、`v3.1.3` 迭代计划：修复 `/syncconfig` 别名与废弃键三方合并死锁
+
+### 阶段 14（`v3.1.3`）：单源配置规范化（别名/废弃键/配对不变量）与 `/syncconfig` AST 兼容修复
+- **依赖**：阶段 13
+- **交付物**：
+  1. 在 `gateway/codex_tg/config_defaults.py` 建立单源幂等规范化逻辑（供 `config_sync.py`、`migrate_helper.py`、`config_init.py` 复用）：
+     - Codex：① 将 `[agents].max_concurrent_threads_per_session` 归一至 `max_threads`（同文档共存时优先 `max_threads` 去重）；② 移除废弃 `[features].multi_agent`（值为 `true` 且缺 `multi_agent_v2` 时迁为 `multi_agent_v2 = true`）；
+     - Claude：弹出废弃 `modelSettings.effortLevel`（顶层缺 `effortLevel` 且合法时补至顶层，`modelSettings` 变空时移除）并清理 `maxEffortLevel`。
+  2. 在 `gateway/codex_tg/config_sync.py` 彻底根治 4 类三方合并死锁：
+     - `_apply()` 与 `status()` 比较/合并前对 `base_doc` / `local_doc` / `template_doc` 统一调用规范化，使两别名落在同一键 `agents.max_threads` 上走标准三方合并与冲突裁决；
+     - **`render_toml()` 在保留用户 TOML 注释的 `tomlkit` AST 写回阶段**同步清理/迁移原文档中的旧别名与废弃键（`max_concurrent_threads_per_session`、`[features].multi_agent`），确保合并后写盘绝不残留双键；
+     - 冲突裁决后、校验前增加 `model_context_window` 与 `model_auto_compact_token_limit` 配对不变量保护：若逐键合并拼出 `compact >= ctx`，自动转配对冲突按策略成对采纳 `local` 或 `template`（绝不产出非法组合死锁）。
+  3. 补齐 `tests/gateway/test_config_sync.py` 全量回归测试（4 类场景 + 注释保留），升级发布 `v3.1.3`、确认 GitHub Actions CI 7/7 绿灯并切流上线 `23.95.30.178`。
+- **可客观验证的验收标准**：
+  1. 回归测试覆盖双别名互换合并、`multi_agent` 残留、`modelSettings.effortLevel` 残留、`ctx/compact` 交叉合并及 TOML 注释保留；
+  2. 全量 `pytest`（覆盖率 ≥ 80%）、`ruff`、`mypy`（Py3.12 & Py3.10）、`compileall`、`secret_scan` 全绿，单文件/单类不超限；
+  3. GitHub Actions `v3.1.3` CI **7/7 Job `completed / success`**；
+  4. `23.95.30.178` 线上 `/releases/latest.json(.sig)` 指向 `3.1.3`（Nginx 静态直出、Ed25519 验签通过、服务零报错）。

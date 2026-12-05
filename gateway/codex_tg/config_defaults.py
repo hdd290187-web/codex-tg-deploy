@@ -20,6 +20,19 @@ from urllib.parse import urlsplit
 
 import tomlkit
 
+from ._config_normalize import (
+    CLAUDE_EFFORT_LEVELS as CLAUDE_EFFORT_LEVELS,
+)
+from ._config_normalize import (
+    CODEX_DEPRECATED_FEATURES as CODEX_DEPRECATED_FEATURES,
+)
+from ._config_normalize import (
+    normalize_config_for_sync as normalize_config_for_sync,
+)
+from ._config_normalize import (
+    normalize_config_with_report as normalize_config_with_report,
+)
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover - Python 3.10 compatibility (Ubuntu 22.04)
@@ -126,7 +139,6 @@ CODEX_STABLE_FEATURES: Final[tuple[str, ...]] = (
     "memories",
     "multi_agent_v2",
 )
-CODEX_DEPRECATED_FEATURES: Final[frozenset[str]] = frozenset({"multi_agent"})
 CODEX_AGENTS_SCALAR_KEYS: Final[frozenset[str]] = frozenset(
     {
         "enabled",
@@ -146,13 +158,6 @@ CODEX_PROVIDER_NON_NEGATIVE_INT_KEYS: Final[tuple[str, ...]] = (
     "stream_idle_timeout_ms",
 )
 
-CLAUDE_EFFORT_LEVELS: Final[tuple[str, ...]] = (
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-)
 CLAUDE_PERMISSION_MODES: Final[tuple[str, ...]] = (
     "default",
     "acceptEdits",

@@ -10,7 +10,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -20,11 +20,42 @@ import httpx
 import tomlkit
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from tomlkit.container import Container, OutOfOrderTableProxy
-from tomlkit.items import InlineTable, Table
 
+from ._config_merge import (
+    CONTEXT_LIMITS_CONFLICT_PATH as CONTEXT_LIMITS_CONFLICT_PATH,
+)
+from ._config_merge import (
+    CONTEXT_LIMITS_KEYS,
+    apply_context_limits_pair,
+    needs_context_limits_pair_resolution,
+)
+from ._config_merge import (
+    MISSING as MISSING,
+)
+from ._config_merge import (
+    _build_toml_table as _build_toml_table,
+)
+from ._config_merge import (
+    _copy_scalar_trivia as _copy_scalar_trivia,
+)
+from ._config_merge import (
+    _equal as _equal,
+)
+from ._config_merge import (
+    _existing_toml_item as _existing_toml_item,
+)
+from ._config_merge import (
+    render_toml as render_toml,
+)
+from ._config_merge import (
+    set_path as set_path,
+)
+from ._config_merge import (
+    three_way as three_way,
+)
 from .activity import acquire_activity
 from .config_audit import validate_claude_document, validate_codex_document
+from .config_defaults import normalize_config_for_sync
 from .config_files import atomic_write, config_target, redact_config
 
 _MAX_MANIFEST_BYTES = 3 * 1024 * 1024
@@ -53,178 +84,6 @@ def _paths(base: Path, engine: str) -> tuple[Path, Path]:
     if engine == "claude":
         return base / "claude/settings.json", base / "config-template-state/claude.json"
     raise ConfigSyncError(f"不支持的引擎：{engine}")
-
-
-MISSING: Any = object()
-
-
-def _equal(left: Any, right: Any) -> bool:
-    """Strict structural equality distinguishing MISSING and bool vs int."""
-    if left is MISSING or right is MISSING:
-        return left is right
-    if isinstance(left, bool) != isinstance(right, bool):
-        return False
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(_equal(left[k], right[k]) for k in left)
-    if isinstance(left, list) and isinstance(right, list):
-        return len(left) == len(right) and all(_equal(a, b) for a, b in zip(left, right, strict=True))
-    return bool(left == right)
-
-
-def three_way(
-    base: dict[str, Any],
-    current: dict[str, Any],
-    template: dict[str, Any],
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Three-way merge of nested configuration mappings.
-
-    Distinguishes:
-    - Template-only additions/updates/deletions -> auto-merged & recorded in ``changes``
-    - Local-only additions/updates/deletions -> auto-preserved
-    - Identical changes on both sides -> auto-preserved without conflict
-    - Divergent edits or template deletion of locally modified keys -> recorded
-      in ``conflicts`` while keeping local value in ``merged`` pending resolution.
-    """
-    changes: list[dict[str, Any]] = []
-    conflicts: list[dict[str, Any]] = []
-
-    def merge(old: Any, local: Any, new: Any, path: tuple[str, ...]) -> Any:
-        if (
-            all(isinstance(v, dict) or v is MISSING for v in (old, local, new))
-            and new is not MISSING
-            and local is not MISSING
-        ):
-            result: dict[str, Any] = {}
-            old_keys = set(old) if isinstance(old, dict) else set()
-            for key in sorted(old_keys | set(local) | set(new)):
-                merged_val = merge(
-                    old.get(key, MISSING) if isinstance(old, dict) else MISSING,
-                    local.get(key, MISSING),
-                    new.get(key, MISSING),
-                    (*path, key),
-                )
-                if merged_val is not MISSING:
-                    result[key] = merged_val
-            return result
-
-        info: dict[str, Any] = {"path": ".".join(path), "keys": list(path)}
-        if _equal(local, old) and not _equal(new, old):
-            action = "delete" if new is MISSING else ("add" if old is MISSING else "update")
-            changes.append({**info, "action": action, "source": "template"})
-            return copy.deepcopy(new) if new is not MISSING else MISSING
-        if _equal(new, old) or _equal(local, new):
-            return copy.deepcopy(local) if local is not MISSING else MISSING
-        conflicts.append(
-            {
-                **info,
-                "local": None if local is MISSING else copy.deepcopy(local),
-                "template": None if new is MISSING else copy.deepcopy(new),
-                "deleted": new is MISSING,
-                "base": None if old is MISSING else copy.deepcopy(old),
-            }
-        )
-        return copy.deepcopy(local) if local is not MISSING else MISSING
-
-    merged = merge(base, current, template, ())
-    return merged if isinstance(merged, dict) else {}, changes, conflicts
-
-
-def set_path(value: dict[str, Any], path: Sequence[str], item: Any, delete: bool = False) -> None:
-    if not path:
-        raise ValueError("path 不能为空")
-    node: dict[str, Any] = value
-    for key in path[:-1]:
-        child = node.get(key)
-        if not isinstance(child, dict):
-            if delete:
-                return
-            child = {}
-            node[key] = child
-        node = child
-    if delete:
-        node.pop(path[-1], None)
-    else:
-        node[path[-1]] = copy.deepcopy(item)
-
-
-def _build_toml_table(mapping: Mapping[str, Any], *, inline: bool = False) -> Any:
-    if inline:
-        return tomlkit.item(dict(mapping))
-    only_dicts = bool(mapping) and all(isinstance(v, dict) for v in mapping.values())
-    tbl = tomlkit.table(is_super_table=only_dicts)
-    for key, val in mapping.items():
-        if not isinstance(val, dict):
-            tbl.add(key, tomlkit.item(val))
-    for key, val in mapping.items():
-        if isinstance(val, dict):
-            tbl.add(key, _build_toml_table(val, inline=False))
-    return tbl
-
-
-def _existing_toml_item(node: Any, key: str) -> Any:
-    if isinstance(node, Container):
-        return node.item(key)
-    if isinstance(node, (Table, InlineTable)):
-        return node.value.item(key)
-    return None
-
-
-def _copy_scalar_trivia(old_item: Any, new_item: Any, *, is_inline: bool) -> None:
-    old_trivia = getattr(old_item, "trivia", None)
-    new_trivia = getattr(new_item, "trivia", None)
-    if old_trivia is None or new_trivia is None:
-        return
-    if old_trivia.comment:
-        new_trivia.comment_ws = old_trivia.comment_ws or " "
-        new_trivia.comment = old_trivia.comment
-    if not is_inline and old_trivia.trail:
-        new_trivia.trail = old_trivia.trail
-    if not is_inline and old_trivia.indent:
-        new_trivia.indent = old_trivia.indent
-
-
-def render_toml(text: str, value: dict[str, Any]) -> str:
-    """Update a TOML document in-place via tomlkit AST, preserving comments and formatting."""
-    cleaned = text.lstrip("\ufeff")
-    document = tomlkit.parse(cleaned) if cleaned else tomlkit.document()
-
-    def update(node: Any, desired: Mapping[str, Any]) -> None:
-        is_inline = isinstance(node, InlineTable)
-        for key in list(node.keys()):
-            if key not in desired:
-                del node[key]
-
-        # Apply scalars/lists first so newly inserted top-level keys sit cleanly before new tables.
-        for key, item in desired.items():
-            if isinstance(item, dict):
-                continue
-            if key in node:
-                existing_val = node[key]
-                unwrapped = existing_val.unwrap() if hasattr(existing_val, "unwrap") else existing_val
-                if not isinstance(existing_val, (Table, InlineTable, OutOfOrderTableProxy, Container)) and _equal(
-                    unwrapped, item
-                ):
-                    continue
-                old_item = _existing_toml_item(node, key)
-                new_item = tomlkit.item(item)
-                _copy_scalar_trivia(old_item, new_item, is_inline=is_inline)
-                node[key] = new_item
-            else:
-                node[key] = tomlkit.item(item)
-
-        for key, item in desired.items():
-            if not isinstance(item, dict):
-                continue
-            if key in node and isinstance(node[key], (Table, InlineTable, OutOfOrderTableProxy, Container)):
-                update(node[key], item)
-            else:
-                node[key] = _build_toml_table(item, inline=is_inline)
-
-    update(document, value)
-    rendered = tomlkit.dumps(document)
-    if rendered and not rendered.endswith("\n"):
-        rendered += "\n"
-    return rendered
 
 
 def _resolve_local_endpoint(endpoint: str) -> Path | None:
@@ -315,8 +174,12 @@ class ConfigSync:
         base_text = base_path.read_text(encoding="utf-8") if base_path.exists() else ""
         state = self._state().get(engine, {})
         try:
-            current_doc = self.parse(engine, text, validate=False, allow_empty=True)
-            base_doc = self.parse(engine, base_text, validate=False, allow_empty=True)
+            current_doc = normalize_config_for_sync(
+                engine, self.parse(engine, text, validate=False, allow_empty=True)
+            )
+            base_doc = normalize_config_for_sync(
+                engine, self.parse(engine, base_text, validate=False, allow_empty=True)
+            )
             changed = not _equal(current_doc, base_doc)
         except ConfigSyncError:
             changed = True
@@ -481,9 +344,15 @@ class ConfigSync:
             if int(version) < int(state.get(engine, {}).get("version") or 0):
                 raise ConfigSyncError("拒绝回放旧模板；中心回滚必须发布新版本")
 
-            base_doc = self.parse(engine, base_text, validate=False, allow_empty=True)
-            local_doc = self.parse(engine, local_text, validate=False, allow_empty=True)
-            template_doc = self.parse(engine, template_text, validate=True, allow_empty=(engine == "claude"))
+            base_doc = normalize_config_for_sync(
+                engine, self.parse(engine, base_text, validate=False, allow_empty=True)
+            )
+            local_doc = normalize_config_for_sync(
+                engine, self.parse(engine, local_text, validate=False, allow_empty=True)
+            )
+            template_doc = normalize_config_for_sync(
+                engine, self.parse(engine, template_text, validate=True, allow_empty=(engine == "claude"))
+            )
 
             merged, changes, conflicts = three_way(base_doc, local_doc, template_doc)
             unresolved: list[dict[str, Any]] = []
@@ -495,6 +364,28 @@ class ConfigSync:
                 else:
                     resolved_choices.append((conflict, choice))
 
+            for conflict, choice in resolved_choices:
+                if choice == "template":
+                    set_path(merged, conflict["keys"], conflict["template"], conflict["deleted"])
+
+            recorded_conflicts = [c["path"] for c in conflicts]
+            if engine == "codex" and needs_context_limits_pair_resolution(merged, local_doc, template_doc):
+                pair_choice = self._resolve_choice(engine, CONTEXT_LIMITS_CONFLICT_PATH, strategy, resolutions)
+                if pair_choice is None:
+                    unresolved.append(
+                        {
+                            "path": CONTEXT_LIMITS_CONFLICT_PATH,
+                            "keys": list(CONTEXT_LIMITS_KEYS),
+                            "deleted": False,
+                        }
+                    )
+                else:
+                    apply_context_limits_pair(
+                        merged, local_doc if pair_choice == "local" else template_doc
+                    )
+                    if CONTEXT_LIMITS_CONFLICT_PATH not in recorded_conflicts:
+                        recorded_conflicts.append(CONTEXT_LIMITS_CONFLICT_PATH)
+
             if unresolved:
                 # Conflict state stores paths only, never local secrets.
                 conflict_paths = [c["path"] for c in unresolved]
@@ -503,10 +394,6 @@ class ConfigSync:
                     {"engine": engine, "path": c["path"], "deleted": c["deleted"]} for c in unresolved
                 )
                 continue
-
-            for conflict, choice in resolved_choices:
-                if choice == "template":
-                    set_path(merged, conflict["keys"], conflict["template"], conflict["deleted"])
 
             rendered = render_toml(local_text, merged) if engine == "codex" else self.render(engine, merged)
             if rendered.strip():
@@ -522,7 +409,7 @@ class ConfigSync:
             }
             result["engines"][engine] = {
                 "changes": changes,
-                "conflicts": [c["path"] for c in conflicts],
+                "conflicts": recorded_conflicts,
             }
 
         if result["conflicts"]:

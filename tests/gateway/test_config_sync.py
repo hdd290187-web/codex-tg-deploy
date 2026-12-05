@@ -1,12 +1,14 @@
 """Comprehensive tests for config_sync, pre_instructions, config_files, credentials, and activity."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import httpx
@@ -19,11 +21,22 @@ from codex_tg.activity import acquire_activity
 from codex_tg.config_defaults import (
     ClaudeTemplateOptions,
     CodexTemplateOptions,
+    normalize_config_for_sync,
     render_claude_settings,
     render_codex_config,
+    validate_claude_settings,
+    validate_codex_config,
 )
 from codex_tg.config_files import atomic_write, claude_snapshot, config_target, redact_config
-from codex_tg.config_sync import ConfigSync, ConfigSyncError, digest, render_toml, set_path, three_way
+from codex_tg.config_sync import (
+    CONTEXT_LIMITS_CONFLICT_PATH,
+    ConfigSync,
+    ConfigSyncError,
+    digest,
+    render_toml,
+    set_path,
+    three_way,
+)
 from codex_tg.credentials import Credentials, atomic_json, clean_environment, validate_key, validate_url
 from codex_tg.pre_instructions import (
     AGENTS_MD_END_MARKER,
@@ -36,6 +49,7 @@ from codex_tg.pre_instructions import (
     sync_agents_md,
     validate_prompt,
 )
+from codex_tg.updater.config_init import render_and_merge_codex_config
 
 
 def _generate_ed25519_pair(tmp_path: Path) -> tuple[Ed25519PrivateKey, Path]:
@@ -1213,3 +1227,882 @@ def test_activity_lock_shared_exclusive_and_cross_process(tmp_path: Path) -> Non
     after = acquire_activity(data_dir, exclusive=True)
     assert after is not None
     after.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 14 (v3.1.3): Single-source normalization, AST cleanup & paired limits
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_config_for_sync_codex_rules_immutability_and_idempotency() -> None:
+    # Invalid engine raises ValueError
+    with pytest.raises(ValueError, match="Unsupported engine"):
+        normalize_config_for_sync("gemini", {})
+
+    # Alias migration + immutability (including MappingProxyType & nested lists/dicts)
+    src_alias: dict[str, Any] = {
+        "agents": {"enabled": True, "max_concurrent_threads_per_session": 8, "roles": ["a"]},
+        "features": {"multi_agent": True, "memories": True},
+    }
+    snapshot = copy.deepcopy(src_alias)
+    norm_alias = normalize_config_for_sync("codex", MappingProxyType(src_alias))
+    assert src_alias == snapshot  # original untouched
+    assert norm_alias["agents"] == {"enabled": True, "max_threads": 8, "roles": ["a"]}
+    assert norm_alias["features"] == {"multi_agent_v2": True, "memories": True}
+    assert normalize_config_for_sync("codex", norm_alias) == norm_alias
+    norm_alias["agents"]["roles"].append("b")
+    assert src_alias["agents"]["roles"] == ["a"]
+
+    # Coexisting aliases prefer max_threads
+    coexist = {"agents": {"max_threads": 6, "max_concurrent_threads_per_session": 12}}
+    norm_coexist = normalize_config_for_sync("codex", coexist)
+    assert norm_coexist == {"agents": {"max_threads": 6}}
+    assert normalize_config_for_sync("codex", norm_coexist) == norm_coexist
+
+    # features.multi_agent false / non-bool values must NOT add multi_agent_v2
+    for non_true in (False, 1, "true", None):
+        res = normalize_config_for_sync("codex", {"features": {"multi_agent": non_true}})
+        assert res == {"features": {}}
+        assert normalize_config_for_sync("codex", res) == res
+
+    # features.multi_agent=True must NOT override explicit multi_agent_v2=False
+    explicit_false = {"features": {"multi_agent": True, "multi_agent_v2": False}}
+    norm_explicit_false = normalize_config_for_sync("codex", explicit_false)
+    assert norm_explicit_false == {"features": {"multi_agent_v2": False}}
+    assert normalize_config_for_sync("codex", norm_explicit_false) == norm_explicit_false
+
+    # Non-mapping agents / features left untouched for downstream validator
+    bad_shapes = {"agents": "invalid", "features": 123}
+    assert normalize_config_for_sync("codex", bad_shapes) == bad_shapes
+
+
+def test_normalize_config_for_sync_claude_rules_priority_and_cleanup() -> None:
+    # modelSettings.effortLevel backfills missing / None / blank top-level and cleans empty modelSettings
+    for initial_effort in (None, "   "):
+        raw: dict[str, Any] = {
+            "effortLevel": initial_effort,
+            "modelSettings": {"effortLevel": " High "},
+            "maxEffortLevel": "max",
+        }
+        snap = copy.deepcopy(raw)
+        norm = normalize_config_for_sync("claude", raw)
+        assert raw == snap
+        assert norm == {"effortLevel": "high"}
+        assert "modelSettings" not in norm
+        assert "maxEffortLevel" not in norm
+        assert normalize_config_for_sync("claude", norm) == norm
+
+    # Missing top-level effortLevel: modelSettings.effortLevel wins over top-level maxEffortLevel
+    both_legacy = {"modelSettings": {"effortLevel": "xhigh"}, "maxEffortLevel": "max"}
+    assert normalize_config_for_sync("claude", both_legacy) == {"effortLevel": "xhigh"}
+
+    # Existing valid top-level effortLevel is never overwritten by modelSettings.effortLevel or maxEffortLevel
+    existing_valid = {
+        "effortLevel": "low",
+        "modelSettings": {
+            "effortLevel": "high",
+            "opus": {"effortLevel": "max", "maxEffortLevel": "high"},
+            "haiku": {"maxEffortLevel": "low"},
+        },
+        "maxEffortLevel": "max",
+    }
+    norm_existing = normalize_config_for_sync("claude", existing_valid)
+    assert norm_existing == {
+        "effortLevel": "low",
+        "modelSettings": {"opus": {"effortLevel": "max"}},
+    }
+    assert normalize_config_for_sync("claude", norm_existing) == norm_existing
+
+    # Invalid / non-string modelSettings.effortLevel is popped, allowing valid top-level maxEffortLevel to backfill
+    invalid_ms_valid_max = {
+        "modelSettings": {"effortLevel": "ultra_invalid"},
+        "maxEffortLevel": " MAX ",
+    }
+    assert normalize_config_for_sync("claude", invalid_ms_valid_max) == {"effortLevel": "max"}
+    assert normalize_config_for_sync("claude", {"modelSettings": {"effortLevel": 123}}) == {}
+
+    # Non-empty invalid top-level effortLevel is NOT silently overwritten (validator should reject it)
+    invalid_top = {"effortLevel": "bogus", "maxEffortLevel": "high"}
+    assert normalize_config_for_sync("claude", invalid_top) == {"effortLevel": "bogus"}
+
+    # Sub-model with only maxEffortLevel causes sub-model and modelSettings to be cleaned cleanly
+    only_nested_max = {"model": "sonnet", "modelSettings": {"sonnet": {"maxEffortLevel": "high"}}}
+    assert normalize_config_for_sync("claude", only_nested_max) == {"model": "sonnet"}
+
+    # Already empty modelSettings with no deprecated keys or non-dict modelSettings untouched
+    assert normalize_config_for_sync("claude", {"modelSettings": {}}) == {"modelSettings": {}}
+    assert normalize_config_for_sync("claude", {"modelSettings": []}) == {"modelSettings": []}
+
+
+@pytest.mark.asyncio
+async def test_sync_codex_local_legacy_alias_same_value_divergent_and_local_only_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 1a: local [agents].max_concurrent_threads_per_session vs remote max_threads."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+
+    tpl_codex = render_codex_config(CodexTemplateOptions(agents_max_threads=6))
+    tpl_claude = render_claude_settings()
+    codex_path = codex_home / "config.toml"
+
+    def _local_alias_toml(threads: int) -> str:
+        return (
+            "# Header comment keep\n"
+            'model_provider = "codex_tg"\n'
+            'model = "gpt-6.2-sol"\n'
+            'model_reasoning_effort = "high"\n'
+            'plan_mode_reasoning_effort = "high"\n'
+            'model_reasoning_summary = "detailed"\n'
+            'model_verbosity = "medium"\n'
+            'approval_policy = "never"\n'
+            'sandbox_mode = "danger-full-access"\n'
+            'web_search = "live"\n'
+            "\n"
+            "[features]\n"
+            "memories = true\n"
+            "multi_agent_v2 = true\n"
+            "\n"
+            "# Agents table comment\n"
+            "[agents]\n"
+            "enabled = true\n"
+            f"max_concurrent_threads_per_session = {threads} # keep inline thread comment\n"
+            "job_max_runtime_seconds = 1800\n"
+            "\n"
+            "[model_providers.codex_tg]\n"
+            'name = "Codex TG Relay"\n'
+            'env_key = "CODEX_TG_API_KEY"\n'
+            'wire_api = "responses"\n'
+            "requires_openai_auth = false\n"
+            "request_max_retries = 4\n"
+            "stream_max_retries = 5\n"
+            "stream_idle_timeout_ms = 300000\n"
+        )
+
+    # 1a-i: Same value (local alias 6 vs template max_threads 6), empty base -> 0 conflicts, rewritten cleanly
+    data_same = tmp_path / "data_same"
+    codex_path.write_text(_local_alias_toml(6), encoding="utf-8")
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_codex, tpl_claude, version="1")))
+    sync_same = ConfigSync(data_same, "https://center.invalid/releases", pub)
+    res_same = await sync_same.sync()
+    assert not res_same["conflicts"]
+    written_same = codex_path.read_text(encoding="utf-8")
+    assert "# Header comment keep" in written_same
+    assert "# Agents table comment" in written_same
+    assert "# keep inline thread comment" in written_same
+    assert "max_concurrent_threads_per_session" not in written_same
+    parsed_same = tomlkit.loads(written_same).unwrap()
+    assert parsed_same["agents"]["max_threads"] == 6
+    assert validate_codex_config(parsed_same) == []
+    assert sync_same.status("codex")["local_modified"] is False
+
+    # 1a-ii: Divergent values (local alias 8 vs template max_threads 6), empty base
+    data_div = tmp_path / "data_div"
+    codex_path.write_text(_local_alias_toml(8), encoding="utf-8")
+    before_bytes = codex_path.read_bytes()
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_codex, tpl_claude, version="1")))
+    sync_div = ConfigSync(data_div, "https://center.invalid/releases", pub)
+
+    conflict_res = await sync_div.sync()
+    assert [(c["engine"], c["path"]) for c in conflict_res["conflicts"]] == [("codex", "agents.max_threads")]
+    assert codex_path.read_bytes() == before_bytes
+
+    # Resolve with strategy="local" -> max_threads = 8, no alias, comments preserved
+    res_local = await sync_div.sync(strategy="local")
+    assert not res_local["conflicts"]
+    written_local = codex_path.read_text(encoding="utf-8")
+    assert "# Header comment keep" in written_local
+    assert "# Agents table comment" in written_local
+    assert "# keep inline thread comment" in written_local
+    assert "max_concurrent_threads_per_session" not in written_local
+    parsed_local = tomlkit.loads(written_local).unwrap()
+    assert parsed_local["agents"]["max_threads"] == 8
+    assert validate_codex_config(parsed_local) == []
+
+    # Resolve with strategy="template" -> max_threads = 6, no alias, comments preserved
+    data_tpl = tmp_path / "data_tpl"
+    codex_path.write_text(_local_alias_toml(8), encoding="utf-8")
+    sync_tpl = ConfigSync(data_tpl, "https://center.invalid/releases", pub)
+    res_tpl = await sync_tpl.sync(strategy="template")
+    assert not res_tpl["conflicts"]
+    written_tpl = codex_path.read_text(encoding="utf-8")
+    assert "# Header comment keep" in written_tpl
+    assert "# Agents table comment" in written_tpl
+    assert "# keep inline thread comment" in written_tpl
+    assert "max_concurrent_threads_per_session" not in written_tpl
+    parsed_tpl = tomlkit.loads(written_tpl).unwrap()
+    assert parsed_tpl["agents"]["max_threads"] == 6
+    assert validate_codex_config(parsed_tpl) == []
+    assert sync_tpl.status("codex")["local_modified"] is False
+
+    # 1a-iii: Base has old alias=6 (or max_threads=6), local edited alias to 8, template stays max_threads=6 -> 0 conflicts
+    for base_variant in (_local_alias_toml(6), tpl_codex):
+        data_edit = tmp_path / f"data_edit_{digest(base_variant)[:8]}"
+        state_dir = data_edit / "config-template-state"
+        state_dir.mkdir(parents=True)
+        (state_dir / "codex.toml").write_text(base_variant, encoding="utf-8")
+        (state_dir / "claude.json").write_text(tpl_claude, encoding="utf-8")
+        codex_path.write_text(_local_alias_toml(8), encoding="utf-8")
+
+        sync_edit = ConfigSync(data_edit, "https://center.invalid/releases", pub)
+        res_edit = await sync_edit.sync()
+        assert not res_edit["conflicts"]
+        written_edit = codex_path.read_text(encoding="utf-8")
+        assert "max_concurrent_threads_per_session" not in written_edit
+        assert "# keep inline thread comment" in written_edit
+        parsed_edit = tomlkit.loads(written_edit).unwrap()
+        assert parsed_edit["agents"]["max_threads"] == 8
+        assert validate_codex_config(parsed_edit) == []
+
+
+@pytest.mark.asyncio
+async def test_sync_codex_remote_custom_template_uses_legacy_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 1b: local max_threads=6 vs remote custom template max_concurrent_threads_per_session=10."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+
+    remote_alias_codex = render_codex_config(CodexTemplateOptions(agents_max_threads=10)).replace(
+        "max_threads = 10",
+        "max_concurrent_threads_per_session = 10",
+    )
+    assert "max_threads" not in remote_alias_codex
+    assert validate_codex_config(tomlkit.loads(remote_alias_codex).unwrap()) == []
+
+    tpl_claude = render_claude_settings()
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(remote_alias_codex, tpl_claude, version="2")))
+
+    codex_path = codex_home / "config.toml"
+    local_base_text = "# Keep local comment\n" + render_codex_config(CodexTemplateOptions(agents_max_threads=6)).replace(
+        "max_threads = 6",
+        "max_threads = 6 # local threads note",
+    )
+
+    # Conflict detected cleanly as agents.max_threads
+    codex_path.write_text(local_base_text, encoding="utf-8")
+    sync_conflict = ConfigSync(tmp_path / "data_c", "https://center.invalid/releases", pub)
+    res_c = await sync_conflict.sync()
+    assert [(c["engine"], c["path"]) for c in res_c["conflicts"]] == [("codex", "agents.max_threads")]
+
+    # Strategy local -> keeps max_threads = 6, no alias key
+    res_local = await sync_conflict.sync(strategy="local")
+    assert not res_local["conflicts"]
+    out_local = codex_path.read_text(encoding="utf-8")
+    assert "max_concurrent_threads_per_session" not in out_local
+    assert "# local threads note" in out_local
+    assert tomlkit.loads(out_local).unwrap()["agents"]["max_threads"] == 6
+    assert validate_codex_config(tomlkit.loads(out_local).unwrap()) == []
+
+    # Strategy template -> updates max_threads = 10, no alias key, status reports unmodified
+    codex_path.write_text(local_base_text, encoding="utf-8")
+    sync_tpl = ConfigSync(tmp_path / "data_t", "https://center.invalid/releases", pub)
+    res_tpl = await sync_tpl.sync(strategy="template")
+    assert not res_tpl["conflicts"]
+    out_tpl = codex_path.read_text(encoding="utf-8")
+    assert "max_concurrent_threads_per_session" not in out_tpl
+    assert "# Keep local comment" in out_tpl
+    assert "# local threads note" in out_tpl
+    assert tomlkit.loads(out_tpl).unwrap()["agents"]["max_threads"] == 10
+    assert validate_codex_config(tomlkit.loads(out_tpl).unwrap()) == []
+    assert sync_tpl.status("codex")["local_modified"] is False
+
+    # Same value (local max_threads = 10 vs remote alias = 10) -> 0 conflicts
+    codex_path.write_text(render_codex_config(CodexTemplateOptions(agents_max_threads=10)), encoding="utf-8")
+    sync_eq = ConfigSync(tmp_path / "data_eq", "https://center.invalid/releases", pub)
+    res_eq = await sync_eq.sync()
+    assert not res_eq["conflicts"]
+    assert "max_concurrent_threads_per_session" not in codex_path.read_text(encoding="utf-8")
+    assert sync_eq.status("codex")["local_modified"] is False
+
+
+@pytest.mark.asyncio
+async def test_sync_codex_deprecated_multi_agent_out_of_order_inline_and_self_heal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 2: [features].multi_agent cleanup, OutOfOrderTableProxy, InlineTable, and config_init reuse."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+
+    tpl_codex = render_codex_config()
+    tpl_claude = render_claude_settings()
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_codex, tpl_claude, version="1")))
+    codex_path = codex_home / "config.toml"
+
+    # 2a: OutOfOrderTableProxy ([agents.reviewer] before [features] and [agents]) + deprecated multi_agent & alias
+    oo_local = (
+        "# Top header\n"
+        'model_provider = "codex_tg"\n'
+        'model = "gpt-6.2-sol"\n'
+        "\n"
+        "[agents.reviewer]\n"
+        'description = "Code reviewer"\n'
+        "\n"
+        "# Features section\n"
+        "[features]\n"
+        "multi_agent = true # old multi flag comment\n"
+        "\n"
+        "# Agents section\n"
+        "[agents]\n"
+        "enabled = true # agents enabled note\n"
+        "max_concurrent_threads_per_session = 6 # split agents threads\n"
+    )
+    codex_path.write_text(oo_local, encoding="utf-8")
+    sync_oo = ConfigSync(tmp_path / "data_oo", "https://center.invalid/releases", pub)
+    res_oo = await sync_oo.sync()
+    assert not res_oo["conflicts"]
+
+    out_oo = codex_path.read_text(encoding="utf-8")
+    assert "# Top header" in out_oo
+    assert "# Features section" in out_oo
+    assert "# old multi flag comment" in out_oo
+    assert "# Agents section" in out_oo
+    assert "# agents enabled note" in out_oo
+    assert "# split agents threads" in out_oo
+    assert "max_concurrent_threads_per_session" not in out_oo
+    parsed_oo = tomlkit.loads(out_oo).unwrap()
+    assert "multi_agent" not in parsed_oo["features"]
+    assert parsed_oo["features"]["multi_agent_v2"] is True
+    assert parsed_oo["features"]["memories"] is True
+    assert parsed_oo["agents"]["max_threads"] == 6
+    assert parsed_oo["agents"]["reviewer"] == {"description": "Code reviewer"}
+    assert validate_codex_config(parsed_oo) == []
+
+    # 2b: Self-heal broken local file containing both max_threads and max_concurrent_threads_per_session
+    broken_local = (
+        'model_provider = "codex_tg"\n'
+        'model = "gpt-6.2-sol"\n'
+        "\n"
+        "[agents]\n"
+        "enabled = true\n"
+        "max_threads = 6 # keep primary\n"
+        "max_concurrent_threads_per_session = 9 # drop duplicate\n"
+    )
+    codex_path.write_text(broken_local, encoding="utf-8")
+    sync_heal = ConfigSync(tmp_path / "data_heal", "https://center.invalid/releases", pub)
+    assert not (await sync_heal.sync())["conflicts"]
+    out_heal = codex_path.read_text(encoding="utf-8")
+    assert "max_concurrent_threads_per_session" not in out_heal
+    assert "# keep primary" in out_heal
+    assert tomlkit.loads(out_heal).unwrap()["agents"]["max_threads"] == 6
+    assert validate_codex_config(tomlkit.loads(out_heal).unwrap()) == []
+
+    # 2c: Direct render_toml check for InlineTable & OutOfOrderTableProxy [features] + multi_agent = false deletion
+    inline_src = 'agents = { enabled = true, max_concurrent_threads_per_session = 8 } # inline agents\n'
+    inline_out = render_toml(inline_src, {"agents": {"enabled": True, "max_threads": 6}})
+    assert "# inline agents" in inline_out
+    assert "max_concurrent_threads_per_session" not in inline_out
+    assert tomlkit.loads(inline_out).unwrap() == {"agents": {"enabled": True, "max_threads": 6}}
+
+    oo_feat_src = (
+        "[features.experimental]\n"
+        "alpha = true\n"
+        "\n"
+        "[other]\n"
+        "k = 1\n"
+        "\n"
+        "[features]\n"
+        "multi_agent = false # disabled legacy\n"
+    )
+    oo_feat_out = render_toml(oo_feat_src, {"features": {"experimental": {"alpha": True}}, "other": {"k": 1}})
+    assert "multi_agent" not in oo_feat_out
+    assert tomlkit.loads(oo_feat_out).unwrap() == {"features": {"experimental": {"alpha": True}}, "other": {"k": 1}}
+
+    # 2d: config_init.render_and_merge_codex_config normalizes legacy template cleanly while keeping comments
+    legacy_tpl_for_init = (
+        "# Legacy template note\n"
+        + render_codex_config().replace("max_threads = 6", "max_concurrent_threads_per_session = 8 # init threads")
+        .replace("multi_agent_v2 = true", "multi_agent = true # init multi")
+    )
+    init_rendered = render_and_merge_codex_config({"codex_config_template": legacy_tpl_for_init})
+    assert "# Legacy template note" in init_rendered
+    assert "# init threads" in init_rendered
+    assert "# init multi" in init_rendered
+    assert "max_concurrent_threads_per_session" not in init_rendered
+    init_parsed = tomlkit.loads(init_rendered).unwrap()
+    assert init_parsed["agents"]["max_threads"] == 8
+    assert init_parsed["features"]["multi_agent_v2"] is True
+    assert "multi_agent" not in init_parsed["features"]
+    assert validate_codex_config(init_parsed) == []
+
+
+@pytest.mark.asyncio
+async def test_sync_claude_legacy_model_settings_and_max_effort_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 3: Claude legacy modelSettings.effortLevel & maxEffortLevel cleanup on sync."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+
+    tpl_codex = render_codex_config()
+    tpl_claude = render_claude_settings(ClaudeTemplateOptions(model="sonnet", effort="high"))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_codex, tpl_claude, version="1")))
+
+    # 3a: No top-level effortLevel; legacy modelSettings.effortLevel="high" & top-level maxEffortLevel="max"
+    data_a = tmp_path / "data_a"
+    claude_a = data_a / "claude/settings.json"
+    claude_a.parent.mkdir(parents=True)
+    legacy_a = {
+        "model": "sonnet",
+        "language": "chinese",
+        "autoCompactEnabled": True,
+        "autoMemoryEnabled": True,
+        "fileCheckpointingEnabled": True,
+        "showThinkingSummaries": True,
+        "permissions": {"defaultMode": "bypassPermissions"},
+        "modelSettings": {"effortLevel": "high"},
+        "maxEffortLevel": "max",
+    }
+    claude_a.write_text(json.dumps(legacy_a, indent=2) + "\n", encoding="utf-8")
+
+    sync_a = ConfigSync(data_a, "https://center.invalid/releases", pub)
+    res_a = await sync_a.sync()
+    assert not res_a["conflicts"]
+    parsed_a = json.loads(claude_a.read_text(encoding="utf-8"))
+    assert parsed_a["effortLevel"] == "high"
+    assert "modelSettings" not in parsed_a
+    assert "maxEffortLevel" not in parsed_a
+    assert validate_claude_settings(parsed_a) == []
+    assert sync_a.status("claude")["local_modified"] is False
+
+    # 3b: Existing top-level effortLevel + legacy keys + sibling valid modelSettings.opus preserved
+    data_b = tmp_path / "data_b"
+    claude_b = data_b / "claude/settings.json"
+    claude_b.parent.mkdir(parents=True)
+    legacy_b = {
+        "model": "sonnet",
+        "effortLevel": "low",
+        "maxEffortLevel": "max",
+        "modelSettings": {
+            "effortLevel": "xhigh",
+            "opus": {"effortLevel": "max", "maxEffortLevel": "high"},
+            "haiku": {"maxEffortLevel": "low"},
+        },
+    }
+    claude_b.write_text(json.dumps(legacy_b, indent=2) + "\n", encoding="utf-8")
+
+    sync_b = ConfigSync(data_b, "https://center.invalid/releases", pub)
+    # effortLevel differs (local "low" vs template "high") -> conflict on effortLevel, no schema error
+    res_b_conflict = await sync_b.sync()
+    assert [(c["engine"], c["path"]) for c in res_b_conflict["conflicts"]] == [("claude", "effortLevel")]
+
+    res_b_local = await sync_b.sync(strategy="local")
+    assert not res_b_local["conflicts"]
+    parsed_b = json.loads(claude_b.read_text(encoding="utf-8"))
+    assert parsed_b["effortLevel"] == "low"
+    assert "maxEffortLevel" not in parsed_b
+    assert parsed_b["modelSettings"] == {"opus": {"effortLevel": "max"}}
+    assert validate_claude_settings(parsed_b) == []
+
+
+@pytest.mark.asyncio
+async def test_sync_codex_context_limits_paired_invariant_empty_base_and_cross_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 4: paired invariant guard for model_context_window & model_auto_compact_token_limit."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    codex_path = codex_home / "config.toml"
+    tpl_claude = render_claude_settings()
+
+    # --- 4a: Empty base; local sets only ctx=200000, template sets only compact=250000 ---
+    local_4a = "# Keep ctx comment\n" + render_codex_config(CodexTemplateOptions(context_window=200_000))
+    tpl_4a = render_codex_config(CodexTemplateOptions(auto_compact_token_limit=250_000))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_4a, tpl_claude, version="1")))
+
+    codex_path.write_text(local_4a, encoding="utf-8")
+    before_4a = codex_path.read_bytes()
+    sync_4a = ConfigSync(tmp_path / "data_4a_local", "https://center.invalid/releases", pub)
+
+    # strategy=None -> reports paired conflict without touching disk
+    res_4a_none = await sync_4a.sync()
+    assert [(c["engine"], c["path"]) for c in res_4a_none["conflicts"]] == [
+        ("codex", CONTEXT_LIMITS_CONFLICT_PATH)
+    ]
+    assert codex_path.read_bytes() == before_4a
+    state_4a = json.loads(sync_4a.state_file.read_text(encoding="utf-8"))
+    assert state_4a["codex"]["conflicts"] == [CONTEXT_LIMITS_CONFLICT_PATH]
+
+    # strategy="local" -> keeps ctx=200000, removes compact, passes validation, idempotent on re-sync
+    res_4a_local = await sync_4a.sync(strategy="local")
+    assert not res_4a_local["conflicts"]
+    assert CONTEXT_LIMITS_CONFLICT_PATH in res_4a_local["engines"]["codex"]["conflicts"]
+    parsed_4a_local = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    assert parsed_4a_local["model_context_window"] == 200_000
+    assert "model_auto_compact_token_limit" not in parsed_4a_local
+    assert validate_codex_config(parsed_4a_local) == []
+    assert not (await sync_4a.sync())["conflicts"]  # repeat sync is idempotent
+
+    # strategy="template" -> keeps compact=250000, removes ctx, passes validation
+    codex_path.write_text(local_4a, encoding="utf-8")
+    sync_4a_tpl = ConfigSync(tmp_path / "data_4a_tpl", "https://center.invalid/releases", pub)
+    res_4a_tpl = await sync_4a_tpl.sync(strategy="template")
+    assert not res_4a_tpl["conflicts"]
+    assert CONTEXT_LIMITS_CONFLICT_PATH in res_4a_tpl["engines"]["codex"]["conflicts"]
+    parsed_4a_tpl = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    assert "model_context_window" not in parsed_4a_tpl
+    assert parsed_4a_tpl["model_auto_compact_token_limit"] == 250_000
+    assert validate_codex_config(parsed_4a_tpl) == []
+    assert sync_4a_tpl.status("codex")["local_modified"] is False
+
+    # Fine-grained resolutions (scoped and unscoped) work for paired conflict path
+    codex_path.write_text(local_4a, encoding="utf-8")
+    sync_4a_res = ConfigSync(tmp_path / "data_4a_res", "https://center.invalid/releases", pub)
+    res_scoped = await sync_4a_res.sync(resolutions={f"codex:{CONTEXT_LIMITS_CONFLICT_PATH}": "template"})
+    assert not res_scoped["conflicts"]
+    assert tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()["model_auto_compact_token_limit"] == 250_000
+
+    codex_path.write_text(local_4a, encoding="utf-8")
+    sync_4a_unscoped = ConfigSync(tmp_path / "data_4a_unscoped", "https://center.invalid/releases", pub)
+    res_unscoped = await sync_4a_unscoped.sync(resolutions={CONTEXT_LIMITS_CONFLICT_PATH: "local"})
+    assert not res_unscoped["conflicts"]
+    parsed_unscoped = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    assert parsed_unscoped["model_context_window"] == 200_000
+    assert "model_auto_compact_token_limit" not in parsed_unscoped
+
+    # --- 4b: Base (1050000, 850000); local changes ctx->900000, template changes compact->950000 ---
+    base_4b = render_codex_config(
+        CodexTemplateOptions(context_window=1_050_000, auto_compact_token_limit=850_000)
+    )
+    local_4b = render_codex_config(
+        CodexTemplateOptions(context_window=900_000, auto_compact_token_limit=850_000)
+    )
+    tpl_4b = render_codex_config(
+        CodexTemplateOptions(context_window=1_050_000, auto_compact_token_limit=950_000)
+    )
+
+    def _setup_4b(name: str) -> ConfigSync:
+        d = tmp_path / name
+        s = d / "config-template-state"
+        s.mkdir(parents=True)
+        (s / "codex.toml").write_text(base_4b, encoding="utf-8")
+        (s / "claude.json").write_text(tpl_claude, encoding="utf-8")
+        codex_path.write_text(local_4b, encoding="utf-8")
+        _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_4b, tpl_claude, version="2")))
+        return ConfigSync(d, "https://center.invalid/releases", pub)
+
+    sync_4b = _setup_4b("data_4b_none")
+    before_4b = codex_path.read_bytes()
+    res_4b_none = await sync_4b.sync()
+    assert [(c["engine"], c["path"]) for c in res_4b_none["conflicts"]] == [
+        ("codex", CONTEXT_LIMITS_CONFLICT_PATH)
+    ]
+    assert codex_path.read_bytes() == before_4b
+
+    res_4b_local = await sync_4b.sync(strategy="local")
+    assert not res_4b_local["conflicts"]
+    parsed_4b_local = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    assert parsed_4b_local["model_context_window"] == 900_000
+    assert parsed_4b_local["model_auto_compact_token_limit"] == 850_000
+    assert validate_codex_config(parsed_4b_local) == []
+
+    sync_4b_tpl = _setup_4b("data_4b_tpl")
+    res_4b_tpl = await sync_4b_tpl.sync(strategy="template")
+    assert not res_4b_tpl["conflicts"]
+    parsed_4b_tpl = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    assert parsed_4b_tpl["model_context_window"] == 1_050_000
+    assert parsed_4b_tpl["model_auto_compact_token_limit"] == 950_000
+    assert validate_codex_config(parsed_4b_tpl) == []
+
+    # --- 4c: Combined regular conflict + paired conflict reported together, & post-resolution paired conflict ---
+    local_4c = render_codex_config(
+        CodexTemplateOptions(model="local-m", context_window=900_000, auto_compact_token_limit=800_000)
+    )
+    tpl_4c = render_codex_config(
+        CodexTemplateOptions(model="tpl-m", context_window=1_200_000, auto_compact_token_limit=950_000)
+    )
+    codex_path.write_text(local_4c, encoding="utf-8")
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_4c, tpl_claude, version="3")))
+    sync_4c = ConfigSync(tmp_path / "data_4c", "https://center.invalid/releases", pub)
+
+    # Picking ctx=local(900k) and compact=template(950k) produces compact >= ctx -> triggers paired conflict!
+    res_4c_cross = await sync_4c.sync(
+        resolutions={
+            "codex:model": "template",
+            "codex:model_context_window": "local",
+            "codex:model_auto_compact_token_limit": "template",
+        }
+    )
+    assert [(c["engine"], c["path"]) for c in res_4c_cross["conflicts"]] == [
+        ("codex", CONTEXT_LIMITS_CONFLICT_PATH)
+    ]
+    res_4c_fixed = await sync_4c.sync(
+        resolutions={
+            "codex:model": "template",
+            "codex:model_context_window": "local",
+            "codex:model_auto_compact_token_limit": "template",
+            f"codex:{CONTEXT_LIMITS_CONFLICT_PATH}": "template",
+        }
+    )
+    assert not res_4c_fixed["conflicts"]
+    parsed_4c = tomlkit.loads(codex_path.read_text(encoding="utf-8")).unwrap()
+    assert parsed_4c["model"] == "tpl-m"
+    assert parsed_4c["model_context_window"] == 1_200_000
+    assert parsed_4c["model_auto_compact_token_limit"] == 950_000
+
+    # Regular conflict + simultaneous paired conflict are both reported in one pass
+    local_4d = render_codex_config(
+        CodexTemplateOptions(model="local-m", context_window=200_000)
+    )
+    tpl_4d = render_codex_config(
+        CodexTemplateOptions(model="tpl-m", auto_compact_token_limit=250_000)
+    )
+    codex_path.write_text(local_4d, encoding="utf-8")
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_4d, tpl_claude, version="4")))
+    sync_4d = ConfigSync(tmp_path / "data_4d", "https://center.invalid/releases", pub)
+    res_4d = await sync_4d.sync()
+    assert {(c["engine"], c["path"]) for c in res_4d["conflicts"]} == {
+        ("codex", "model"),
+        ("codex", CONTEXT_LIMITS_CONFLICT_PATH),
+    }
+
+    # If local itself is already invalid (ctx=100k, compact=200k), validation rejects honestly
+    broken_ctx_local = render_codex_config(
+        CodexTemplateOptions(context_window=200_000, auto_compact_token_limit=100_000)
+    ).replace("model_context_window = 200000", "model_context_window = 100000").replace(
+        "model_auto_compact_token_limit = 100000", "model_auto_compact_token_limit = 200000"
+    )
+    codex_path.write_text(broken_ctx_local, encoding="utf-8")
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(render_codex_config(), tpl_claude, version="5")))
+    sync_invalid = ConfigSync(tmp_path / "data_4e", "https://center.invalid/releases", pub)
+    with pytest.raises(ConfigSyncError, match="自动压缩阈值"):
+        await sync_invalid.sync()
+
+
+def test_render_toml_preserves_explicit_legacy_keys_and_never_misbinds_comments() -> None:
+    """B1 regression: generic render_toml callers keeping old keys keep order & comments intact."""
+    src = (
+        "# Header\n"
+        "[agents]\n"
+        "enabled = true # keep enabled\n"
+        "max_concurrent_threads_per_session = 8 # legacy alias note\n"
+        "job_max_runtime_seconds = 1800 # trailing key\n"
+        "\n"
+        "[features]\n"
+        "multi_agent = true # legacy feature note\n"
+        "memories = true\n"
+    )
+
+    # 1. Generic caller explicitly retains both legacy keys -> untouched, comments & order preserved
+    desired_keep = {
+        "agents": {
+            "enabled": True,
+            "max_concurrent_threads_per_session": 10,
+            "job_max_runtime_seconds": 1800,
+        },
+        "features": {
+            "multi_agent": True,
+            "memories": True,
+        },
+    }
+    out_keep = render_toml(src, desired_keep)
+    assert tomlkit.loads(out_keep).unwrap() == desired_keep
+    assert "max_concurrent_threads_per_session = 10 # legacy alias note" in out_keep
+    assert "multi_agent = true # legacy feature note" in out_keep
+    assert out_keep.index("max_concurrent_threads_per_session") < out_keep.index("job_max_runtime_seconds")
+
+    # 2. Generic caller passes BOTH old_key and new_key -> old_key comment stays on old_key, never misbound to new_key
+    desired_both = {
+        "agents": {
+            "enabled": True,
+            "max_concurrent_threads_per_session": 8,
+            "max_threads": 6,
+            "job_max_runtime_seconds": 1800,
+        },
+        "features": {
+            "multi_agent": True,
+            "multi_agent_v2": True,
+            "memories": True,
+        },
+    }
+    out_both = render_toml(src, desired_both)
+    assert tomlkit.loads(out_both).unwrap() == desired_both
+    for line in out_both.splitlines():
+        if line.startswith("max_threads ="):
+            assert "# legacy alias note" not in line
+        if line.startswith("max_concurrent_threads_per_session ="):
+            assert "# legacy alias note" in line
+        if line.startswith("multi_agent_v2 ="):
+            assert "# legacy feature note" not in line
+        if line.startswith("multi_agent ="):
+            assert "# legacy feature note" in line
+
+
+@pytest.mark.asyncio
+async def test_sync_codex_inline_table_with_new_nested_role_table_preserves_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2 regression: InlineTable agents + new nested [agents.reviewer] must render valid inline tables."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+
+    # Direct render_toml check including deeply nested dicts & list of dicts inside InlineTable
+    inline_src = (
+        "# Inline agents header\n"
+        'model_provider = "codex_tg"\n'
+        "agents = { enabled = true, max_concurrent_threads_per_session = 6 } # inline agents\n"
+    )
+    desired_direct = {
+        "model_provider": "codex_tg",
+        "agents": {
+            "enabled": True,
+            "max_threads": 6,
+            "reviewer": {
+                "description": "Code reviewer",
+                "nickname_candidates": ["Ada", "Grace"],
+                "meta": {"tags": [{"name": "sec"}]},
+            },
+        },
+    }
+    out_direct = render_toml(inline_src, desired_direct)
+    assert "# Inline agents header" in out_direct
+    assert "# inline agents" in out_direct
+    assert "max_concurrent_threads_per_session" not in out_direct
+    assert tomlkit.loads(out_direct).unwrap() == desired_direct
+
+    # Full ConfigSync.sync() with local InlineTable agents and remote template adding [agents.reviewer]
+    tpl_codex = (
+        render_codex_config(CodexTemplateOptions(agents_max_threads=6))
+        + "\n[agents.reviewer]\n"
+        + 'description = "Independent code reviewer"\n'
+        + 'nickname_candidates = ["Ada", "Grace"]\n'
+    )
+    tpl_claude = render_claude_settings()
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_codex, tpl_claude, version="1")))
+
+    codex_path = codex_home / "config.toml"
+    codex_path.write_text(inline_src, encoding="utf-8")
+
+    sync = ConfigSync(tmp_path / "data_b2", "https://center.invalid/releases", pub)
+    res = await sync.sync()
+    assert not res["conflicts"]
+
+    written = codex_path.read_text(encoding="utf-8")
+    assert "# Inline agents header" in written
+    assert "# inline agents" in written
+    assert "max_concurrent_threads_per_session" not in written
+    parsed = tomlkit.loads(written).unwrap()
+    assert parsed["agents"]["max_threads"] == 6
+    assert parsed["agents"]["reviewer"] == {
+        "description": "Independent code reviewer",
+        "nickname_candidates": ["Ada", "Grace"],
+    }
+    assert validate_codex_config(parsed) == []
+
+
+@pytest.mark.asyncio
+async def test_sync_codex_dotted_keys_and_mixed_out_of_order_never_swallow_root_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3 regression: dotted keys + new nested subtables & root keys must never corrupt TOML semantics."""
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    codex_path = codex_home / "config.toml"
+    tpl_claude = render_claude_settings()
+
+    # Case A: top-level dotted keys + template adds [agents.reviewer] & multiple top-level keys
+    local_case_a = (
+        "# Dotted header A\n"
+        'model_provider = "codex_tg"\n'
+        "agents.max_concurrent_threads_per_session = 6 # dotted threads\n"
+        "features.multi_agent = true # dotted feat\n"
+    )
+    tpl_case_a = (
+        render_codex_config(CodexTemplateOptions(agents_max_threads=6))
+        + "\n[agents.reviewer]\n"
+        + 'description = "Code reviewer"\n'
+    )
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_case_a, tpl_claude, version="1")))
+    codex_path.write_text(local_case_a, encoding="utf-8")
+
+    sync_a = ConfigSync(tmp_path / "data_b3_a", "https://center.invalid/releases", pub)
+    res_a = await sync_a.sync()
+    assert not res_a["conflicts"]
+
+    out_a = codex_path.read_text(encoding="utf-8")
+    assert "# Dotted header A" in out_a
+    assert "# dotted threads" in out_a
+    assert "# dotted feat" in out_a
+    assert "max_concurrent_threads_per_session" not in out_a
+    parsed_a = tomlkit.loads(out_a).unwrap()
+    assert parsed_a["approval_policy"] == "never"
+    assert parsed_a["web_search"] == "live"
+    assert parsed_a["features"]["multi_agent_v2"] is True
+    assert "multi_agent" not in parsed_a["features"]
+    assert parsed_a["features"]["memories"] is True
+    assert parsed_a["agents"]["max_threads"] == 6
+    assert parsed_a["agents"]["reviewer"] == {"description": "Code reviewer"}
+    assert "features" not in parsed_a["agents"]["reviewer"]
+    assert "approval_policy" not in parsed_a["agents"]["reviewer"]
+    assert parsed_a == tomlkit.loads(tpl_case_a).unwrap()
+    assert validate_codex_config(parsed_a) == []
+
+    # Case B: dotted key + [agents.reviewer] (OutOfOrderTableProxy) + trailing dotted/root keys + new [agents.auditor]
+    local_case_b = (
+        "# Dotted header B\n"
+        'model_provider = "codex_tg"\n'
+        "agents.max_concurrent_threads_per_session = 6 # dotted B threads\n"
+        "features.multi_agent = true # dotted B feat\n"
+        "\n"
+        "[agents.reviewer]\n"
+        'description = "Existing reviewer"\n'
+    )
+    tpl_case_b = (
+        render_codex_config(CodexTemplateOptions(agents_max_threads=6))
+        + "\n[agents.auditor]\n"
+        + 'description = "Security auditor"\n'
+    )
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_case_b, tpl_claude, version="2")))
+    codex_path.write_text(local_case_b, encoding="utf-8")
+
+    sync_b = ConfigSync(tmp_path / "data_b3_b", "https://center.invalid/releases", pub)
+    res_b = await sync_b.sync()
+    assert not res_b["conflicts"]
+
+    out_b = codex_path.read_text(encoding="utf-8")
+    assert "# Dotted header B" in out_b
+    assert "# dotted B threads" in out_b
+    assert "# dotted B feat" in out_b
+    assert "max_concurrent_threads_per_session" not in out_b
+    parsed_b = tomlkit.loads(out_b).unwrap()
+    expected_b = tomlkit.loads(tpl_case_b).unwrap()
+    expected_b["agents"]["reviewer"] = {"description": "Existing reviewer"}
+    assert parsed_b == expected_b
+    assert "multi_agent" not in parsed_b["features"]
+    assert "features" not in parsed_b["agents"]["auditor"]
+    assert "approval_policy" not in parsed_b["agents"]["auditor"]
+    assert validate_codex_config(parsed_b) == []
+
+    # Case C: Structural round-trip safety fallback guarantees semantic fidelity even if AST dumps diverges
+    import codex_tg._config_merge as cm
+
+    orig_verify = cm._verify_toml_roundtrip
+    call_count = {"n": 0}
+
+    def _force_first_mismatch(rendered: str, expected: Any) -> bool:
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return False
+        return orig_verify(rendered, expected)
+
+    monkeypatch.setattr(cm, "_verify_toml_roundtrip", _force_first_mismatch)
+    fallback_out = render_toml(
+        "# Preserved header on fallback\nmodel = \"old\"\n",
+        {"model": "new", "agents": {"max_threads": 6}},
+    )
+    assert "# Preserved header on fallback" in fallback_out
+    assert tomlkit.loads(fallback_out).unwrap() == {"model": "new", "agents": {"max_threads": 6}}

@@ -282,13 +282,8 @@ def _extract_codex_agents_opts(old_doc: Mapping[str, Any], stripped: list[str]) 
         opts["agents_default_subagent_model"] = sub_m.strip()
     if isinstance(sub_e := old_agents.get("default_subagent_reasoning_effort"), str) and (norm_e := sub_e.strip().lower()) in cd.CODEX_REASONING_EFFORTS:
         opts["agents_default_subagent_reasoning_effort"] = norm_e
-    raw_mt, raw_mct = old_agents.get("max_threads"), old_agents.get("max_concurrent_threads_per_session")
-    if (raw_mt is not None and raw_mct is not None) or (_is_strict_int(raw_mct) and raw_mct > 0 and not (_is_strict_int(raw_mt) and raw_mt > 0)):
-        stripped.append("agents.max_concurrent_threads_per_session")
-    if _is_strict_int(raw_mt) and raw_mt > 0:
+    if _is_strict_int(raw_mt := old_agents.get("max_threads")) and raw_mt > 0:
         opts["agents_max_threads"] = raw_mt
-    elif _is_strict_int(raw_mct) and raw_mct > 0:
-        opts["agents_max_threads"] = raw_mct
     for key, opt_name in (("max_depth", "agents_max_depth"), ("job_max_runtime_seconds", "agents_job_max_runtime_seconds")):
         if _is_strict_int(val := old_agents.get(key)) and val > 0:
             opts[opt_name] = val
@@ -303,8 +298,8 @@ def _extract_codex_agents_opts(old_doc: Mapping[str, Any], stripped: list[str]) 
 
 def upgrade_codex_config_text(old_text: str | None, *, credentials_path: Path, old_env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
     """Upgrade legacy Codex ``config.toml`` onto the authoritative v3.1.1 baseline."""
-    old_doc, parse_error = _parse_doc(old_text, tomllib.loads)
-    stripped: list[str] = []
+    raw_old_doc, parse_error = _parse_doc(old_text, tomllib.loads)
+    old_doc, stripped = cd.normalize_config_with_report("codex", raw_old_doc)
     old_provider = _extract_old_provider(old_doc)
     if isinstance(old_provider.get("base_url"), str) and is_loopback_url(old_provider["base_url"]):
         stripped.append("model_providers.base_url(loopback)")
@@ -337,9 +332,7 @@ def upgrade_codex_config_text(old_text: str | None, *, credentials_path: Path, o
 
     if isinstance(features_tbl := doc["features"], dict):
         for flag, enabled in (old_doc["features"].items() if isinstance(old_doc.get("features"), Mapping) else ()):
-            if (name := str(flag)) in cd.CODEX_DEPRECATED_FEATURES:
-                stripped.append(f"features.{name}")
-            elif name in cd.CODEX_STABLE_FEATURES:
+            if (name := str(flag)) in cd.CODEX_STABLE_FEATURES:
                 features_tbl[name] = True
             elif isinstance(enabled, bool):
                 features_tbl[name] = enabled
@@ -379,26 +372,23 @@ def upgrade_claude_settings_text(
     old_text: str | None, *, old_env: Mapping[str, str]
 ) -> tuple[str, dict[str, Any]]:
     """Upgrade legacy Claude Code ``settings.json`` onto the authoritative v3.1.1 baseline."""
-    old_doc, parse_error = _parse_doc(old_text, json.loads)
-    stripped: list[str] = []
+    raw_old_doc, parse_error = _parse_doc(old_text, json.loads)
+    old_doc, stripped = cd.normalize_config_with_report("claude", raw_old_doc)
     model = _clean_model(old_doc.get("model"), _clean_model(old_env.get("CLAUDE_CODE_MODEL"), cd.DEFAULT_CLAUDE_MODEL))
-    raw_ms = old_doc.get("modelSettings")
-    legacy_ms_effort = raw_ms.get("effortLevel") if isinstance(raw_ms, Mapping) else None
     effort = _clean_enum(
-        old_doc.get("effortLevel"), cd.CLAUDE_EFFORT_LEVELS,
-        _clean_enum(legacy_ms_effort, cd.CLAUDE_EFFORT_LEVELS, _clean_enum(old_env.get("CLAUDE_CODE_EFFORT"), cd.CLAUDE_EFFORT_LEVELS, cd.DEFAULT_CLAUDE_EFFORT)),
+        old_doc.get("effortLevel"),
+        cd.CLAUDE_EFFORT_LEVELS,
+        _clean_enum(old_env.get("CLAUDE_CODE_EFFORT"), cd.CLAUDE_EFFORT_LEVELS, cd.DEFAULT_CLAUDE_EFFORT),
     )
-    if legacy_ms_effort is not None:
-        stripped.append("modelSettings.effortLevel")
     raw_lang = old_doc.get("language")
     language = raw_lang.strip() if isinstance(raw_lang, str) and raw_lang.strip() else cd.DEFAULT_CLAUDE_LANGUAGE
 
     cleaned_ms: dict[str, dict[str, Any]] = {}
-    if isinstance(raw_ms, Mapping):
+    if isinstance(raw_ms := old_doc.get("modelSettings"), Mapping):
         for model_name, cfg in raw_ms.items():
-            if model_name == "effortLevel" or not isinstance(cfg, Mapping):
+            if not isinstance(cfg, Mapping):
                 continue
-            entry = {k: v for k, v in cfg.items() if k != "maxEffortLevel"}
+            entry = dict(cfg)
             if "effortLevel" in entry:
                 nested = entry["effortLevel"]
                 if isinstance(nested, str) and (norm := nested.strip().lower()) in cd.CLAUDE_EFFORT_LEVELS:

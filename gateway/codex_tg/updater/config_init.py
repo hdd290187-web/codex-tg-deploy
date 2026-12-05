@@ -15,6 +15,7 @@ from typing import Any
 
 import tomlkit
 
+from .._config_merge import _equal, render_toml
 from ..config_defaults import (
     CLAUDE_EFFORT_LEVELS,
     DEFAULT_CLAUDE_EFFORT,
@@ -26,6 +27,7 @@ from ..config_defaults import (
     DEFAULT_CODEX_PROVIDER_NAME,
     extract_claude_template_defaults,
     extract_codex_template_defaults,
+    normalize_config_for_sync,
     render_claude_settings,
     render_codex_config,
     validate_claude_settings,
@@ -66,6 +68,11 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
         document = tomlkit.parse(template_text.lstrip("\ufeff"))
     except Exception as exc:
         raise ValueError(f"Codex 配置模板解析失败：{type(exc).__name__}") from exc
+
+    raw_unwrapped = document.unwrap()
+    normalized_doc = normalize_config_for_sync("codex", raw_unwrapped)
+    if not _equal(raw_unwrapped, normalized_doc):
+        document = tomlkit.parse(render_toml(template_text, normalized_doc))
 
     document["model_provider"] = DEFAULT_CODEX_PROVIDER_ID
 
@@ -160,7 +167,12 @@ def render_and_merge_claude_settings(claim: Mapping[str, Any]) -> str:
     if not isinstance(parsed, dict):
         raise ValueError("Claude 配置模板无效：根节点必须是对象")
 
-    document: dict[str, Any] = dict(parsed)
+    if "modelSettings" in parsed and not isinstance(parsed["modelSettings"], dict):
+        raise ValueError("Claude 配置模板无效：modelSettings 必须是对象")
+
+    document: dict[str, Any] = normalize_config_for_sync("claude", parsed)
+    if isinstance(document.get("modelSettings"), dict) and not document["modelSettings"]:
+        document.pop("modelSettings", None)
 
     claim_model = str(claim.get("claude_model") or "").strip()
     if claim_model:
@@ -171,20 +183,6 @@ def render_and_merge_claude_settings(claim: Mapping[str, Any]) -> str:
         or (isinstance(document["model"], str) and not document["model"].strip())
     ):
         document["model"] = DEFAULT_CLAUDE_MODEL
-
-    if "modelSettings" in document:
-        model_settings = document["modelSettings"]
-        if not isinstance(model_settings, dict):
-            raise ValueError("Claude 配置模板无效：modelSettings 必须是对象")
-        cleaned_ms = dict(model_settings)
-        if "effortLevel" in cleaned_ms:
-            legacy_effort = cleaned_ms.pop("effortLevel")
-            if isinstance(legacy_effort, str) and legacy_effort in CLAUDE_EFFORT_LEVELS:
-                document.setdefault("effortLevel", legacy_effort)
-        if cleaned_ms:
-            document["modelSettings"] = cleaned_ms
-        else:
-            document.pop("modelSettings", None)
 
     claim_effort = str(claim.get("claude_effort") or "").strip()
     if claim_effort:

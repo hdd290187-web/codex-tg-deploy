@@ -2,6 +2,23 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.1.2]
+
+### ProgressBoard Live Heartbeat, Thinking/Streaming Feedback, Terminal Dedup & Per-Chat 429 Gate
+- **Per-Chat Shared Edit Gate & Dynamic 429 Backoff (`gateway/codex_tg/ui/edit_gate.py`)**:
+  - Added `ChatEditGate` and `ChatEditGateRegistry` (owned by `TaskScheduler.edit_gate_registry` and injected per `chat_id` in `scheduler/_runner.py`) to serialize edits across concurrent Topics in the same supergroup via a shared `edit_lock`, enforce a shared `>= 3.0s` minimum spacing when `active_boards > 1`, and propagate HTTP 429 `backoff_until = max(backoff_until, now + retry_after + jitter)` (default jitter in `[0.5, 1.5]s`) across the entire `chat_id`.
+  - Added `1.5x` dynamic slowdown scaling (capped strictly at `15.0s`) on rate-limit events with automatic decay back toward `1.0x` after every 3 consecutive successful edits, plus priority-tiered edit handling (`heartbeat` silently drops during backoff/lock/spacing without piling up; `event` coalesces; `terminal` bypasses normal spacing while honoring shared `backoff_until` and retrying 429s up to 3 times for reliable final delivery).
+- **Adaptive Low-Frequency Heartbeat Ticker & Short-Task Restraint (`gateway/codex_tg/ui/progress_board.py`, `_progress_render.py`)**:
+  - Updated default `min_edit_interval` to `2.0s` across `ProgressBoard`, `TaskScheduler`, and `Gateway` so ultra-short tasks (`< 1.5s`) avoid intermediate flicker and transition directly to the terminal card.
+  - Added an adaptive background heartbeat ticker (`heartbeat_interval = 5.0s` default; scales to `min(15.0s, max(base, 4.0 * active_boards))` for concurrent boards on the same chat) that keeps elapsed time fresh while silently skipping during backoff, with guaranteed cancellation and gate unregistration in both `finish()` and `close()`.
+  - Added `ProgressBoard.set_status(...)` (invoked by `scheduler/_runner.py` as `⏳ 等待模型响应…` right after `ensure_session` completes) and live thinking/generating status rendering (`💭 深度思考中…`, `💭 思考中：<single-line summary>`, `✍️ 生成回复中…`) that yields priority to active tools/subagents and smoothly resumes once tools finish.
+  - Enforced sanitization-before-truncation across thinking summaries (`format_thinking_preview`), tool/command/path activity lines (`format_activity_description` / `on_event_logged`), and sliding-window streaming buffers (`_stream_buffer.py` / `SubAgentTrack`), added stateful unclosed-PEM redaction across streaming chunks, and hardened `_SENSITIVE_PATH_RE` in `formatters.py` against catastrophic ReDoS backtracking.
+  - Deduplicated terminal renders by making `TurnCompletedEvent` update `_usage` only without scheduling a redundant in-progress edit before `finish()`.
+- **Dual-Engine Early Start Event Coverage (`codex_events.py` / `_codex_items.py`, `claude_parser.py` / `_claude_helpers.py` / `_claude_blocks.py`)**:
+  - Mapped Codex `ReasoningThreadItem` on `ItemStartedNotification` (even with empty `summary`) and non-empty `ItemCompletedNotification` to `TextDeltaEvent(is_thinking=True)` for immediate thinking feedback.
+  - Added Claude `stream_event` `content_block_start` handling for `thinking` (preserving assistant backfill when initial text is empty) and `tool_use` (early `ToolActivityEvent(IN_PROGRESS)` / `SubAgentEvent(RUNNING)` while deferring checklist meta-tools `TodoWrite`/`TaskCreate`/`TaskUpdate` and `Task` to full `assistant` blocks and preserving `forwarded_chunks` on `SubAgentTracker` updates).
+  - Modularized `progress_board.py`, `task_scheduler.py`, `codex_events.py`, and `claude_parser.py` so every modified/new module and class stays strictly `<= 550` lines with 100% backward-compatible symbol re-exports.
+
 ## [3.1.1]
 
 ### In-Place `v2.4.1` → `v3.1.1` Credential-Preserving Migration (`migrate-v3.sh`)

@@ -407,3 +407,31 @@ flowchart TB
   2. 全量 `pytest`（覆盖率 ≥ 80%）、`ruff`、`mypy`（Py3.12 & Py3.10）、`compileall`、`secret_scan.py`、Playwright 冒烟全绿；
   3. GitHub Actions `v3.1.1` CI 全部 **7/7 Job `completed / success`**（含 Ubuntu 22.04 / 24.04 / Debian 12 全量 Docker 矩阵含 v2.4.1 迁移与回滚用例）；
   4. `23.95.30.178` 线上运行 `v3.1.1`，公网 `https://gpt.cevyo.com/codex-deploy/migrate-v3.sh` 返回 200 OK 且 `releases/latest.json(.sig)`（`3.1.1`）Ed25519 验签通过、服务零报错。
+
+
+---
+
+## 九、`v3.1.2` 迭代计划：ProgressBoard 实时心跳、思考/流式反馈与 Per-Chat 429 闸门
+
+> **已由用户确认**：解决任务运行期卡片停在 `0s` 直到 20+ 秒才跳动的问题，补齐实时思考/流式反馈、终态去重与群组多 Topic 共享 429 限流闸门，发布 `v3.1.2` 上线 `23.95.30.178` 供现网 VPS 通过 `/update` 升级。
+
+### 阶段 13（`v3.1.2`）：ProgressBoard 实时心跳、思考/流式状态展示、终态去重与 Per-Chat 共享限流
+- **依赖**：阶段 12
+- **交付物**：
+  1. **自适应低频心跳 Ticker**：`ProgressBoard.start()` 启动后台 `_ticker_task`（`finish()`/`close()` 必取消零泄漏），单任务默认 `5s` 刷新耗时，同 `chat_id` 存在 `N` 张活跃卡时自动放大至 `min(15s, max(5s, 4s * N))`，退避期间静默跳过不堆积；
+  2. **启用思考/流式实时状态与起始事件补齐**：
+     - `_runner.py` 在 `ensure_session` 就绪后将状态从「正在准备运行环境…」切为 `⏳ 等待模型响应…`；
+     - `ProgressBoard` 真正消费 `_latest_thinking`/`_latest_text`（经 `Sanitizer` 严格脱敏与单行截断）：思考中展示 `💭 思考中：<最新单行摘要>`、正文输出展示 `✍️ 生成回复中…`；
+     - `codex_events.py` 补映射 `ReasoningThreadItem` 启动态，`claude_parser.py` 补处理 `content_block_start`（`thinking`/`tool_use`）提前反馈；
+     - `<1.5s` 超短任务保持直接跳「已完成」的克制体验。
+  3. **终态去重与 Per-Chat 共享 429 闸门**：
+     - `TurnCompletedEvent` 仅更新 `_usage` 不触发多余「执行中」编辑，由 `finish()` 一次性提交终态；
+     - 新增按 `chat_id` 共享的编辑节流与 `backoff_until` 闸门（群内多 Topic 共享编辑间距、任一遇 429 全 `chat_id` 统一退避 `retry_after + 0.5~1.5s` 并动态 1.5x 放缓至上限 15s、连续成功后回落；普通心跳遇限流静默丢弃，`finish()` 终态优先保送）。
+  4. **单测、CI 7/7 全绿与 `23.95.30.178` 发版上线**：
+     - 补齐上述全部新机制的单元测试，升级版本至 `3.1.2`，推送 `main`/`v3.0`/Tag `v3.1.2` 并确认 GitHub Actions CI **7/7 Job 绿灯**；
+     - 备份 `deploy.db` 后在 `23.95.30.178:/opt/codex-deploy` 拉取 `v3.1.2`、签发轻量 `codex-tg-3.1.2.tar.gz` + `latest.json(.sig)` 并复验公网静态直出与 Ed25519 验签。
+- **可客观验证的验收标准**：
+  1. `gateway/codex_tg/ui/`、`scheduler/`、`engine/` 新增/修改模块与单类均严格 ≤ 550 行，Python 3.10+ 兼容；
+  2. 全量 `pytest --ignore=tests/e2e_web --cov --cov-fail-under=80`、`ruff`、`mypy`（Py3.12 & Py3.10）、`compileall`、`secret_scan`、Playwright 冒烟全绿；
+  3. GitHub Actions `v3.1.2` CI **7/7 Job `completed / success`**；
+  4. `23.95.30.178` 线上 `/releases/latest.json(.sig)` 指向 `3.1.2`（< 500 KB，Nginx 静态直出，Ed25519 验签通过），`codex-deploy.service` 与 `component-sync.{timer,path}` 均 `active` 零报错。

@@ -354,13 +354,19 @@ async def test_goal_progress_card_inplace_refresh_and_stop_graceful_interrupt(tm
         assert codex.goal_requests[0].goal.max_turns == 6
         assert codex.goal_requests[0].goal.token_budget == 120000
 
-        # Progress card should have been edited in-place with rich plan/subagent/tool details.
+        # Progress card should show waiting status and rich plan/subagent/tool details.
         run = gw.scheduler.active_run(dm_ws)
         assert run is not None
         card_mid = run.board.message_id
         assert card_mid is not None
-        await _wait_until(lambda: any(e["message_id"] == card_mid for e in tg.edits))
+        await _wait_until(
+            lambda: any(
+                e["message_id"] == card_mid and "步骤清单" in e["text"] and "子代理看板" in e["text"]
+                for e in tg.edits
+            )
+        )
         card_edits = [e["text"] for e in tg.edits if e["message_id"] == card_mid]
+        assert any("等待模型响应" in txt for txt in card_edits)
         assert any("步骤清单" in txt and "子代理看板" in txt for txt in card_edits)
 
         # /goal with no args displays active goal status with pause/clear inline buttons.
@@ -735,3 +741,101 @@ async def test_live_codex_endpoint_update_and_probe_defer_reload_until_idle(tmp_
         assert codex.pending_reload_flushes >= 1
     finally:
         await gw.close()
+
+
+@pytest.mark.asyncio
+async def test_commander_flow_waiting_status_shared_chat_edit_gate_terminal_dedup_and_no_task_leak(
+    tmp_path: Path,
+) -> None:
+    proj_a = tmp_path / "gate_a"
+    proj_b = tmp_path / "gate_b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    group_chat = -100666777
+
+    cfg = make_test_config(tmp_path)
+    tg = FakeTelegram()
+    codex = FakeEngine("codex", display_name="Codex")
+    codex.emit_rich_events = False
+    claude = FakeEngine("claude", display_name="Claude Code")
+    claude.emit_rich_events = False
+    gw = Gateway(
+        cfg,
+        engines=[codex, claude],
+        telegram=tg,
+        model_catalog=FakeModelCatalog(),
+        default_cwd=str(tmp_path),
+        board_min_edit_interval=0.0,
+    )
+    gw.credentials.save("codex", "https://codex.relay.invalid/v1", "sk-codex-" + "1234567890abcdef")
+    await gw.start()
+    try:
+        # 1. Single DM fast task: transitions to ⏳ 等待模型响应…, TurnCompletedEvent causes 0 duplicate
+        #    in-progress edits, and finish() delivers final card cleanly with usage & zero dangling tasks.
+        await gw.handle_message(make_message("极速任务测试", message_id=1))
+        await _wait_until(lambda: len(codex.run_requests) == 1 and gw.scheduler.active_count() == 0)
+        dm_card_mid = tg.keyboards[0]["message_id"]
+        dm_edits = [e["text"] for e in tg.edits if e["message_id"] == dm_card_mid]
+        assert any("⏳ 等待模型响应…" in txt for txt in dm_edits)
+        # Expect waiting edit + UsageEvent edit + single terminal edit (TurnCompletedEvent adds 0 edits)
+        assert len(dm_edits) == 3
+        assert sum(1 for txt in dm_edits if "🚀" in txt and "1,900 / 200,000" in txt) == 1
+        assert "✅" in dm_edits[-1] and "1,900 / 200,000" in dm_edits[-1]
+        assert gw.scheduler.edit_gate_registry.active_boards_for(2002) == 0
+
+        # 2. Multi-Topic parallel runs inside same supergroup share the EXACT same ChatEditGate!
+        await gw.handle_message(
+            make_message(
+                "/bindgroup",
+                chat_id=group_chat,
+                chat_type="supergroup",
+                chat_title="Shared Gate Forum",
+                topic_id=11,
+                message_id=10,
+            )
+        )
+        ws_a = make_topic_workspace_key(group_chat, 11)
+        ws_b = make_topic_workspace_key(group_chat, 22)
+        await gw.handle_message(
+            make_message(f"/cd {proj_a}", chat_id=group_chat, chat_type="supergroup", topic_id=11, message_id=11)
+        )
+        await gw.handle_message(
+            make_message(f"/cd {proj_b}", chat_id=group_chat, chat_type="supergroup", topic_id=22, message_id=12)
+        )
+        codex.entered_events[ws_a] = asyncio.Event()
+        codex.entered_events[ws_b] = asyncio.Event()
+        codex.release_gates[ws_a] = asyncio.Event()
+        codex.release_gates[ws_b] = asyncio.Event()
+
+        await gw.handle_message(
+            make_message("Topic A gate", chat_id=group_chat, chat_type="supergroup", topic_id=11, message_id=13)
+        )
+        await asyncio.wait_for(codex.entered_events[ws_a].wait(), timeout=3.0)
+        await gw.handle_message(
+            make_message("Topic B gate", chat_id=group_chat, chat_type="supergroup", topic_id=22, message_id=14)
+        )
+        await asyncio.wait_for(codex.entered_events[ws_b].wait(), timeout=3.0)
+
+        run_a = gw.scheduler.active_run(ws_a)
+        run_b = gw.scheduler.active_run(ws_b)
+        assert run_a is not None and run_b is not None
+        assert run_a.board.edit_gate is run_b.board.edit_gate
+        shared_gate = run_a.board.edit_gate
+        assert shared_gate.active_boards == 2
+        assert shared_gate.effective_heartbeat_interval(5.0) == 8.0
+        assert shared_gate.effective_min_interval(2.0) == 3.0
+
+        codex.release_gates[ws_a].set()
+        codex.release_gates[ws_b].set()
+        await _wait_until(lambda: gw.scheduler.active_count() == 0)
+
+        assert shared_gate.active_boards == 0
+        dangling_hb = [
+            t
+            for t in asyncio.all_tasks()
+            if t.get_name().startswith("progress-heartbeat:") and not t.done()
+        ]
+        assert dangling_hb == []
+    finally:
+        await gw.close()
+

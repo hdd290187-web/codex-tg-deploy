@@ -1,4 +1,4 @@
-# Codex TG Deployment Center & Gateway (v3.1.1)
+# Codex TG Deployment Center & Gateway (v3.1.2)
 
 面向**纯海外自有 Linux VPS（零代理直连）**的轻量一次性部署与签名发布中心 + 双引擎（**Codex** & **Claude Code**）Telegram 总指挥网关。
 
@@ -14,7 +14,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 │                                                                            │
 │  [Nginx]                                                                   │
 │   ├─ /codex-deploy/releases/*   ── alias + sendfile 静态直出（不经 Python）  │
-│   │    ├─ latest.json(.sig) & codex-tg-3.1.1.tar.gz (~100-250 KB 源码包)    │
+│   │    ├─ latest.json(.sig) & codex-tg-3.1.2.tar.gz (~100-250 KB 源码包)    │
 │   │    └─ components.json(.sig) & history/components-*.json(.sig)          │
 │   └─ /codex-deploy/*            ── 反代至 127.0.0.1:8787                    │
 │        └─ codex-deploy.service (非特权 User=codex-deploy，隔离 release 私钥) │
@@ -76,7 +76,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 ## 3. Telegram 总指挥交互体验
 
 - **持久化长任务（`/goal`）**：支持为工作区设定持久化多轮目标，可选 `--max-turns N`、`--token-budget N`、`--max-budget-usd X`，支持 `/goal pause` 与 `/goal clear` 及进度卡片一键控制。
-- **原地刷新进度看板**：单条进度消息原地平滑更新，实时聚合工具调用、执行计划步骤、多子代理（SubAgent）并发状态与当前会话 Token 占用；支持内联按钮查看详情或优雅中断。
+- **原地刷新进度看板**：单条进度消息原地平滑更新，内置自适应低频心跳（单任务默认 `5s` 刷新耗时，同群 `N` 张并发卡自动放缓至 `min(15s, max(5s, 4s * N))`）与按 `chat_id` 共享的 429 限流退避闸门；实时呈现等待响应、思考摘要（先全量脱敏再折叠截断）、流式回复生成、工具调用、执行计划步骤、多子代理（SubAgent）并发状态与当前会话 Token 占用，并对 `< 1.5s` 超短任务与终态事件做防抖去重，支持内联按钮查看详情或优雅中断。
 - **实时纠偏（Reply / `/steer`）**：任务执行期间可直接 **Reply（回复）进度卡片** 或发送 `/steer <指令>` 向运行中的 Turn 注入实时纠偏；若当前阶段不支持直接注入，自动提供「加入队列 / 中断并重跑」快捷确认。
 - **多工作区并行隔离**：
   - **私聊（DM）**：通过 `/cd <目录>` 自动按 `cwd` 隔离并恢复对应目录的历史会话；切换目录不打断当前运行中任务。
@@ -170,7 +170,7 @@ CODEX_DEPLOY_BOOTSTRAP_PASSWORD='<strong-passphrase>' \
     --public-base-url https://<your-domain>/codex-deploy
 
 # 3. 打包并签名轻量 Gateway Release（~100-250 KB）
-.venv/bin/python release-tools/release.py release --version 3.1.1
+.venv/bin/python release-tools/release.py release --version 3.1.2
 
 # 4. 沙箱自检并签发初始 components.json(.sig)
 .venv/bin/python release-tools/component_sync_cli.py bootstrap

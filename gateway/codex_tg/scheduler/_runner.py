@@ -1,8 +1,10 @@
 """Per-task execution runner helper composed by :class:`TaskScheduler`."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import inspect
+import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, cast
@@ -134,6 +136,9 @@ async def execute_scheduled_task(
         sleeper=scheduler._board_sleeper,
         alert_callback=_alert,
         on_event_logged=_log_event,
+        edit_gate=scheduler.edit_gate_registry.get_gate(chat_id),
+        heartbeat_interval=scheduler._board_heartbeat_interval,
+        heartbeat_sleeper=scheduler._board_heartbeat_sleeper,
     )
 
     card_msg_id: int | None = None
@@ -268,6 +273,7 @@ async def execute_scheduled_task(
                 record_usage(workspace_key, engine_id, event.usage)
             await board.handle_event(event)
 
+        await board.set_status("⏳ 等待模型响应…")
         result: TurnResult = (
             await engine.run_goal(turn_request, on_event=_on_event)
             if kind == "goal"
@@ -331,3 +337,73 @@ async def execute_scheduled_task(
         ):
             with contextlib.suppress(Exception):
                 await flush_fn()
+
+
+async def run_workspace_worker(
+    scheduler: Any,
+    *,
+    workspace_key: str,
+    running_task_cls: type[Any],
+    logger: logging.Logger,
+) -> None:
+    """Per-workspace queue worker loop owned by :class:`TaskScheduler`."""
+    event = scheduler._worker_events.setdefault(workspace_key, asyncio.Event())
+    try:
+        while not scheduler.stop_event.is_set():
+            if scheduler.delivery_service is not None and scheduler.delivery_service.updating():
+                with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                    await asyncio.wait_for(scheduler.stop_event.wait(), 1.0)
+                continue
+
+            task = await scheduler.storage.tasks.aclaim_next(workspace_key=workspace_key)
+            if task is None:
+                event.clear()
+                if await scheduler.storage.tasks.aqueue_count(workspace_key=workspace_key) > 0:
+                    continue
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=scheduler._worker_idle_timeout)
+                except (asyncio.TimeoutError, TimeoutError):
+                    if (
+                        not scheduler.is_workspace_inflight(workspace_key)
+                        and workspace_key not in scheduler._pending_compacts
+                        and await scheduler.storage.tasks.aqueue_count(workspace_key=workspace_key)
+                        == 0
+                    ):
+                        return
+                continue
+
+            tid = int(task["id"])
+            ws_engine = str(task.get("engine") or "")
+            if not ws_engine:
+                ws_rec = scheduler.workspace_manager.get_workspace(workspace_key)
+                ws_engine = ws_rec.engine if ws_rec is not None else ""
+            scheduler._inflight_tasks[workspace_key] = (tid, ws_engine)
+            try:
+                await execute_scheduled_task(
+                    scheduler=scheduler,
+                    running_task_cls=running_task_cls,
+                    workspace_key=workspace_key,
+                    task=task,
+                    goal_spec=scheduler._goal_specs.pop(tid, None),
+                    send_text=scheduler._send_text,
+                    record_usage=scheduler._record_usage,
+                    record_detail=scheduler._record_detail,
+                )
+            finally:
+                scheduler._inflight_tasks.pop(workspace_key, None)
+            if workspace_key in scheduler._pending_compacts:
+                scheduler._pending_compacts.discard(workspace_key)
+                raw_topic = task.get("topic_id")
+                topic_id = int(raw_topic) if raw_topic is not None else None
+                await scheduler._run_deferred_compact(workspace_key, int(task["chat_id"]), topic_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.error(
+            "Workspace worker crashed for %s: %s",
+            workspace_key,
+            scheduler.sanitizer.sanitize(str(exc) or type(exc).__name__),
+        )
+    finally:
+        if scheduler._workers.get(workspace_key) is asyncio.current_task():
+            scheduler._workers.pop(workspace_key, None)

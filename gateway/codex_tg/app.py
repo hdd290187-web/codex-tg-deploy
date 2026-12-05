@@ -51,6 +51,7 @@ from .scheduler import TaskScheduler
 from .scheduler._runner import attachments_from_raw
 from .storage import ChatSettingsRecord, UnifiedStorage
 from .telegram import Telegram
+from .ui.edit_gate import ChatEditGateRegistry
 from .ui.formatters import Sanitizer, humanize_error, is_probable_secret
 from .workspace import WorkspaceManager
 
@@ -70,9 +71,12 @@ class Gateway:
         storage: UnifiedStorage | None = None,
         default_cwd: str = "/",
         update_launcher: UpdateLauncher | None = None,
-        board_min_edit_interval: float = 1.5,
+        board_min_edit_interval: float = 2.0,
+        board_heartbeat_interval: float = 5.0,
         board_clock: Callable[[], float] | None = None,
         board_sleeper: Callable[[float], Awaitable[None]] | None = None,
+        board_heartbeat_sleeper: Callable[[float], Awaitable[None]] | None = None,
+        edit_gate_registry: ChatEditGateRegistry | None = None,
     ) -> None:
         self.config = config
         self.data_dir = config.database_path.parent
@@ -127,8 +131,11 @@ class Gateway:
             prompt_provider=self._prompt_provider,
             stop_event=self.stop_event,
             board_min_edit_interval=board_min_edit_interval,
+            board_heartbeat_interval=board_heartbeat_interval,
             board_clock=board_clock,
             board_sleeper=board_sleeper,
+            board_heartbeat_sleeper=board_heartbeat_sleeper,
+            edit_gate_registry=edit_gate_registry,
         )
         self.router_ctx = RouterContext(
             config=config,

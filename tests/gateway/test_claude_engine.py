@@ -2148,6 +2148,335 @@ async def test_run_goal_strips_endpoint_and_secrets_while_preserving_runtime_end
         db.close()
 
 
+def test_claude_stream_parser_content_block_start_thinking_tools_agent_and_checklist() -> None:
+    """content_block_start provides early thinking/tool/subagent feedback cleanly."""
+    parser = ClaudeStreamParser(session_id="sess-cbs", turn_id="turn-cbs", model="sonnet")
+
+    # 1. Empty thinking content_block_start lights up thinking WITHOUT blocking assistant backfill.
+    ev_think_empty = parser.feed_event(
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""},
+            },
+        }
+    )
+    assert len(ev_think_empty) == 1
+    assert isinstance(ev_think_empty[0], TextDeltaEvent)
+    assert ev_think_empty[0].is_thinking is True
+    assert ev_think_empty[0].delta == ""
+    assert None not in parser.streamed_thinking_scopes
+
+    # Since no thinking_delta followed, assistant thinking block MUST still backfill.
+    ev_backfill = parser.feed_event(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [{"type": "thinking", "thinking": "Assistant backfilled thought"}]
+            },
+        }
+    )
+    assert any(
+        isinstance(e, TextDeltaEvent) and e.is_thinking and e.delta == "Assistant backfilled thought"
+        for e in ev_backfill
+    )
+
+    # 2. Non-empty thinking content_block_start marks scope so assistant duplicate is suppressed.
+    ev_think_init = parser.feed_event(
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "thinking", "thinking": "Initial thought"},
+            },
+        }
+    )
+    assert len(ev_think_init) == 1
+    assert isinstance(ev_think_init[0], TextDeltaEvent)
+    assert ev_think_init[0].is_thinking is True
+    assert ev_think_init[0].delta == "Initial thought"
+    assert None in parser.streamed_thinking_scopes
+    ev_dedup = parser.feed_event(
+        {
+            "type": "assistant",
+            "message": {"content": [{"type": "thinking", "thinking": "Initial thought"}]},
+        }
+    )
+    assert not any(isinstance(e, TextDeltaEvent) and e.is_thinking for e in ev_dedup)
+
+    # 3. Early tool_use feedback across Bash/Read/Edit/MCP/custom seamlessly upgrades & completes.
+    early_cases = [
+        ("toolu_bash_e", "Bash", ToolActivityKind.COMMAND),
+        ("toolu_read_e", "Read", ToolActivityKind.FILE_READ),
+        ("toolu_edit_e", "Edit", ToolActivityKind.FILE_EDIT),
+        ("toolu_mcp_e", "mcp__telegram__telegram_send_file", ToolActivityKind.MCP),
+        ("toolu_custom_e", "CustomInspect", ToolActivityKind.OTHER),
+    ]
+    for tid, tname, expected_kind in early_cases:
+        early = parser.feed_event(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "content_block": {"type": "tool_use", "id": tid, "name": tname},
+                },
+            }
+        )
+        assert len(early) == 1
+        assert isinstance(early[0], ToolActivityEvent)
+        assert early[0].activity_id == tid
+        assert early[0].kind == expected_kind
+        assert early[0].status == ToolActivityStatus.IN_PROGRESS
+        assert early[0].summary == tname
+        assert tid in parser.active_tools
+
+    # Full assistant tool_use enriches Bash with command, then tool_result marks COMPLETED.
+    enriched = parser.feed_event(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_bash_e",
+                        "name": "Bash",
+                        "input": {"command": "pytest -q", "description": "Run tests"},
+                    }
+                ]
+            },
+        }
+    )
+    assert len(enriched) == 1
+    assert isinstance(enriched[0], ToolActivityEvent)
+    assert enriched[0].status == ToolActivityStatus.STARTED
+    assert enriched[0].command == "pytest -q"
+
+    completed = parser.feed_event(
+        {
+            "type": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_bash_e",
+                        "content": "all passed",
+                        "is_error": False,
+                    }
+                ]
+            },
+        }
+    )
+    assert len(completed) == 1
+    assert isinstance(completed[0], ToolActivityEvent)
+    assert completed[0].status == ToolActivityStatus.COMPLETED
+    assert completed[0].command == "pytest -q"
+
+    # 4. Agent content_block_start registers subagent early and preserves forwarded_chunks on update.
+    ev_agent_start = parser.feed_event(
+        {
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_start",
+                "content_block": {"type": "tool_use", "id": "toolu_ag_e", "name": "Agent"},
+            },
+        }
+    )
+    assert len(ev_agent_start) == 1
+    assert isinstance(ev_agent_start[0], SubAgentEvent)
+    assert ev_agent_start[0].agent_id == "toolu_ag_e"
+    assert ev_agent_start[0].status == SubAgentStatus.RUNNING
+    assert ev_agent_start[0].action == "Agent"
+
+    # Forwarded subagent chunk arrives before full assistant Agent tool_use block
+    parser.feed_event(
+        {
+            "type": "stream_event",
+            "parent_tool_use_id": "toolu_ag_e",
+            "event": {
+                "type": "content_block_delta",
+                "delta": {"type": "text_delta", "text": "Early subagent chunk."},
+            },
+        }
+    )
+    ev_agent_full = parser.feed_event(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_ag_e",
+                        "name": "Agent",
+                        "input": {
+                            "description": "Audit tests",
+                            "model": "haiku",
+                            "prompt": "Check parser",
+                        },
+                    }
+                ]
+            },
+        }
+    )
+    assert len(ev_agent_full) == 1
+    assert isinstance(ev_agent_full[0], SubAgentEvent)
+    assert ev_agent_full[0].label == "Audit tests"
+    assert parser.subagent_text("toolu_ag_e") == "Early subagent chunk."
+
+    # 5. Checklist meta-tools (TodoWrite/TaskCreate/TaskUpdate) are skipped on content_block_start.
+    for meta_tool in ("TodoWrite", "TaskCreate", "TaskUpdate"):
+        skipped = parser.feed_event(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": f"toolu_{meta_tool}",
+                        "name": meta_tool,
+                    },
+                },
+            }
+        )
+        assert skipped == []
+        assert f"toolu_{meta_tool}" not in parser.active_tools
+
+    # 6. Malformed content_block or missing id/name safely returns [].
+    assert (
+        parser.feed_event(
+            {"type": "stream_event", "event": {"type": "content_block_start", "content_block": "bad"}}
+        )
+        == []
+    )
+    assert (
+        parser.feed_event(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "content_block": {"type": "tool_use", "name": "Bash"},
+                },
+            }
+        )
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_claude_task_subagent_content_block_start_no_orphan_activity_on_progress_board() -> None:
+    """[B4] content_block_start(Task) must defer to assistant tool_use so thinking/generating resume."""
+    from codex_tg.ui import ProgressBoard
+
+    class _MemTg:
+        def __init__(self) -> None:
+            self.edits: list[str] = []
+
+        async def send_keyboard(self, *_args: Any, **_kwargs: Any) -> int:
+            return 701
+
+        async def edit_keyboard(self, _cid: int, _mid: int, text: str, *_args: Any, **_kw: Any) -> None:
+            self.edits.append(text)
+
+    parser = ClaudeStreamParser(session_id="sess-task-b4", turn_id="turn-b4", model="sonnet")
+    tg = _MemTg()
+    board = ProgressBoard(
+        tg,
+        chat_id=10,
+        task_id=10,
+        engine_name="Claude Code",
+        min_edit_interval=0.0,
+        heartbeat_interval=0.0,
+    )
+    await board.start()
+    try:
+        # 1. content_block_start for legacy Task subagent tool emits NO premature ToolActivityEvent.
+        ev_start = parser.feed_event(
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_start",
+                    "content_block": {"type": "tool_use", "id": "toolu_task_1", "name": "Task"},
+                },
+            }
+        )
+        assert ev_start == []
+        assert "toolu_task_1" not in parser.active_tools
+
+        # 2. Full assistant Task tool_use classifies as SubAgentEvent(RUNNING).
+        ev_sub_start = parser.feed_event(
+            {
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_task_1",
+                            "name": "Task",
+                            "input": {
+                                "subagent_type": "Explore",
+                                "description": "Audit routes",
+                                "prompt": "Check all auth guards",
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+        assert len(ev_sub_start) == 1
+        assert isinstance(ev_sub_start[0], SubAgentEvent)
+        for ev in ev_sub_start:
+            await board.handle_event(ev)
+
+        # 3. user tool_result completes the subagent cleanly.
+        ev_sub_done = parser.feed_event(
+            {
+                "type": "user",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_task_1",
+                            "content": "All guards verified",
+                            "is_error": False,
+                        }
+                    ]
+                },
+            }
+        )
+        for ev in ev_sub_done:
+            await board.handle_event(ev)
+
+        # 4. Subsequent thinking_delta and text_delta render normally (zero orphaned active tool!).
+        for rec in (
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "thinking_delta", "thinking": "整理子代理审计结果"},
+                },
+            },
+            {
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "全部鉴权守卫已通过检查。"},
+                },
+            },
+        ):
+            for ev in parser.feed_event(rec):
+                await board.handle_event(ev)
+
+        assert any("→ 💭 思考中：整理子代理审计结果" in t for t in tg.edits)
+        card_final, _ = board.render_card()
+        assert "→ ✍️ 生成回复中…" in card_final
+    finally:
+        await board.close()
+
+
+
+
 
 
 

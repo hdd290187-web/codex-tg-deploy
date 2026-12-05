@@ -3411,5 +3411,123 @@ async def test_run_goal_strips_endpoint_and_secrets_before_persisting_to_sqlite(
         db.close()
 
 
+def test_map_codex_reasoning_thread_item_started_and_completed() -> None:
+    """ReasoningThreadItem start (empty & non-empty) and completion map to thinking deltas."""
+    # 1. ItemStartedNotification with empty summary immediately lights up thinking state.
+    started_empty = codex_events_module.map_codex_notification(
+        _notif(
+            "item/started",
+            v2.ItemStartedNotification(
+                thread_id="thr-r1",
+                turn_id="turn-r1",
+                started_at_ms=1000,
+                item=v2.ThreadItem(
+                    v2.ReasoningThreadItem(id="rs-1", type="reasoning", summary=[])
+                ),
+            ),
+        ),
+        default_session_id="thr-r1",
+        default_turn_id="turn-r1",
+    )
+    assert len(started_empty.events) == 1
+    ev0 = started_empty.events[0]
+    assert isinstance(ev0, TextDeltaEvent)
+    assert ev0.is_thinking is True
+    assert ev0.delta == ""
+    assert ev0.session_id == "thr-r1"
+    assert ev0.turn_id == "turn-r1"
+
+    # 2. ItemStartedNotification with summary=None also emits empty thinking start event.
+    started_none = codex_events_module.map_codex_notification(
+        _notif(
+            "item/started",
+            v2.ItemStartedNotification(
+                thread_id="thr-r1",
+                turn_id="turn-r1",
+                started_at_ms=1001,
+                item=v2.ThreadItem(
+                    v2.ReasoningThreadItem(id="rs-2", type="reasoning", summary=None)
+                ),
+            ),
+        ),
+        default_session_id="thr-r1",
+        default_turn_id="turn-r1",
+    )
+    assert len(started_none.events) == 1
+    assert isinstance(started_none.events[0], TextDeltaEvent)
+    assert started_none.events[0].is_thinking is True
+    assert started_none.events[0].delta == ""
+
+    # 3. ItemStartedNotification with non-empty summary strips & joins lines.
+    started_summary = codex_events_module.map_codex_notification(
+        _notif(
+            "item/started",
+            v2.ItemStartedNotification(
+                thread_id="thr-r1",
+                turn_id="turn-r1",
+                started_at_ms=1002,
+                item=v2.ThreadItem(
+                    v2.ReasoningThreadItem(
+                        id="rs-3",
+                        type="reasoning",
+                        summary=["  Inspecting progress_board.py  ", "", "Checking 429 gate"],
+                    )
+                ),
+            ),
+        ),
+        default_session_id="thr-r1",
+        default_turn_id="turn-r1",
+    )
+    assert len(started_summary.events) == 1
+    ev_sum = started_summary.events[0]
+    assert isinstance(ev_sum, TextDeltaEvent)
+    assert ev_sum.is_thinking is True
+    assert ev_sum.delta == "Inspecting progress_board.py\nChecking 429 gate"
+
+    # 4. ItemCompletedNotification with summary emits final summary; empty emits nothing.
+    completed_summary = codex_events_module.map_codex_notification(
+        _notif(
+            "item/completed",
+            v2.ItemCompletedNotification(
+                thread_id="thr-r1",
+                turn_id="turn-r1",
+                completed_at_ms=2000,
+                item=v2.ThreadItem(
+                    v2.ReasoningThreadItem(
+                        id="rs-3",
+                        type="reasoning",
+                        summary=["Finalized gate design"],
+                    )
+                ),
+            ),
+        ),
+        default_session_id="thr-r1",
+        default_turn_id="turn-r1",
+    )
+    assert len(completed_summary.events) == 1
+    ev_done = completed_summary.events[0]
+    assert isinstance(ev_done, TextDeltaEvent)
+    assert ev_done.is_thinking is True
+    assert ev_done.delta == "Finalized gate design"
+
+    completed_empty = codex_events_module.map_codex_notification(
+        _notif(
+            "item/completed",
+            v2.ItemCompletedNotification(
+                thread_id="thr-r1",
+                turn_id="turn-r1",
+                completed_at_ms=2001,
+                item=v2.ThreadItem(
+                    v2.ReasoningThreadItem(id="rs-1", type="reasoning", summary=[])
+                ),
+            ),
+        ),
+        default_session_id="thr-r1",
+        default_turn_id="turn-r1",
+    )
+    assert completed_empty.events == []
+
+
+
 
 

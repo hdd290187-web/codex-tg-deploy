@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +27,15 @@ from codex_tg.engine import (
     ToolActivityEvent,
     ToolActivityKind,
     ToolActivityStatus,
+    TurnCompletedEvent,
+    TurnResult,
     TurnStatus,
     UsageEvent,
 )
 from codex_tg.telegram import Telegram, TelegramRateLimitError
 from codex_tg.ui import (
+    ChatEditGate,
+    ChatEditGateRegistry,
     ProgressBoard,
     Sanitizer,
     format_duration,
@@ -165,12 +170,12 @@ async def test_progress_board_throttling_coalescing_and_429_backoff() -> None:
             file_paths=("gateway/codex_tg/telegram.py",),
         )
     )
-    # First attempt hit 429 and scheduled delayed retry for 5.0s
+    # First attempt hit 429 and scheduled delayed retry for 5.0s + [0.5, 1.5]s jitter
     assert len(tg.edits) == 1
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert len(tg.edits) == 2
-    assert 5.0 in clock.sleeps
+    assert any(5.5 <= s <= 6.5 for s in clock.sleeps)
     assert "gateway/codex_tg/telegram.py" in tg.edits[-1][2]
 
     # Terminal state keeps ONLY '查看详情' and removes '停止'
@@ -716,4 +721,682 @@ async def test_codex_will_retry_error_notification_updates_card_in_place_without
     assert len(tg.edits) == 2
     assert "Reconnecting... 2/5" in tg.edits[-1][2]
     await board.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Phase 13 (v3.1.2): Adaptive Heartbeat, Per-Chat Gate, Thinking/Streaming,
+#    Terminal Dedup, Short-Task Restraint, and Truncation-Boundary Sanitization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_progress_board_deterministic_heartbeat_ticks_and_real_sleep_cleanup() -> None:
+    # Part A: Deterministic fake clock + step sleeper zero-wait verification of 5s heartbeat ticks.
+    clock = _Clock(100.0)
+    tg = _FakeBoardTelegram()
+    tick_gate: asyncio.Queue[None] = asyncio.Queue()
+    hb_sleeps: list[float] = []
+
+    async def _step_heartbeat_sleep(seconds: float) -> None:
+        hb_sleeps.append(seconds)
+        await tick_gate.get()
+        clock.now += seconds
+
+    board = ProgressBoard(
+        tg,
+        chat_id=1001,
+        task_id=11,
+        engine_name="Codex",
+        cwd="/workspace/app",
+        clock=clock,
+        sleeper=clock.sleep,
+        heartbeat_interval=5.0,
+        heartbeat_sleeper=_step_heartbeat_sleep,
+    )
+    await board.start("正在准备运行环境…")
+    assert "（0s）" in tg.sent_cards[0][1]
+    assert board.edit_gate.active_boards == 1
+
+    # Advance two 5s heartbeat ticks deterministically without real sleeping.
+    await asyncio.sleep(0)
+    assert hb_sleeps == [5.0]
+    tick_gate.put_nowait(None)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(tg.edits) == 1
+    assert "（5s）" in tg.edits[0][2]
+
+    assert hb_sleeps == [5.0, 5.0]
+    tick_gate.put_nowait(None)
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(tg.edits) == 2
+    assert "（10s）" in tg.edits[1][2]
+
+    await board.finish(status=TurnStatus.COMPLETED, summary="执行完成")
+    assert board._ticker_task is None
+    assert board._flush_task is None
+    assert board.edit_gate.active_boards == 0
+    await board.close()
+
+    # Part B: Real asyncio.sleep with short interval (0.03s) + accelerated clock & zero leak on close().
+    tg2 = _FakeBoardTelegram()
+    base_real = asyncio.get_running_loop().time()
+
+    def _accelerated_clock() -> float:
+        return 10.0 + (asyncio.get_running_loop().time() - base_real) * 200.0
+
+    board2 = ProgressBoard(
+        tg2,
+        chat_id=1002,
+        task_id=12,
+        engine_name="Claude Code",
+        min_edit_interval=0.0,
+        clock=_accelerated_clock,
+        heartbeat_interval=0.03,
+    )
+    await board2.start()
+    deadline = asyncio.get_running_loop().time() + 1.5
+    while len(tg2.edits) == 0 and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert len(tg2.edits) >= 1
+    assert board2._ticker_task is not None and not board2._ticker_task.done()
+
+    # Exception / abrupt close path cancels ticker cleanly with zero dangling heartbeat tasks.
+    await board2.close()
+    assert board2._ticker_task is None
+    assert board2._flush_task is None
+    assert board2.edit_gate.active_boards == 0
+    dangling = [
+        t
+        for t in asyncio.all_tasks()
+        if t.get_name() == "progress-heartbeat:12" and not t.done()
+    ]
+    assert dangling == []
+
+
+@pytest.mark.asyncio
+async def test_per_chat_gate_multi_topic_scaling_and_shared_min_spacing() -> None:
+    clock = _Clock(50.0)
+    registry = ChatEditGateRegistry(clock=clock, jitter_fn=lambda: 1.0)
+    gate = registry.get_gate(-100777)
+    assert registry.get_gate(-100777) is gate
+    assert registry.peek_gate(-100777) is gate
+    assert registry.peek_gate(-100999) is None
+
+    # Verify adaptive heartbeat scaling: N=1->5s, N=2->8s, N=3->12s, N=4->15s, N=5->15s
+    expected = {1: 5.0, 2: 8.0, 3: 12.0, 4: 15.0, 5: 15.0}
+    for count in range(1, 6):
+        gate.register_board(count)
+        assert gate.active_boards == count
+        assert gate.effective_heartbeat_interval(5.0) == expected[count]
+        assert gate.effective_min_interval(2.0) == (2.0 if count == 1 else 3.0)
+
+    # Unregister idempotently back to 0
+    for count in range(1, 6):
+        gate.unregister_board(count)
+        gate.unregister_board(count)
+    assert gate.active_boards == 0
+    assert registry.active_boards_for(-100777) == 0
+
+    # Two concurrent boards on same chat_id enforce >= 3.0s shared edit spacing.
+    tg = _FakeBoardTelegram()
+    b1 = ProgressBoard(
+        tg,
+        chat_id=-100777,
+        topic_id=10,
+        task_id=1,
+        engine_name="Codex",
+        min_edit_interval=2.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        edit_gate=gate,
+        heartbeat_interval=0.0,
+    )
+    b2 = ProgressBoard(
+        tg,
+        chat_id=-100777,
+        topic_id=20,
+        task_id=2,
+        engine_name="Claude Code",
+        min_edit_interval=2.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        edit_gate=gate,
+        heartbeat_interval=0.0,
+    )
+    await b1.start()
+    await b2.start()
+    assert gate.active_boards == 2
+    assert b1._effective_heartbeat_interval() == 0.0
+
+    # Advance 2.5s -> b1 can edit (first shared edit in chat); records gate.last_edit_at = 52.5
+    clock.now = 52.5
+    await b1.set_status("步骤 A")
+    assert len(tg.edits) == 1
+
+    # 0.5s later (t=53.0): b2 wants to edit -> shared min spacing is 3.0s (earliest=55.5 -> delay=2.5s)
+    clock.now = 53.0
+    await b2.set_status("步骤 B")
+    assert len(tg.edits) == 1
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(tg.edits) == 2
+    assert clock.sleeps == [2.5]
+    assert clock.now == pytest.approx(55.5)
+
+    await b1.finish()
+    await b2.finish()
+    assert gate.active_boards == 0
+
+
+@pytest.mark.asyncio
+async def test_shared_429_backoff_jitter_slowdown_decay_heartbeat_drop_and_terminal_priority() -> None:
+    # 1) Default jitter stays strictly within [0.5, 1.5]s.
+    jitter_clock = _Clock(100.0)
+    jitter_gate = ChatEditGate(-100888, clock=jitter_clock)
+    for i in range(25):
+        jitter_clock.now = 100.0 + i * 20.0
+        wait = jitter_gate.record_rate_limit(4.0)
+        assert 4.5 <= wait <= 5.5
+
+    # 2) Deterministic shared 429 across two boards + 1.5x slowdown cap at 15.0s + decay on 3 successes.
+    clock = _Clock(100.0)
+    gate = ChatEditGate(-100555, clock=clock, jitter_fn=lambda: 1.0)
+    tg = _FakeBoardTelegram()
+    b1 = ProgressBoard(
+        tg,
+        chat_id=-100555,
+        topic_id=1,
+        task_id=101,
+        engine_name="Codex",
+        min_edit_interval=2.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        edit_gate=gate,
+        heartbeat_interval=0.0,
+    )
+    b2 = ProgressBoard(
+        tg,
+        chat_id=-100555,
+        topic_id=2,
+        task_id=102,
+        engine_name="Codex",
+        min_edit_interval=2.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        edit_gate=gate,
+        heartbeat_interval=0.0,
+    )
+    await b1.start()
+    await b2.start()
+
+    # Board 1 hits 429 (retry_after=5.0 + jitter=1.0 = 6.0s) -> shared across chat!
+    clock.now = 105.0
+    tg.fail_next_429.append(5.0)
+    await b1.set_status("触发限流")
+    assert gate.backoff_until == pytest.approx(111.0)
+    assert gate.slowdown_factor == pytest.approx(1.5)
+    assert gate.effective_min_interval(2.0) == pytest.approx(4.5)  # max(2,3) * 1.5
+
+    # Heartbeat during backoff MUST silently drop without piling up or scheduling _flush_task.
+    clock.now = 107.0
+    hb_ok = await b2.flush(priority="heartbeat")
+    assert hb_ok is False
+    assert b2._flush_task is None
+
+    # Repeated 429s cap effective_min_interval strictly at 15.0s.
+    for _ in range(8):
+        gate.record_rate_limit(1.0, now=107.0)
+    assert gate.effective_min_interval(2.0) == pytest.approx(15.0)
+    assert gate.effective_heartbeat_interval(5.0) == pytest.approx(15.0)
+
+    # Terminal finish() on b2 respects shared backoff_until, retries on its own 429, and reliably delivers!
+    clock.now = 107.0
+    # Clear pending b1 delayed flush so we measure b2 terminal cleanly
+    await b1.close()
+    assert gate.active_boards == 1
+    tg.fail_next_429.append(2.0)  # Terminal attempt 1 hits 429 -> waits 3.0s -> attempt 2 succeeds!
+    clock.sleeps.clear()
+    await b2.finish(status=TurnStatus.COMPLETED, summary="终态可靠送达")
+    assert len(clock.sleeps) == 2
+    assert clock.sleeps[0] == pytest.approx(4.0)  # remaining shared backoff (111.0 - 107.0)
+    assert clock.sleeps[1] == pytest.approx(3.0)  # retry_after 2.0 + jitter 1.0
+    assert "✅" in tg.edits[-1][2]
+    assert tg.edits[-1][3] == [[{"text": "查看详情", "callback_data": "task:detail:102"}]]
+    assert gate.active_boards == 0
+
+    # 3) Slowdown decay back to 1.0 after consecutive successes (3 successes per step).
+    decay_gate = ChatEditGate(-100666, clock=_Clock(0.0), jitter_fn=lambda: 0.5)
+    decay_gate.record_rate_limit(2.0, now=10.0)
+    assert decay_gate.slowdown_factor == pytest.approx(1.5)
+    decay_gate.record_success(now=15.0)
+    decay_gate.record_success(now=20.0)
+    assert decay_gate.slowdown_factor == pytest.approx(1.5)
+    decay_gate.record_success(now=25.0)
+    assert decay_gate.slowdown_factor == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_progress_board_thinking_streaming_phases_and_boundary_sanitization() -> None:
+    clock = _Clock(10.0)
+    tg = _FakeBoardTelegram()
+    api_key = "sk-proj-" + "BoundarySecretKey1234567890ABCD"
+    bot_tok = "123456789:" + "BoundaryBotTokenXYZ9876543210"
+    pem_block = (
+        "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+        "MIIEowIBAAKCAQEAboundarySecretBody9999\n"
+        "-----END " + "RSA PRIVATE KEY-----"
+    )
+    sanitizer = Sanitizer(static_secrets=[bot_tok], include_env_secrets=False)
+    board = ProgressBoard(
+        tg,
+        chat_id=55,
+        task_id=55,
+        engine_name="Codex",
+        cwd="/workspace/demo",
+        sanitizer=sanitizer,
+        min_edit_interval=0.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        heartbeat_interval=0.0,
+    )
+
+    # 1. Initial environment preparation -> waiting for model response
+    await board.start("正在准备运行环境…")
+    assert "→ 正在准备运行环境…" in tg.sent_cards[0][1]
+    await board.set_status("⏳ 等待模型响应…")
+    assert "→ ⏳ 等待模型响应…" in tg.edits[-1][2]
+
+    # 2. Empty thinking event -> 深度思考中…
+    await board.handle_event(TextDeltaEvent(session_id="s1", delta="", is_thinking=True))
+    assert "→ 💭 深度思考中…" in tg.edits[-1][2]
+
+    # 3. Thinking summary containing secrets right across the ~80-char truncation boundary
+    prefix = "A" * 62 + " "
+    await board.handle_event(
+        TextDeltaEvent(
+            session_id="s1",
+            delta=f"First line\n{prefix}{api_key} {bot_tok} /etc/codex-tg.env /root/.ssh/id_ed25519",
+            is_thinking=True,
+        )
+    )
+    card_secret, _ = board.render_card()
+    assert "→ 💭 思考中：" in card_secret
+    for leaked in (
+        api_key,
+        api_key[:12],
+        bot_tok,
+        bot_tok[:12],
+        "/etc/codex-tg.env",
+        "/root/.ssh/id_ed25519",
+    ):
+        assert leaked not in card_secret
+
+    # Multiline PEM block in thinking must also be redacted BEFORE picking the last line
+    await board.handle_event(
+        TextDeltaEvent(session_id="s1", delta=f"\n{pem_block}", is_thinking=True)
+    )
+    card_pem, _ = board.render_card()
+    assert "MIIEowIBAAKCAQEAboundarySecretBody9999" not in card_pem
+    assert "[REDACTED_PRIVATE_KEY]" in card_pem
+
+    # 4. Active tool takes priority over thinking line
+    await board.handle_event(
+        ToolActivityEvent(
+            session_id="s1",
+            activity_id="cmd-1",
+            kind=ToolActivityKind.COMMAND,
+            name="Bash",
+            status=ToolActivityStatus.STARTED,
+            command="pytest -q",
+        )
+    )
+    card_tool, _ = board.render_card()
+    assert "🛠️ 最近执行" in card_tool
+    assert "pytest -q" in card_tool
+    assert "💭" not in card_tool
+
+    # 5. Tool completes -> new thinking clears stale pre-tool thinking AND coexists with 🛠️ 最近执行
+    await board.handle_event(
+        ToolActivityEvent(
+            session_id="s1",
+            activity_id="cmd-1",
+            kind=ToolActivityKind.COMMAND,
+            name="Bash",
+            status=ToolActivityStatus.COMPLETED,
+            command="pytest -q",
+            exit_code=0,
+        )
+    )
+    await board.handle_event(
+        TextDeltaEvent(session_id="s1", delta="整理全部修改并核对测试结果", is_thinking=True)
+    )
+    # Duplicate completion summary tail must not duplicate text
+    await board.handle_event(
+        TextDeltaEvent(session_id="s1", delta="整理全部修改并核对测试结果", is_thinking=True)
+    )
+    card_after_tool, _ = board.render_card()
+    assert "🛠️ 最近执行" in card_after_tool
+    assert "→ 💭 思考中：整理全部修改并核对测试结果" in card_after_tool
+    assert card_after_tool.count("整理全部修改并核对测试结果") == 1
+
+    # 6. Streaming response text -> ✍️ 生成回复中… coexists with completed tools
+    await board.handle_event(
+        TextDeltaEvent(session_id="s1", delta="以下是最终修改摘要与测试结论。", is_thinking=False)
+    )
+    card_gen, _ = board.render_card()
+    assert "🛠️ 最近执行" in card_gen
+    assert "→ ✍️ 生成回复中…" in card_gen
+    assert "💭" not in card_gen
+
+    # 7. Active subagent takes priority over generating line; once completed, generating resumes
+    await board.handle_event(
+        SubAgentEvent(
+            session_id="s1",
+            agent_id="sub-1",
+            status=SubAgentStatus.RUNNING,
+            label="审查子代理",
+        )
+    )
+    card_sub_active, _ = board.render_card()
+    assert "🤖 子代理看板" in card_sub_active
+    assert "✍️" not in card_sub_active
+    await board.handle_event(
+        SubAgentEvent(
+            session_id="s1",
+            agent_id="sub-1",
+            status=SubAgentStatus.COMPLETED,
+            label="审查子代理",
+        )
+    )
+    card_sub_done, _ = board.render_card()
+    assert "→ ✍️ 生成回复中…" in card_sub_done
+
+    # 8. Terminal finish removes 💭 / ✍️ indicators
+    await board.finish(status=TurnStatus.COMPLETED, summary="执行完成")
+    final_text = tg.edits[-1][2]
+    assert "✅" in final_text
+    assert "💭" not in final_text
+    assert "✍️" not in final_text
+    await board.close()
+
+
+@pytest.mark.asyncio
+async def test_turn_completed_event_dedup_and_short_task_restraint() -> None:
+    # Part A: TurnCompletedEvent updates usage only with ZERO redundant in-progress edits.
+    clock = _Clock(10.0)
+    tg = _FakeBoardTelegram()
+    board = ProgressBoard(
+        tg,
+        chat_id=77,
+        task_id=77,
+        engine_name="Codex",
+        min_edit_interval=0.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        heartbeat_interval=0.0,
+    )
+    await board.start()
+    await board.handle_event(
+        TextDeltaEvent(session_id="s1", delta="快速回答", is_thinking=False)
+    )
+    edits_before = len(tg.edits)
+    assert edits_before == 1
+
+    final_usage = TokenUsage(input_tokens=800, output_tokens=200, total_tokens=1000, context_window=200_000)
+    await board.handle_event(
+        TurnCompletedEvent(
+            session_id="s1",
+            turn_id="t1",
+            result=TurnResult(
+                engine_id="codex",
+                session_id="s1",
+                turn_id="t1",
+                status=TurnStatus.COMPLETED,
+                final_text="快速回答",
+                usage=final_usage,
+            ),
+        )
+    )
+    assert len(tg.edits) == edits_before
+    assert board._flush_task is None
+    assert board.usage == final_usage
+
+    await board.finish(status=TurnStatus.COMPLETED, summary="执行完成")
+    assert len(tg.edits) == edits_before + 1
+    assert "✅" in tg.edits[-1][2]
+    assert "1,000 / 200,000" in tg.edits[-1][2]
+    await board.close()
+
+    # Part B: Ultra-short task (< 1.5s) under default min_edit_interval=2.0s never flickers intermediate frames.
+    short_clock = _Clock(200.0)
+    short_tg = _FakeBoardTelegram()
+    short_board = ProgressBoard(
+        short_tg,
+        chat_id=78,
+        task_id=78,
+        engine_name="Codex",
+        clock=short_clock,
+        sleeper=short_clock.sleep,
+        heartbeat_interval=0.0,
+    )
+    assert short_board._min_edit_interval == pytest.approx(2.0)
+    await short_board.start("正在准备运行环境…")
+    short_clock.now = 200.2
+    await short_board.set_status("⏳ 等待模型响应…")
+    short_clock.now = 200.6
+    await short_board.handle_event(TextDeltaEvent(session_id="s2", delta="思考", is_thinking=True))
+    short_clock.now = 201.0
+    await short_board.handle_event(TextDeltaEvent(session_id="s2", delta="OK", is_thinking=False))
+    assert len(short_tg.edits) == 0
+
+    short_clock.now = 201.2
+    await short_board.finish(status=TurnStatus.COMPLETED, summary="执行完成")
+    assert len(short_tg.edits) == 1
+    assert "✅" in short_tg.edits[0][2]
+    assert "已完成" in short_tg.edits[0][2]
+    await short_board.close()
+
+
+@pytest.mark.asyncio
+async def test_b1_b2_b3_nb1_sanitization_before_truncation_unclosed_pem_and_redos_guard() -> None:
+    from codex_tg.ui._stream_buffer import format_thinking_preview
+
+    sanitizer = Sanitizer(include_env_secrets=False)
+
+    # [NB1] _SENSITIVE_PATH_RE must resist O(2^n) ReDoS while preserving sensitive path redaction.
+    for payload in ("cat " + "d/" * 40 + "foo", "cat /" + "seg/" * 80 + "plain.txt"):
+        t0 = time.perf_counter()
+        res = sanitizer.sanitize(payload)
+        assert time.perf_counter() - t0 < 0.2
+        assert res == payload
+    assert "[REDACTED_PATH]" in sanitizer.sanitize("cat /opt/" + "x" * 80 + "/credentials.json")
+    assert "[REDACTED_PATH]" in sanitizer.sanitize("cat /etc/keys/server.pem /root/.ssh/id_ed25519")
+
+    # [B1] Activity descriptions & on_event_logged MUST sanitize BEFORE truncation.
+    clock = _Clock(10.0)
+    tg = _FakeBoardTelegram()
+    logged: list[tuple[str, str]] = []
+    board = ProgressBoard(
+        tg,
+        chat_id=91,
+        task_id=91,
+        engine_name="Claude Code",
+        sanitizer=sanitizer,
+        min_edit_interval=0.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        heartbeat_interval=0.0,
+        on_event_logged=lambda k, s: logged.append((k, s)),
+    )
+    await board.start()
+
+    secret_key = "sk-ant-" + "SUPERSECRETKEY1234567890"
+    await board.handle_event(
+        SubAgentEvent(
+            session_id="s1",
+            agent_id="sub-sec",
+            status=SubAgentStatus.RUNNING,
+            label="Security Subagent",
+            parent_tool_use_id="sub-sec",
+        )
+    )
+    await board.handle_event(
+        ToolActivityEvent(
+            session_id="s1",
+            activity_id="cmd-key-boundary",
+            kind=ToolActivityKind.COMMAND,
+            name="Bash",
+            status=ToolActivityStatus.COMPLETED,
+            command="curl " + "a" * 82 + " " + secret_key,
+            parent_tool_use_id="sub-sec",
+        )
+    )
+    await board.handle_event(
+        ToolActivityEvent(
+            session_id="s1",
+            activity_id="cmd-path-boundary",
+            kind=ToolActivityKind.COMMAND,
+            name="Bash",
+            status=ToolActivityStatus.COMPLETED,
+            command="cat /opt/" + "x" * 80 + "/credentials.json",
+        )
+    )
+
+    card_b1, _ = board.render_card()
+    detail_b1 = board.render_detail()
+    all_b1 = "\n".join([card_b1, detail_b1, *(msg for _k, msg in logged)])
+    for forbidden in (secret_key, "sk-ant-SUPE", "SUPERSECRET", "credentials.json", "credentia"):
+        assert forbidden not in all_b1
+
+    # [B2] SubAgentTrack.append_text MUST sanitize BEFORE 1200-char sliding window truncation.
+    long_sub_text = ("x" * 194) + " " + secret_key + " " + ("y" * 1173)
+    assert len(long_sub_text) == 1400
+    assert long_sub_text.index(secret_key) == 195
+    await board.handle_event(
+        TextDeltaEvent(
+            session_id="s1",
+            delta=long_sub_text,
+            is_thinking=False,
+            parent_tool_use_id="sub-sec",
+        )
+    )
+    await board.handle_event(
+        SubAgentEvent(
+            session_id="s1",
+            agent_id="sub-sec-2",
+            status=SubAgentStatus.RUNNING,
+            label="Subagent 2",
+            text_delta=long_sub_text,
+        )
+    )
+    card_b2, _ = board.render_card()
+    detail_b2 = board.render_detail()
+    for view in (card_b2, detail_b2):
+        assert "SUPERSECRETKEY1234567890" not in view
+        assert "SUPERSECRET" not in view
+        assert "sk-ant-SUPE" not in view
+
+    # End subagents so main thinking renders on card
+    await board.handle_event(
+        SubAgentEvent(session_id="s1", agent_id="sub-sec", status=SubAgentStatus.COMPLETED)
+    )
+    await board.handle_event(
+        SubAgentEvent(session_id="s1", agent_id="sub-sec-2", status=SubAgentStatus.COMPLETED)
+    )
+
+    # [B3a] Short unclosed PEM private key (including Proc-Type / DEK-Info headers) never leaks body.
+    pem_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    pem_end = "-----END " + "RSA PRIVATE KEY-----"
+    unclosed_short = (
+        f"{pem_hdr}\n"
+        "Proc-Type: 4,ENCRYPTED\n"
+        "DEK-Info: AES-128-CBC,0123456789ABCDEF\n\n"
+        "MIIEowIBAAKCAQEAleakedBase64BodyLine1\n"
+        "MIIEowIBAAKCAQEAleakedBase64BodyLine2"
+    )
+    preview_short = format_thinking_preview(unclosed_short, sanitizer=sanitizer)
+    assert "MIIEowIBAAKCAQEAleakedBase64BodyLine1" not in preview_short
+    assert "MIIEowIBAAKCAQEAleakedBase64BodyLine2" not in preview_short
+    assert "DEK-Info" not in preview_short
+    assert "[REDACTED_PRIVATE_KEY]" in preview_short
+
+    await board.handle_event(TextDeltaEvent(session_id="s1", delta=unclosed_short, is_thinking=True))
+    card_pem_short, _ = board.render_card()
+    assert "MIIEowIBAAKCAQEAleakedBase64BodyLine1" not in card_pem_short
+    assert "MIIEowIBAAKCAQEAleakedBase64BodyLine2" not in card_pem_short
+
+    # [B3b] Cross-chunk streaming unclosed PEM (> 1200 chars) followed by split END + normal thinking.
+    await board.handle_event(TextDeltaEvent(session_id="s1", delta="reset", is_thinking=False))
+    await board.handle_event(
+        TextDeltaEvent(session_id="s1", delta=f"排查密钥中：\n{pem_hdr}\n", is_thinking=True)
+    )
+    for idx in range(25):
+        body_chunk = f"MIIEowIBAAKCAQEAStreamSecretChunk{idx:02d}" + ("A" * 28) + "\n"
+        await board.handle_event(TextDeltaEvent(session_id="s1", delta=body_chunk, is_thinking=True))
+        mid_card, _ = board.render_card()
+        assert f"StreamSecretChunk{idx:02d}" not in mid_card
+        assert "MIIEowIBAAKCAQEA" not in mid_card
+
+    # Split END marker across two chunks, then normal thinking resumes cleanly.
+    await board.handle_event(
+        TextDeltaEvent(session_id="s1", delta=pem_end[:12], is_thinking=True)
+    )
+    await board.handle_event(
+        TextDeltaEvent(
+            session_id="s1",
+            delta=pem_end[12:] + "\n正常思考继续：校验服务健康状态",
+            is_thinking=True,
+        )
+    )
+    recovered_card, _ = board.render_card()
+    assert "MIIEowIBAAKCAQEA" not in recovered_card
+    assert "→ 💭 思考中：正常思考继续：校验服务健康状态" in recovered_card
+    await board.close()
+
+
+@pytest.mark.asyncio
+async def test_nb2_nb3_direct_event_flush_respects_board_interval_and_restart_no_ticker_leak() -> None:
+    clock = _Clock(50.0)
+    tg = _FakeBoardTelegram()
+    board = ProgressBoard(
+        tg,
+        chat_id=92,
+        task_id=92,
+        engine_name="Codex",
+        min_edit_interval=2.0,
+        clock=clock,
+        sleeper=clock.sleep,
+        heartbeat_interval=5.0,
+    )
+    await board.start("初始状态")
+    first_ticker = board._ticker_task
+    assert first_ticker is not None and not first_ticker.done()
+
+    # [NB3] Repeated start() cancels previous ticker cleanly without leaking tasks.
+    await board.start("重复启动")
+    assert first_ticker.done()
+    assert board._ticker_task is not None and board._ticker_task is not first_ticker
+
+    # [NB2] Direct flush(priority="event") inside min_edit_interval MUST defer instead of bypassing.
+    clock.now = 50.5
+    board._status_line = "直接 flush 测试"
+    flushed_early = await board.flush(priority="event")
+    assert flushed_early is False
+    assert len(tg.edits) == 0
+    assert board._flush_task is not None
+
+    # Allow scheduled delayed flush to fire at 52.0s.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert len(tg.edits) == 1
+    assert clock.sleeps == [1.5]
+    assert clock.now == pytest.approx(52.0)
+
+    await board.close()
+    assert board._ticker_task is None
+    assert board._flush_task is None
+
+
 

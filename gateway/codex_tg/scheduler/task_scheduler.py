@@ -8,14 +8,11 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ..credentials import Credentials
 from ..engine.protocol import (
     AttachmentRef,
-    CompactResult,
-    EngineId,
     GoalSpec,
     SteerOutcome,
     SteerRequest,
@@ -24,96 +21,24 @@ from ..engine.protocol import (
 from ..engine.registry import EngineRegistry
 from ..operations import DeliveryService
 from ..storage import ChatSettingsRecord, UnifiedStorage, WorkspaceRecord
+from ..ui.edit_gate import ChatEditGateRegistry
 from ..ui.formatters import Sanitizer, humanize_error
-from ..ui.progress_board import ProgressBoard
 from ..workspace.manager import WorkspaceManager
-from ._runner import attachments_to_raw, execute_scheduled_task, thread_kwargs
+from ._runner import (
+    attachments_to_raw,
+    run_workspace_worker,
+    thread_kwargs,
+)
+from ._types import (
+    CompactDispatchResult,
+    FallbackApplyResult,
+    RunningTask,
+    SteerDispatchResult,
+    SteerFallbackEntry,
+    SubmitResult,
+)
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(slots=True)
-class RunningTask:
-    """In-flight task execution state tracked per workspace."""
-
-    task_id: int
-    workspace_key: str
-    chat_id: int
-    topic_id: int | None
-    engine_id: EngineId
-    session_id: str
-    cwd: str
-    kind: str
-    prompt: str
-    model: str | None
-    effort: str | None
-    attachments: tuple[AttachmentRef, ...]
-    board: ProgressBoard
-    started_at: float
-    goal_spec: GoalSpec | None = None
-    turn_id: str | None = None
-    stop_requested: bool = False
-    done_event: asyncio.Event = field(default_factory=asyncio.Event)
-
-
-@dataclass(frozen=True, slots=True)
-class SteerFallbackEntry:
-    """Short-lived pending steer instruction offered for queue or interrupt-and-rerun."""
-
-    token: str
-    workspace_key: str
-    chat_id: int
-    topic_id: int | None
-    user_id: int
-    instruction: str
-    attachments: tuple[AttachmentRef, ...]
-    created_at: float
-    expires_at: float
-
-
-@dataclass(frozen=True, slots=True)
-class SteerDispatchResult:
-    """Result returned by :meth:`TaskScheduler.steer`."""
-
-    outcome: SteerOutcome
-    detail: str
-    workspace_key: str
-    session_id: str | None = None
-    turn_id: str | None = None
-    fallback_token: str | None = None
-    can_queue: bool = False
-    can_interrupt_and_rerun: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class SubmitResult:
-    """Structured enqueue confirmation for tasks and goals."""
-
-    task_id: int
-    queue_position: int
-    thread_task_number: int
-    workspace_key: str
-    queued_behind_active: bool
-
-
-@dataclass(frozen=True, slots=True)
-class CompactDispatchResult:
-    """Result returned by :meth:`TaskScheduler.request_compact`."""
-
-    deferred: bool
-    result: CompactResult | None
-    detail: str
-
-
-@dataclass(frozen=True, slots=True)
-class FallbackApplyResult:
-    """Result returned by :meth:`TaskScheduler.apply_steer_fallback`."""
-
-    applied: bool
-    action: Literal["queue", "rerun"]
-    detail: str
-    task_id: int | None = None
-    queue_position: int | None = None
 
 
 class TaskScheduler:
@@ -131,9 +56,12 @@ class TaskScheduler:
         credentials: Credentials | None = None,
         prompt_provider: Callable[..., tuple[str | None, str]] | None = None,
         stop_event: asyncio.Event | None = None,
-        board_min_edit_interval: float = 1.5,
+        board_min_edit_interval: float = 2.0,
+        board_heartbeat_interval: float = 5.0,
         board_clock: Callable[[], float] | None = None,
         board_sleeper: Callable[[float], Awaitable[None]] | None = None,
+        board_heartbeat_sleeper: Callable[[float], Awaitable[None]] | None = None,
+        edit_gate_registry: ChatEditGateRegistry | None = None,
         fallback_ttl_seconds: float = 600.0,
         worker_idle_timeout: float = 5.0,
         max_detail_history: int = 64,
@@ -148,8 +76,15 @@ class TaskScheduler:
         self._prompt_provider = prompt_provider
         self.stop_event = stop_event if stop_event is not None else asyncio.Event()
         self._board_min_edit_interval = board_min_edit_interval
+        self._board_heartbeat_interval = max(0.0, float(board_heartbeat_interval))
         self._board_clock = board_clock
         self._board_sleeper = board_sleeper
+        self._board_heartbeat_sleeper = board_heartbeat_sleeper
+        self.edit_gate_registry: ChatEditGateRegistry = (
+            edit_gate_registry
+            if edit_gate_registry is not None
+            else ChatEditGateRegistry(clock=board_clock)
+        )
         self._fallback_ttl_seconds = max(30.0, float(fallback_ttl_seconds))
         self._worker_idle_timeout = max(0.05, float(worker_idle_timeout))
         self._max_detail_history = max(8, int(max_detail_history))
@@ -558,65 +493,12 @@ class TaskScheduler:
                 )
 
     async def _workspace_worker(self, workspace_key: str) -> None:
-        event = self._worker_events.setdefault(workspace_key, asyncio.Event())
-        try:
-            while not self.stop_event.is_set():
-                if self.delivery_service is not None and self.delivery_service.updating():
-                    with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
-                        await asyncio.wait_for(self.stop_event.wait(), 1.0)
-                    continue
-
-                task = await self.storage.tasks.aclaim_next(workspace_key=workspace_key)
-                if task is None:
-                    event.clear()
-                    if await self.storage.tasks.aqueue_count(workspace_key=workspace_key) > 0:
-                        continue
-                    try:
-                        await asyncio.wait_for(event.wait(), timeout=self._worker_idle_timeout)
-                    except (asyncio.TimeoutError, TimeoutError):
-                        if (
-                            not self.is_workspace_inflight(workspace_key)
-                            and workspace_key not in self._pending_compacts
-                            and await self.storage.tasks.aqueue_count(workspace_key=workspace_key) == 0
-                        ):
-                            return
-                    continue
-
-                tid = int(task["id"])
-                ws_engine = str(task.get("engine") or "")
-                if not ws_engine:
-                    ws_rec = self.workspace_manager.get_workspace(workspace_key)
-                    ws_engine = ws_rec.engine if ws_rec is not None else ""
-                self._inflight_tasks[workspace_key] = (tid, ws_engine)
-                try:
-                    await execute_scheduled_task(
-                        scheduler=self,
-                        running_task_cls=RunningTask,
-                        workspace_key=workspace_key,
-                        task=task,
-                        goal_spec=self._goal_specs.pop(tid, None),
-                        send_text=self._send_text,
-                        record_usage=self._record_usage,
-                        record_detail=self._record_detail,
-                    )
-                finally:
-                    self._inflight_tasks.pop(workspace_key, None)
-                if workspace_key in self._pending_compacts:
-                    self._pending_compacts.discard(workspace_key)
-                    raw_topic = task.get("topic_id")
-                    topic_id = int(raw_topic) if raw_topic is not None else None
-                    await self._run_deferred_compact(workspace_key, int(task["chat_id"]), topic_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.error(
-                "Workspace worker crashed for %s: %s",
-                workspace_key,
-                self.sanitizer.sanitize(str(exc) or type(exc).__name__),
-            )
-        finally:
-            if self._workers.get(workspace_key) is asyncio.current_task():
-                self._workers.pop(workspace_key, None)
+        await run_workspace_worker(
+            self,
+            workspace_key=workspace_key,
+            running_task_cls=RunningTask,
+            logger=logger,
+        )
 
 
 __all__ = [

@@ -30,6 +30,19 @@ _PEM_BLOCK_RE = re.compile(
 _PEM_HEADER_RE = re.compile(
     r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
 )
+_PEM_END_RE = re.compile(
+    r"-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
+)
+_PEM_UNCLOSED_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[ \t]*"
+    r"(?:\r?\n(?:"
+    r"[ \t]*(?:Proc-Type|DEK-Info):[^\r\n]*"
+    r"|[ \t]*[A-Za-z0-9+/=]{16,}[ \t]*(?=\r?\n|\Z)"
+    r"|[ \t]*[A-Za-z0-9+/]+={1,2}[ \t]*(?=\r?\n|\Z)"
+    r"|[ \t]*(?=\r?\n|\Z)"
+    r"))*"
+    r"(?:\r?\n[ \t]*[A-Za-z0-9+/=]+[ \t]*\Z)?"
+)
 _AUTH_HEADER_RE = re.compile(
     r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s'\",;)}\]]+"
 )
@@ -49,9 +62,9 @@ _GITHUB_AWS_KEY_RE = re.compile(
 _SENSITIVE_PATH_RE = re.compile(
     r"(?:"
     r"/etc/codex-tg\.env\b"
-    r"|(?:[A-Za-z]:)?(?:[/\\][^\s'\"`<>|(){}\[\],;]+)*[/\\]?"
+    r"|(?:[A-Za-z]:)?(?:[/\\][^\s'\"`<>|(){}\[\],;/\\]+)*[/\\]?"
     r"(?:credentials\.json|inbox\.key|backup\.key|delivery-context\.json)\b"
-    r"|(?:[A-Za-z]:)?(?:[/\\][^\s'\"`<>|(){}\[\],;]+)*[/\\]?[^\s'\"`<>|(){}\[\],;/\\]+\.pem\b"
+    r"|(?:[A-Za-z]:)?(?:[/\\][^\s'\"`<>|(){}\[\],;/\\]+)*[/\\]?[^\s'\"`<>|(){}\[\],;/\\]+\.pem\b"
     r"|(?:/root|/home/[^/\s'\"`]+|~)/\.ssh(?:/[^\s'\"`<>|(){}\[\],;]*)?"
     r")"
 )
@@ -175,7 +188,9 @@ class Sanitizer:
                 result = result.replace(secret, "[REDACTED]")
 
         result = _PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", result)
+        result = _PEM_UNCLOSED_RE.sub("[REDACTED_PRIVATE_KEY]", result)
         result = _PEM_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", result)
+        result = _PEM_END_RE.sub("[REDACTED_PRIVATE_KEY]", result)
         result = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", result)
         result = _BEARER_BASIC_RE.sub(r"\1[REDACTED]", result)
         result = _BOT_TOKEN_RE.sub("[REDACTED_BOT_TOKEN]", result)

@@ -79,7 +79,7 @@ class Config:
             upload_dir=Path(os.getenv("CODEX_TG_UPLOAD_DIR", "/opt/codex-tg/data/uploads")),
             log_dir=Path(os.getenv("CODEX_TG_LOG_DIR", "/opt/codex-tg/logs")),
             health_port=int(os.getenv("CODEX_TG_HEALTH_PORT", "17654")),
-            version=version_from_release_file(os.getenv("CODEX_TG_VERSION", "3.1.1")),
+            version=version_from_release_file(os.getenv("CODEX_TG_VERSION", "3.1.2")),
             max_upload_bytes=int(os.getenv("CODEX_TG_MAX_UPLOAD_BYTES", str(20 * 1024 * 1024))),
             upload_retention_days=max(1, int(os.getenv("CODEX_TG_UPLOAD_RETENTION_DAYS", "7"))),
             claude_model=os.getenv("CLAUDE_CODE_MODEL", "").strip() or DEFAULT_CLAUDE_MODEL,

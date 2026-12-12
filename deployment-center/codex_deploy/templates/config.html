@@ -51,7 +51,7 @@
     <section class="config-page-head" aria-label="配置模板概览">
       <div class="config-head-copy">
         <h1>权威配置模板</h1>
-        <p>每次保存或回滚均按 v3.1 规范校验并原子签发 Ed25519 快照；新 VPS 自动应用，已有 VPS 在 Telegram 执行 <code class="mono">/syncconfig</code> 三方安全合并。</p>
+        <p>保存或回滚时会校验模板并签发 Ed25519 快照。新安装使用当前模板，已有 VPS 可在 Telegram 执行 <code class="mono">/syncconfig</code> 合并更新。</p>
       </div>
       <div class="config-head-badges">
         <span id="manifest-version" class="pill pill-accent mono">Manifest v0</span>
@@ -111,7 +111,7 @@
           <div class="toolbar-row toolbar-edit-row">
             <div class="toolbar-btn-group">
               <button id="format-codex" class="button-ghost" type="button">格式化</button>
-              <button id="reset-default-codex" class="button-ghost" type="button">恢复 v3.1 官方默认</button>
+              <button id="reset-default-codex" class="button-ghost" type="button">载入默认模板</button>
               <button id="validate-codex" class="button-ghost" type="button">校验</button>
             </div>
             <div class="toolbar-publish-group">
@@ -186,7 +186,7 @@
           <div class="toolbar-row toolbar-edit-row">
             <div class="toolbar-btn-group">
               <button id="format-claude" class="button-ghost" type="button">格式化</button>
-              <button id="reset-default-claude" class="button-ghost" type="button">恢复 v3.1 官方默认</button>
+              <button id="reset-default-claude" class="button-ghost" type="button">载入默认模板</button>
               <button id="validate-claude" class="button-ghost" type="button">校验</button>
             </div>
             <div class="toolbar-publish-group">
@@ -233,7 +233,7 @@
       <strong>同步与生效方式</strong>
       <span>新部署：安装脚本自动应用当前签名配置模板。</span>
       <span>已有 VPS：在 Telegram 中执行 <code class="mono">/syncconfig</code> 触发三方安全合并与冲突处理。</span>
-      <span>归档留存：历史旧版模板仅供载入或差异对比，通过 v3.1 校验后方可签发。</span>
+      <span>归档模板可载入或对比差异。重新签发前需要通过当前配置校验。</span>
     </section>
   </main>
 

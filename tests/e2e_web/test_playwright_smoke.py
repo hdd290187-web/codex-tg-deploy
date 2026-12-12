@@ -1,4 +1,4 @@
-"""Real Chromium headless E2E test for Codex TG Deployment Center v3.1 UI & interactions."""
+"""Real Chromium headless E2E test for Codex TG Deployment Center UI and interactions."""
 from __future__ import annotations
 
 import hashlib
@@ -219,11 +219,12 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
 
     releases_dir = tmp_path / "releases"
     releases_dir.mkdir(parents=True, exist_ok=True)
+    version = (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="ascii").strip()
     latest_bytes = json.dumps(
-        {"version": "3.1.0", "archive": "codex-tg-3.1.0.tar.gz", "sha256": "c" * 64}
+        {"version": version, "archive": f"codex-tg-{version}.tar.gz", "sha256": "c" * 64}
     ).encode("utf-8")
     (releases_dir / "latest.json").write_bytes(latest_bytes)
-    (releases_dir / "codex-tg-3.1.0.json").write_bytes(latest_bytes)
+    (releases_dir / f"codex-tg-{version}.json").write_bytes(latest_bytes)
 
     installer = tmp_path / "install.sh"
     installer.write_text(
@@ -486,6 +487,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             attach_listeners(tab1)
             tab1.goto(f"{live_center.base_url}/", wait_until="networkidle")
             sync_api.expect(tab1.locator("#login-form")).to_be_visible()
+            sync_api.expect(tab1.locator(".auth-brand-meta p")).to_have_text("运维控制台 · 管理员登录")
             sync_api.expect(tab1.locator("#login-error")).to_be_hidden()
             assert tab1.locator("#login-error").bounding_box() is None
 
@@ -583,7 +585,9 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             attach_listeners(tab2)
             tab2.goto(f"{live_center.base_url}/config", wait_until="networkidle")
             sync_api.expect(tab2.locator("#codex")).to_be_visible()
-            sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验通过", timeout=5000)
+            sync_api.expect(tab2.locator("#codex-valid")).to_have_text("校验通过", timeout=5000)
+            for engine in ("codex", "claude"):
+                sync_api.expect(tab2.locator(f"#reset-default-{engine}")).to_have_text("载入默认模板")
             sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
             sync_api.expect(tab2.locator("#codex-gutter")).to_contain_text("1")
             assert tab2.locator("#codex-highlight .tok-key, #codex-highlight .tok-section").count() > 0
@@ -642,6 +646,8 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
 
             # Reset to official default, reset cursor and open a 1-line diff vs v1.
             tab2.click("#reset-default-codex")
+            sync_api.expect(tab2.locator("#config-error-text")).to_contain_text("已载入默认模板")
+            sync_api.expect(tab2.locator("#codex-version")).to_have_text("v1")
             sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_visible(timeout=5000)
             sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
             assert 'model = "gpt-6.3-astra"' in tab2.input_value("#codex")

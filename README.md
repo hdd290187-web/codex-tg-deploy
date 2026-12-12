@@ -4,9 +4,10 @@
 
 ### 给朋友部署
 
-1. 在部署中心绑定朋友自己的 Telegram Bot 和用户 ID，留空可选的中转站凭据，生成一次性安装命令。通过私密渠道发给机主，每台机器单独生成。
-2. 机主在自己的 Linux VPS 上检查并执行命令。安装后在 Bot 私聊的 `/settings` 中填写自己的中转站地址与 Key。Gateway 从本机配置向 Codex 注入 `CODEX_TG_API_KEY`，无需创建 `auth.json`。公共模板不含私人 Key。
-3. 发送 `/status` 和 `/diagnose` 核对服务状态。之后运行、会话和文件都在这台 VPS 上。用 `/update check` 查看已签名的新版本，确认后按需更新。用 `/syncconfig` 单独同步公共模板。
+1. 在部署中心验证朋友的专用 Telegram Bot。验证会移除该 Bot 已有的 webhook。让朋友用自己的账号私聊 Bot，发送页面给出的完整 `/start <验证码>`，确认页面显示绑定成功。
+2. 将中转站地址和 Key 一起留空，为每台机器单独生成一次性安装命令，私下发给机主。命令默认 10 分钟内有效，领取凭据后失效。机主在自己的 Linux VPS 上检查并执行命令。
+3. 安装后由机主在 Bot 私聊的 `/settings` 中填写自己的中转站地址与 Key。保存时会发起模型测试，可能产生费用。Gateway 在本机向 Codex 注入 `CODEX_TG_API_KEY`，无需创建 `auth.json`。公共模板不含私人 Key。
+4. 发送 `/status` 和 `/diagnose` 核对服务状态。之后运行、会话和文件都在这台 VPS 上。用 `/update check` 查看已签名的新版本，确认后按需更新。用 `/syncconfig` 单独同步公共模板。
 
 **权限提醒** 默认配置允许引擎在服务账户权限下直接操作系统，安装脚本以 root 运行。只在机主知情并同意的专用 VPS 上部署，保护好 Bot Token 和绑定的 Telegram 账户。
 
@@ -42,8 +43,8 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 ┌────────────────────────────────────────────────────────────────────────────┐
 │ 运行面：目标海外 Linux VPS（完全独立自治运行）                                │
 │                                                                            │
-│  installer/install.sh (验签 latest.json & components.json)                 │
-│   ├─ 解压 ~100-250 KB Gateway 源码包 → 创建隔离 .venv                       │
+│  installer/install.sh (验签 codex-tg-<版本>.json 与 components.json)       │
+│   ├─ 校验并解压 Gateway 源码包 → 创建隔离 .venv                            │
 │   ├─ 直连官方 PyPI 校验 SHA-256 安装 openai-codex + openai-codex-cli-bin    │
 │   └─ 直连官方 Anthropic GCS 校验 SHA-256 安装 Claude Code 原生二进制         │
 │                                                                            │

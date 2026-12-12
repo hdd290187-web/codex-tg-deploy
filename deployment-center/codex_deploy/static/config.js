@@ -341,7 +341,7 @@
     const list = byId(`${engine}-valid-errors`);
     if (valid) {
       badge.className = "pill pill-success valid-state";
-      badge.textContent = "v3.1 校验通过";
+      badge.textContent = "校验通过";
       list.replaceChildren();
       list.classList.add("hidden");
     } else {
@@ -617,7 +617,7 @@
   /* History select with optgroups & legacy archive */
   function formatOptionLabel(item, isCurrent) {
     if (Number(item.version) === 0) {
-      return `v0 · ${item.note || "v3.1 权威默认模板"}${isCurrent ? "（当前）" : ""}`;
+      return `v0 · ${item.note || "当前默认模板"}${isCurrent ? "（当前）" : ""}`;
     }
     const ts = formatTime(item.created_at);
     const parts = [`v${item.version}`];
@@ -649,7 +649,7 @@
     if (!hasV0) {
       const defaultOpt = document.createElement("option");
       defaultOpt.value = "0";
-      defaultOpt.textContent = "v0 · v3.1 权威默认模板";
+      defaultOpt.textContent = "v0 · 当前默认模板";
       historyGroup.append(defaultOpt);
     }
     select.append(historyGroup);
@@ -697,7 +697,7 @@
     }
     if (val.startsWith("legacy:")) {
       btn.disabled = true;
-      hint.textContent = "归档旧模板仅供载入编辑或对比 Diff，请按 v3.1 规则校验通过后保存发布。";
+      hint.textContent = "归档模板可载入编辑或对比差异。校验通过后即可保存发布。";
       hint.classList.remove("hidden");
       return;
     }
@@ -731,7 +731,7 @@
       ...item,
       isLegacy: false,
       label: item.version === 0
-        ? "v0 · v3.1 权威默认模板"
+        ? "v0 · 当前默认模板"
         : `v${item.version}${item.note ? ` · ${item.note}` : ""}`,
     };
   }
@@ -837,7 +837,6 @@
     setToast(`已格式化 ${engine === "codex" ? "Codex config.toml" : "Claude settings.json"}。`, "info");
   }
 
-  /* Load official v3.1 default template */
   async function resetToOfficialDefault(engine) {
     hideRollbackConfirm(engine);
     try {
@@ -852,9 +851,9 @@
       renderEditorSurface(engine);
       renderDiff(engine);
       await validateNow(engine);
-      setToast("已载入 v3.1 官方默认模板，核对差异后点击「保存并签名发布」生效。", "info");
+      setToast("已载入默认模板。核对差异后点击「保存并签名发布」生效。", "info");
     } catch (exc) {
-      setToast(exc.message || "获取 v3.1 官方默认模板失败", "error");
+      setToast(exc.message || "获取默认模板失败", "error");
     }
   }
 
@@ -868,7 +867,7 @@
     try {
       const report = await validateNow(engine);
       if (!report.valid) {
-        setToast(`${engine} 配置未通过 v3.1 校验，未保存：${(report.errors || []).join("；")}`, "error");
+        setToast(`${engine} 配置未通过校验，未保存。${(report.errors || []).join("。")}`, "error");
         return;
       }
       const noteInput = byId(`${engine}-note`);
@@ -1001,7 +1000,7 @@
     byId(`validate-${engine}`).addEventListener("click", async () => {
       const report = await validateNow(engine);
       if (report.valid) {
-        setToast(`✓ ${engine} 配置符合 v3.1 规范。`, "success");
+        setToast(`✓ ${engine} 配置校验通过。`, "success");
       } else {
         setToast(`校验未通过：${(report.errors || []).join("；")}`, "error");
       }

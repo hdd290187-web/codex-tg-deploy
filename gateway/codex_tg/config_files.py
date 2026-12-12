@@ -138,7 +138,11 @@ def redact_config(value: Any) -> Any:
         result: dict[Any, Any] = {}
         for key, child in value.items():
             lower = re.sub(r"[^a-z]", "", str(key).lower())
-            if lower == "envkey" or (lower == "requiresopenaiauth" and isinstance(child, bool)):
+            if (
+                lower == "envkey"
+                or (key in {"requires_openai_auth", "api_key_model_discovery"} and isinstance(child, bool))
+                or (key == "model_auto_compact_token_limit" and type(child) is int)
+            ):
                 result[key] = redact_config(child)
                 continue
             sensitive = (

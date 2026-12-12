@@ -11,6 +11,7 @@ from typing import Any
 from ..engine.protocol import (
     AgentEvent,
     CompactEvent,
+    CompactOutcome,
     ErrorEvent,
     ErrorSeverity,
     GoalStateEvent,
@@ -141,7 +142,12 @@ class ProgressBoard:
 
     @property
     def usage(self) -> TokenUsage | None:
-        return self._usage or self._cumulative_usage
+        return self._usage
+
+    @property
+    def cumulative_usage(self) -> TokenUsage | None:
+        """Session totals can include earlier turns and cannot measure available context."""
+        return self._cumulative_usage
 
     @property
     def edit_gate(self) -> ChatEditGate:
@@ -290,7 +296,7 @@ class ProgressBoard:
                 )
         elif isinstance(event, CompactEvent):
             self._compact_note = event.detail or f"上下文压缩：{event.outcome.value}"
-            if event.usage is not None:
+            if event.usage is not None or event.outcome == CompactOutcome.COMPACTED:
                 self._usage = event.usage
         elif isinstance(event, ErrorEvent):
             friendly = humanize_error(event.message, self._sanitizer)
@@ -301,8 +307,11 @@ class ProgressBoard:
                     alert_key, f"❗ 任务 #{self.display_number} 出现异常：{friendly}"
                 )
         elif isinstance(event, TurnCompletedEvent):
-            if event.result.usage is not None:
-                self._usage = event.result.usage
+            current = event.result.context_usage
+            if current is None and event.result.engine_id == "codex":
+                current = event.result.usage
+            if current is not None:
+                self._usage = current
             return
 
         await self.request_render()

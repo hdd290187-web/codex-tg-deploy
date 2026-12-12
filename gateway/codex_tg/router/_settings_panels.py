@@ -8,6 +8,7 @@ from typing import Any
 
 from ..config_defaults import is_valid_model_name
 from ..credentials import validate_url
+from ..models import ProviderModel
 from ..pre_instructions import MAX_BYTES, PromptValidationError
 from ..storage import WorkspaceRecord
 from ..telegram import TelegramError, clean_filename
@@ -83,7 +84,7 @@ def render_model_panel(
     notice: str = "",
 ) -> tuple[str, list[list[dict[str, str]]]]:
     engine = ctx.registry.require(ws.engine)
-    items: list[tuple[str, str]] = list(entry.get("models") or [])
+    items: list[ProviderModel] = entry["models"]
     total_pages = max(1, (len(items) + MODEL_PAGE_SIZE - 1) // MODEL_PAGE_SIZE)
     safe_page = max(0, min(int(page), total_pages - 1))
     start = safe_page * MODEL_PAGE_SIZE
@@ -96,15 +97,19 @@ def render_model_panel(
         lines.append("当前中转站模型列表为空，可点击「自定义模型」手动输入。")
     else:
         lines.append(f"共 {len(items)} 个可用模型 · 第 {safe_page + 1}/{total_pages} 页")
+        lines.append("中转站目录声明（未实测）")
+        for item in slice_items:
+            mark = "✓ " if item.model == ws.model else ""
+            lines.append(f"{mark}{item.model}\n{item.capabilities.summary()}")
     if notice:
         lines.append(notice)
 
     model_buttons = [
         {
-            "text": f"{'✓ ' if model_id == ws.model else ''}{label}"[:32],
+            "text": f"{'✓ ' if item.model == ws.model else ''}{item.display_name}"[:32],
             "callback_data": f"mdl:{token}:sel:{start + offset}",
         }
-        for offset, (model_id, label) in enumerate(slice_items)
+        for offset, item in enumerate(slice_items)
     ]
     keyboard = button_rows(model_buttons, 2)
     nav_row: list[dict[str, str]] = []

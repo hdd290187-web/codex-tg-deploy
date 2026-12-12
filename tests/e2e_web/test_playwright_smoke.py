@@ -300,7 +300,10 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
             "latency_ms": 42,
             "count": len(models),
             "models": models,
-            "items": [{"id": m, "display_name": m} for m in models],
+            "items": [
+                {"id": m, "display_name": m, "capability_summary": "上下文 872,000 · 识图 支持 · 生图 未知 · 工具 不支持"}
+                for m in models
+            ],
             "endpoint": f"{req.base_url.rstrip('/')}/models",
         }
 
@@ -526,7 +529,8 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             assert tab1.locator("#toggle-legacy-migrate").get_attribute("aria-expanded") == "false"
             sync_api.expect(tab1.locator("#panel-legacy-migrate")).to_be_hidden()
 
-            sync_api.expect(tab1.locator("#step-2-summary")).to_contain_text("gpt-6.2-sol")
+            sync_api.expect(tab1.locator("#step-2-summary")).to_contain_text("gpt-6.3-astra")
+            assert tab1.input_value("#effort") == "xhigh"
             sync_api.expect(tab1.locator("#step-3-summary")).to_contain_text("sonnet")
             sync_api.expect(tab1.locator("#generate")).to_be_disabled()
             sync_api.expect(tab1.locator("#generate-hint")).to_contain_text("请先完成步骤 1")
@@ -607,7 +611,9 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验失败", timeout=5000)
             sync_api.expect(tab2.locator("#codex-valid-errors")).to_contain_text("supports_websockets")
 
-            updated_codex = original_codex.replace('model = "gpt-6.2-sol"', 'model = "gpt-6.2-sol-e2e"')
+            assert 'review_model = "gpt-6.2-sol"' in original_codex
+            assert "model_context_window = 872000" in original_codex
+            updated_codex = original_codex.replace('model = "gpt-6.3-astra"', 'model = "gpt-6.3-astra-e2e"')
             tab2.fill("#codex", updated_codex)
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验通过", timeout=5000)
 
@@ -634,11 +640,11 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             history_labels = tab2.locator("#codex-history option").all_text_contents()
             assert any("调整默认模型为 e2e" in lbl for lbl in history_labels), history_labels
 
-            # Reset to official v3.1 default -> restores gpt-6.2-sol, resets cursor to 行 1, 列 1 & opens 1-line diff vs v1.
+            # Reset to official default, reset cursor and open a 1-line diff vs v1.
             tab2.click("#reset-default-codex")
             sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_visible(timeout=5000)
             sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
-            assert 'model = "gpt-6.2-sol"' in tab2.input_value("#codex")
+            assert 'model = "gpt-6.3-astra"' in tab2.input_value("#codex")
             assert tab2.locator("#codex-diff .diff-del").count() == 1
             assert tab2.locator("#codex-diff .diff-add").count() == 1
 
@@ -651,7 +657,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab2.locator("#codex-version")).to_contain_text("v2", timeout=5000)
             sync_api.expect(tab2.locator("#codex-history")).to_have_value("2")
             sync_api.expect(tab2.locator("#rollback-codex")).to_be_disabled()
-            assert 'model = "gpt-6.2-sol"' in tab2.input_value("#codex")
+            assert 'model = "gpt-6.3-astra"' in tab2.input_value("#codex")
 
             # Switch to Claude Code tab -> verify cursor at 行 1, 列 1, Gateway CLI managed flags callout, edit & save.
             tab2.click("#tab-claude")
@@ -688,11 +694,17 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#codex-probe-result")).to_be_visible(timeout=5000)
             sync_api.expect(tab1.locator("#codex-probe-result")).to_contain_text("42 ms")
             sync_api.expect(tab1.locator("#codex-probe-result")).to_contain_text("2 个模型")
+            sync_api.expect(tab1.locator("#codex-capabilities")).to_contain_text("能力未知")
             codex_select_opts = tab1.locator("#codex-model-select option").all_text_contents()
             assert any("gpt-6.2-relay-pro" in o for o in codex_select_opts), codex_select_opts
             assert any("gpt-6.2-astra" in o for o in codex_select_opts), codex_select_opts
             tab1.select_option("#codex-model-select", "gpt-6.2-relay-pro")
             assert tab1.input_value("#model") == "gpt-6.2-relay-pro"
+            sync_api.expect(tab1.locator("#codex-capabilities")).to_contain_text("上下文 872,000")
+            tab1.fill("#base-url", "https://another.example.invalid/v1")
+            sync_api.expect(tab1.locator("#codex-capabilities")).to_be_hidden()
+            assert "gpt-6.2-relay-pro" not in tab1.locator("#codex-model-select").inner_text()
+            tab1.fill("#base-url", "https://relay.example.invalid/v1")
             tab1.select_option("#effort", "max")
 
             # Expand Step 3: verify Chinese labels & Claude probe.
@@ -704,6 +716,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             tab1.fill("#claude-api-key", "sk-e2e-claude-12345")
             tab1.click("#claude-test-models")
             sync_api.expect(tab1.locator("#claude-probe-result")).to_contain_text("42 ms", timeout=5000)
+            sync_api.expect(tab1.locator("#claude-capabilities")).to_contain_text("工具 不支持")
             tab1.select_option("#claude-effort", "max")
 
             # Expand Step 4: upload oversized/invalid file -> local inline error inside Step 4 (not bottom #form-error)!

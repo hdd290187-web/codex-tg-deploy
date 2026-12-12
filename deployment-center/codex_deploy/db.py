@@ -30,6 +30,8 @@ _LEGACY_CODEX_DEFAULT_HASHES: Final[frozenset[str]] = frozenset(
     {_LEGACY_V300_CODEX_CANON_SHA256, _LEGACY_V301_CODEX_CANON_SHA256}
 )
 _MANIFEST_VERSION_META_KEY: Final[str] = "config_manifest_version"
+# Exact v3.1.3 rendered text, including comments; preserve edited templates.
+_V313_CODEX_TEXT_SHA256: Final[str] = "1ee07ae7b35327304bc5cf2e07e9dc12233fa13bf6ec22e16b1743b06f07ff36"
 
 CORE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -230,6 +232,7 @@ class Database:
                         "004_v310_defaults_and_manifest_counter",
                         self._migration_004_v310_defaults_and_manifest_counter,
                     ),
+                    (5, "005_codex_astra_defaults", self._migration_005_codex_astra_defaults),
                 )
                 applied_rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
                 applied = {int(row["version"]) for row in applied_rows}
@@ -366,7 +369,7 @@ class Database:
                 upgraded_content,
                 upgraded_sha,
                 int(time.time()),
-                "v3.1.0 权威默认模板（默认走 HTTP SSE，默认 gpt-6.2-sol，窗口由 Runtime 自适应）",
+                "Codex 默认模板（HTTP SSE）",
             ),
         )
 
@@ -428,7 +431,7 @@ class Database:
                         codex_v31,
                         codex_sha,
                         now,
-                        "v3.1.0 权威默认模板（默认 gpt-6.2-sol，窗口由 Runtime 自适应）",
+                        "Codex 默认模板（HTTP SSE）",
                     ),
                 )
                 upgraded_any = True
@@ -474,6 +477,29 @@ class Database:
             """INSERT INTO center_meta(key, value, updated_at) VALUES(?, ?, ?)
                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
             (_MANIFEST_VERSION_META_KEY, str(manifest_version), now),
+        )
+
+    @staticmethod
+    def _migration_005_codex_astra_defaults(conn: sqlite3.Connection) -> None:
+        row = conn.execute(
+            "SELECT version, content FROM config_templates WHERE engine='codex' ORDER BY version DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return  # Virtual v0 is always rendered from the current defaults.
+        previous = str(row["content"]).replace("\r\n", "\n")
+        if hashlib.sha256(previous.encode()).hexdigest() != _V313_CODEX_TEXT_SHA256:
+            return
+        content = str(_import_config_defaults().render_codex_config())
+        now = int(time.time())
+        conn.execute(
+            """INSERT INTO config_templates(engine, version, content, sha256, created_at, schema_era, note)
+               VALUES('codex', ?, ?, ?, ?, 'v3.1', ?)""",
+            (int(row["version"]) + 1, content, hashlib.sha256(content.encode()).hexdigest(), now,
+             "Codex 默认模板（Astra / 872K）"),
+        )
+        conn.execute(
+            "UPDATE center_meta SET value=CAST(value AS INTEGER)+1, updated_at=? WHERE key=?",
+            (now, _MANIFEST_VERSION_META_KEY),
         )
 
     def schema_version(self) -> int:

@@ -365,7 +365,7 @@ def test_health_endpoint_and_frontend_clean_of_legacy_features(center_client: Te
     body = health.json()
     assert body["status"] == "ok"
     assert body["database"] is True
-    assert body["schema_version"] == 4
+    assert body["schema_version"] == 5
     assert body["release"] == "3.0.0"
     assert "components_release" in body
     assert "components_signature_valid" in body

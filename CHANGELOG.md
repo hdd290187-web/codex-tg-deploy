@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [3.2.0] - 2026-12-12
+
+- 新装默认使用 gpt-6.3-astra，审查使用 gpt-6.2-sol。推理与计划为 xhigh，上下文窗口为 872,000，自动压缩阈值为 740,000。实际容量取决于中转站和模型。
+- Telegram 菜单按常用操作重排。/help 查看完整指令，/models 查看中转站声明的工具、图片和上下文能力，/context 查看实时占用和压缩记录。
+- /update 展示本机版本、已验签版本和更新说明。可一键升级全部组件，或按组件单独升级。/syncconfig 单独同步配置。
+- 重启后继续等待队列，断网后补发未送达的结果。可能已执行的任务标记为中断，核对后用 /retry 编号确认重试。
+- /diagnose 增加内存、磁盘、数据库及服务检查。拆分双引擎的会话、执行与健康检查模块，修正累计用量影响当前上下文显示的问题。
+
 ## [3.1.3]
 
 ### Fix `/syncconfig` Alias, Deprecated Key & Paired Limit Three-Way Merge Deadlocks

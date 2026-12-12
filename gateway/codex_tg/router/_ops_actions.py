@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -57,9 +56,9 @@ async def render_files_list(
 
 
 async def render_tasks_list(
-    ctx: RouterContext, chat_id: int
+    ctx: RouterContext, chat_id: int, workspace_key: str
 ) -> tuple[str, list[list[dict[str, str]]]] | None:
-    rows = await ctx.storage.tasks.atask_history(chat_id, 8)
+    rows = await ctx.storage.tasks.atask_history(chat_id, 8, workspace_key)
     if not rows:
         return None
     lines: list[str] = ["🗂️ 最近任务记录"]
@@ -79,10 +78,10 @@ async def render_tasks_list(
 
 
 async def render_task_detail(
-    ctx: RouterContext, chat_id: int, task_id: int
+    ctx: RouterContext, chat_id: int, task_id: int, workspace_key: str
 ) -> tuple[str, list[list[dict[str, str]]]] | None:
     row = await ctx.storage.tasks.atask(task_id, chat_id)
-    if row is None:
+    if row is None or row["workspace_key"] != workspace_key:
         return None
     status = str(row.get("status") or "")
     label = TASK_STATES.get(status, status)
@@ -250,7 +249,8 @@ async def execute_ops_confirm(
     topic_id: int | None = None,
 ) -> None:
     entry = ctx.pop_confirm(token)
-    if entry is None or entry.chat_id != chat_id:
+    if (entry is None or entry.chat_id != chat_id or entry.topic_id != topic_id
+            or entry.workspace_key != workspace.workspace_key):
         await ctx.answer_callback(callback_id, "确认操作已过期，请重新发起。", show_alert=True)
         return
     await ctx.answer_callback(callback_id, "正在执行…")
@@ -267,24 +267,16 @@ async def execute_ops_confirm(
 
     if entry.kind == "retry_task":
         tid = int(entry.payload["task_id"])
-        row = await ctx.storage.tasks.atask(tid, chat_id)
-        if row is None:
-            await ctx.edit_keyboard(chat_id, message_id, f"原任务 #{tid} 不存在。", [])
-            return
         try:
-            raw_atts = json.loads(str(row.get("attachments_json") or "[]"))
-            attachments = raw_atts if isinstance(raw_atts, list) else []
-        except ValueError:
-            attachments = []
-        submitted = await ctx.scheduler.submit_task(
-            workspace, user_id=ctx.config.allowed_user_id, text=str(row.get("text") or ""), attachments=attachments
-        )
-        await ctx.edit_keyboard(
-            chat_id,
-            message_id,
-            f"✓ 已在当前工作区重试任务 #{tid} -> 新任务 #{submitted.task_id}（引擎 {workspace.engine}）。",
-            [],
-        )
+            submitted = await ctx.scheduler.retry_task(workspace, tid, user_id=ctx.config.allowed_user_id)
+        except ValueError as exc:
+            await ctx.edit_keyboard(chat_id, message_id, ctx.sanitizer.sanitize(str(exc)), [])
+            return
+        if submitted.queue_position == 0:
+            text = f"任务 #{tid} 已重试过，关联任务 #{submitted.task_id}，未重复提交。"
+        else:
+            text = f"已在当前工作区重试任务 #{tid}，新任务 #{submitted.task_id}（引擎 {workspace.engine}）。"
+        await ctx.edit_keyboard(chat_id, message_id, text, [])
         return
 
     if entry.kind == "restore_backup":

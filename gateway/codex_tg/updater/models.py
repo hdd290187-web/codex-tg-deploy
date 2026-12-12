@@ -178,6 +178,7 @@ class GatewayManifest:
     size: int | None = None
     sdk: str | None = None
     published_at: str | None = None
+    notes: str = ""
 
 
 @dataclass(frozen=True, slots=True)

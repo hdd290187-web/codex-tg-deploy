@@ -16,6 +16,7 @@ from codex_deploy.services.provider_service import (
     ProviderModelsRequest,
     ProviderModelsService,
     ProviderServiceError,
+    _extract_model_page,
     _PinnedPublicNetworkBackend,
     _UpstreamError,
 )
@@ -119,6 +120,46 @@ def test_codex_bearer_probe_dedup_sort_filter_and_path_fallback(center_client: T
         ("https://relay.example.com/models", "Bearer sk-codex-probe-secret-999"),
         ("https://relay.example.com/v1/models", "Bearer sk-codex-probe-secret-999"),
     ]
+
+
+def test_catalog_capabilities_do_not_infer_support_from_model_name(center_client: TestClient) -> None:
+    csrf = login_and_get_csrf(center_client)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        assert req.method == "GET" and req.url.path == "/v1/models"
+        return httpx.Response(200, json={"models": [
+            {"slug": "astra", "context_window": 272000, "max_context_window": 872000,
+             "input_modalities": ["text", "image"], "supported_tools": ["image_generation"],
+             "capabilities": {"tools": {"supported": False}, "untrusted": "do-not-echo"}},
+            "opus[1m]",
+            {"id": "unsupported", "supported_endpoint_types": ["messages"]},
+        ]})
+
+    _attach_service(center_client, handler)
+    response = center_client.post(
+        "/codex-deploy/api/provider/models",
+        json={"engine": "codex", "base_url": "https://relay.example.com/v1", "api_key": "test-secret"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 200
+    assert "do-not-echo" not in response.text
+    data = response.json()
+    assert data["models"] == ["astra", "opus[1m]"]
+    known, unknown = data["items"]
+    assert known["capabilities"] == {
+        "context_window": 272000, "max_context_window": 872000, "max_input_tokens": None,
+        "image_input": True, "image_generation": True, "tools": False,
+    }
+    assert "上限 872,000" in known["capability_summary"]
+    assert all(field is None for field in unknown["capabilities"].values())
+
+
+def test_invalid_model_ids_are_distinct_from_empty_or_protocol_filtered_lists() -> None:
+    with pytest.raises(ValueError, match="没有有效的模型 ID"):
+        _extract_model_page({"models": ["bad id", {"id": "../bad"}, None]}, "codex")
+    assert _extract_model_page({"models": []}, "codex") == ([], False, None)
+    incompatible = {"id": "other-model", "supported_endpoint_types": ["messages"]}
+    assert _extract_model_page({"models": [incompatible]}, "codex") == ([], False, None)
 
 
 def test_claude_x_api_key_fallback_to_bearer_path_fallback_and_pagination(center_client: TestClient) -> None:

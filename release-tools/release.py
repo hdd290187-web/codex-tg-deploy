@@ -219,6 +219,13 @@ def publish(
         "sdk": sdk_pin,
         "published_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
     }
+    changelog = root / "CHANGELOG.md"
+    if changelog.is_file():
+        for section in changelog.read_text(encoding="utf-8").split("\n## [")[1:]:
+            heading, _, body = section.partition("\n")
+            if heading.split("]", 1)[0] == version:
+                manifest["notes"] = body.strip()[:800]
+                break
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     signature = private_key.sign(manifest_bytes)
     public_key.verify(signature, manifest_bytes)

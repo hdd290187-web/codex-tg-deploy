@@ -55,7 +55,7 @@ from ._config_merge import (
 )
 from .activity import acquire_activity
 from .config_audit import validate_claude_document, validate_codex_document
-from .config_defaults import normalize_config_for_sync
+from .config_defaults import DEFAULT_CODEX_PROVIDER_ID, normalize_config_for_sync
 from .config_files import atomic_write, config_target, redact_config
 
 _MAX_MANIFEST_BYTES = 3 * 1024 * 1024
@@ -97,6 +97,26 @@ def _resolve_local_endpoint(endpoint: str) -> Path | None:
             raw_path = f"//{parsed.netloc}{raw_path}"
         return Path(url2pathname(raw_path))
     return Path(endpoint)
+
+
+def _preserve_local_relay(local: dict[str, Any], template: dict[str, Any]) -> None:
+    """Keep credentials and relay-specific metadata bound to the machine's chosen endpoint."""
+    providers = local.get("model_providers")
+    targets = template.get("model_providers")
+    if not isinstance(providers, dict) or not isinstance(targets, dict):
+        return
+    saved = providers.get(DEFAULT_CODEX_PROVIDER_ID)
+    target = targets.get(DEFAULT_CODEX_PROVIDER_ID)
+    if not isinstance(saved, dict) or not isinstance(target, dict):
+        return
+    base = str(saved.get("base_url") or "").strip().rstrip("/")
+    if not base or base == str(target.get("base_url") or "").strip().rstrip("/"):
+        return
+    for field in ("base_url", "model_catalog_url", "http_headers", "env_http_headers", "query_params"):
+        if field in saved:
+            target[field] = copy.deepcopy(saved[field])
+        else:
+            target.pop(field, None)
 
 
 class ConfigSync:
@@ -354,6 +374,8 @@ class ConfigSync:
                 engine, self.parse(engine, template_text, validate=True, allow_empty=(engine == "claude"))
             )
 
+            if engine == "codex":
+                _preserve_local_relay(local_doc, template_doc)
             merged, changes, conflicts = three_way(base_doc, local_doc, template_doc)
             unresolved: list[dict[str, Any]] = []
             resolved_choices: list[tuple[dict[str, Any], str]] = []

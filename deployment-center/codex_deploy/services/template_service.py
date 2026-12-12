@@ -28,6 +28,7 @@ SECRET_KEY_MARKERS: Final[tuple[str, ...]] = (
     "private_key",
     "auth_token",
     "access_token",
+    "bearer_token",
 )
 SECRET_VALUE_MARKERS: Final[tuple[str, ...]] = ("sk-", "-----begin ")
 
@@ -48,20 +49,25 @@ def _import_config_defaults() -> Any:
 
 
 def default_config_template(engine: str) -> str:
-    """Render the single authoritative v3.1 default template for ``codex`` or ``claude``."""
+    """Render the current default template for ``codex`` or ``claude``."""
     return str(_import_config_defaults().render_default_template(engine))
 
 
-def _scan_for_secrets(node: object, errors: list[str]) -> None:
+def _scan_for_secrets(node: object, errors: list[str], *, path: tuple[str, ...] = ()) -> None:
     if isinstance(node, dict):
         for key, child in node.items():
-            lowered = str(key).lower()
-            if any(marker in lowered for marker in SECRET_KEY_MARKERS):
+            lowered = str(key).strip().lower()
+            if path == ("features",) and key == "api_key_model_discovery" and isinstance(child, bool):
+                continue
+            if (
+                lowered in {"authorization", "proxy-authorization", "x-api-key"}
+                or any(marker in lowered for marker in SECRET_KEY_MARKERS)
+            ):
                 errors.append("模板不能包含 API Key、Token、密码或私钥字段")
-            _scan_for_secrets(child, errors)
+            _scan_for_secrets(child, errors, path=(*path, str(key)))
     elif isinstance(node, list):
         for child in node:
-            _scan_for_secrets(child, errors)
+            _scan_for_secrets(child, errors, path=(*path, "[]"))
     elif isinstance(node, str):
         lowered_value = node.lower()
         if any(marker in lowered_value for marker in SECRET_VALUE_MARKERS):
@@ -168,7 +174,7 @@ class TemplateService:
                     "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                     "created_at": 0,
                     "schema_era": "v3.1",
-                    "note": "v3.1 权威默认模板",
+                    "note": "当前默认模板",
                 }
             items[engine] = row
         return items
@@ -433,7 +439,7 @@ class TemplateService:
             errors = validate_template_content(engine, content)
             if errors:
                 raise ValueError(
-                    f"v{version} 为旧版或不合规模板，仅支持对比查看，请按 v3.1 规则调整后保存：{'；'.join(errors)}"
+                    f"v{version} 为旧版或不合规模板，仅支持对比查看，请按当前规则调整后保存：{'；'.join(errors)}"
                 )
             new_version, sha, snapshot = self._commit_template_revision_locked(
                 engine,
@@ -495,7 +501,7 @@ class TemplateService:
         }
 
     def get_official_default(self, engine: str) -> dict[str, Any]:
-        """Return the authoritative v3.1 default template metadata for ``engine``."""
+        """Return the current default template metadata for ``engine``."""
         if engine not in VALID_ENGINES:
             raise KeyError("引擎不存在")
         defaults = _import_config_defaults()
@@ -511,7 +517,7 @@ class TemplateService:
             "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
             "baseline_version": baseline,
             "schema_era": "v3.1",
-            "note": "v3.1 权威默认模板",
+            "note": "当前默认模板",
         }
 
     def get_legacy_template(self, engine: str, archive_id: int) -> dict[str, Any] | None:
@@ -533,7 +539,7 @@ class TemplateService:
                         "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                         "created_at": 0,
                         "schema_era": "v3.1",
-                        "note": "v3.1 权威默认模板",
+                        "note": "当前默认模板",
                     }
                 ]
             result[engine] = rows
@@ -552,7 +558,7 @@ class TemplateService:
                 "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 "created_at": 0,
                 "schema_era": "v3.1",
-                "note": "v3.1 权威默认模板",
+                "note": "当前默认模板",
             }
         return item
 

@@ -3,16 +3,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import asdict
 from typing import Any, Literal
 
+from ..context_history import record_compaction
 from ..credentials import Credentials
 from ..engine.protocol import (
     AttachmentRef,
+    CompactEvent,
+    CompactOutcome,
+    CompactResult,
     GoalSpec,
     SteerOutcome,
     SteerRequest,
@@ -24,6 +30,7 @@ from ..storage import ChatSettingsRecord, UnifiedStorage, WorkspaceRecord
 from ..ui.edit_gate import ChatEditGateRegistry
 from ..ui.formatters import Sanitizer, humanize_error
 from ..workspace.manager import WorkspaceManager
+from ._recovery import retry_task
 from ._runner import (
     attachments_to_raw,
     run_workspace_worker,
@@ -94,11 +101,10 @@ class TaskScheduler:
         self._inflight_tasks: dict[str, tuple[int, str]] = {}
         self._active_runs: dict[str, RunningTask] = {}
         self._card_to_workspace: dict[tuple[int, int], str] = {}
-        self._latest_usage: dict[tuple[str, str], TokenUsage] = {}
+        self._latest_usage: dict[tuple[str, str], tuple[str, TokenUsage | None]] = {}
         self._pending_compacts: set[str] = set()
         self._steer_fallbacks: dict[str, SteerFallbackEntry] = {}
         self._task_details: OrderedDict[int, str] = OrderedDict()
-        self._goal_specs: dict[int, GoalSpec] = {}
 
     def active_runs(self) -> dict[str, RunningTask]:
         return dict(self._active_runs)
@@ -126,21 +132,19 @@ class TaskScheduler:
     def latest_usage(
         self, workspace_key: str, engine_id: str | None = None
     ) -> TokenUsage | None:
-        """Return latest context TokenUsage for ``(workspace_key, engine_id)``."""
+        """Return context usage only for the workspace's selected engine and session."""
         ws = self.workspace_manager.get_workspace(workspace_key)
-        resolved_engine = engine_id or (ws.engine if ws is not None else None)
-        if resolved_engine is None:
+        if ws is None or not ws.session_id or (engine_id is not None and engine_id != ws.engine):
             return None
-        cached = self._latest_usage.get((workspace_key, resolved_engine))
-        if cached is not None:
-            return cached
-        if ws is not None and ws.session_id:
-            engine = self.registry.get(resolved_engine)
-            usage_fn = getattr(engine, "latest_usage", None) if engine is not None else None
-            if callable(usage_fn):
-                fetched = usage_fn(ws.session_id)
-                if isinstance(fetched, TokenUsage):
-                    return fetched
+        cached = self._latest_usage.get((workspace_key, ws.engine))
+        if cached is not None and cached[0] == ws.session_id:
+            return cached[1]
+        engine = self.registry.get(ws.engine)
+        usage_fn = getattr(engine, "latest_usage", None)
+        if callable(usage_fn):
+            fetched = usage_fn(ws.session_id)
+            if isinstance(fetched, TokenUsage):
+                return fetched
         return None
 
     def resolve_reply_workspace(
@@ -159,8 +163,16 @@ class TaskScheduler:
                 return run.board.render_detail()
         return self._task_details.get(tid)
 
-    def _record_usage(self, workspace_key: str, engine_id: str, usage: TokenUsage) -> None:
-        self._latest_usage[(workspace_key, engine_id)] = usage
+    def _record_usage(self, workspace_key: str, engine_id: str, session_id: str, usage: TokenUsage | None) -> None:
+        self._latest_usage[(workspace_key, engine_id)] = (session_id, usage)
+
+    async def _record_compaction(
+        self, workspace_key: str, engine_id: str, session_id: str, event: CompactEvent | CompactResult
+    ) -> None:
+        if event.usage is not None or event.outcome == CompactOutcome.COMPACTED:
+            # Keep explicit None so the engine fallback cannot revive a pre-compaction sample.
+            self._record_usage(workspace_key, engine_id, event.session_id or session_id, event.usage)
+        await record_compaction(self.storage, workspace_key, engine_id, event)
 
     def _record_detail(self, task_id: int, detail: str) -> None:
         tid = int(task_id)
@@ -185,9 +197,8 @@ class TaskScheduler:
 
     async def start_pending_workers(self) -> int:
         """Spawn workers for any workspaces that have queued tasks after restart."""
-        queued = await self.storage.tasks.aqueued_tasks(limit=200)
-        keys = {str(row["workspace_key"]) for row in queued if row.get("workspace_key")}
-        for ws_key in sorted(keys):
+        keys = await self.storage.db.run(self.storage.tasks.pending_workspaces)
+        for ws_key in keys:
             self.ensure_worker(ws_key)
         return len(keys)
 
@@ -205,6 +216,11 @@ class TaskScheduler:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._workers.clear()
+
+    async def retry_task(
+        self, workspace: WorkspaceRecord, task_id: int, *, user_id: int
+    ) -> SubmitResult:
+        return await retry_task(self, workspace, task_id, user_id)
 
     async def submit_task(
         self,
@@ -299,9 +315,8 @@ class TaskScheduler:
             batch_id=batch_id,
             workspace_key=workspace.workspace_key,
             topic_id=workspace.topic_id,
+            goal_spec_json=json.dumps(asdict(goal_spec)) if goal_spec is not None else None,
         )
-        if goal_spec is not None:
-            self._goal_specs[task_id] = goal_spec
         self.ensure_worker(workspace.workspace_key)
         return SubmitResult(
             task_id=task_id,
@@ -466,8 +481,7 @@ class TaskScheduler:
             )
         engine = self.registry.require(workspace.engine)
         res = await engine.compact(workspace.session_id, cwd=workspace.cwd)
-        if res.usage is not None:
-            self._record_usage(workspace_key, engine.engine_id, res.usage)
+        await self._record_compaction(workspace_key, engine.engine_id, workspace.session_id, res)
         return CompactDispatchResult(
             deferred=False, result=res, detail=self.sanitizer.sanitize(res.detail)
         )

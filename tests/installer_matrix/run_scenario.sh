@@ -1269,14 +1269,15 @@ PY
     verify_hashes /tmp/scenario-e-user.json
     log "E1 user credentials, auth.json, Codex/Claude sessions, and uploads SHA-256 preserved"
 
-    # Verify gateway.db schema v5 migration + workspace & dm_cwd_sessions backfill
+    # Verify gateway.db schema v6 migration + workspace & dm_cwd_sessions backfill
     python3 - <<'PY'
 import sqlite3
 
 conn = sqlite3.connect("/opt/codex-tg/data/gateway.db")
 try:
     ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-    assert int(ver) == 5, f"expected gateway.db schema version 5, got {ver}"
+    assert int(ver) == 6, f"expected gateway.db schema version 6, got {ver}"
+    assert {"goal_spec_json", "reply_pending"} <= {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
 
     ws = conn.execute(
         "SELECT cwd, engine, session_id FROM workspaces WHERE workspace_key = 'dm:10001'"
@@ -1297,7 +1298,7 @@ try:
 finally:
     conn.close()
 PY
-    log "E1 gateway.db schema v5 + dm:10001 workspace & dual-engine dm_cwd_sessions backfill verified"
+    log "E1 gateway.db schema v6 + dm:10001 workspace & dual-engine dm_cwd_sessions backfill verified"
 
     # Verify new codex-tg-updater works cleanly
     /usr/local/bin/codex-tg-updater --mode normal >/tmp/scenario-e1-updater.log 2>&1 || {

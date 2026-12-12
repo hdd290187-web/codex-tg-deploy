@@ -228,15 +228,15 @@ def test_v241_database_migrates_cleanly_idempotently_and_protects_legacy_records
 ) -> None:
     _seed_v241_database(center_settings.database_path)
 
-    # First open executes migrations 001..004 (003/004 do not duplicate v3.1 default from 002).
+    # First open runs every migration without duplicating the default from 002.
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 4
+    assert db.schema_version() == 5
     applied = db.applied_migrations()
-    assert [m["version"] for m in applied] == [1, 2, 3, 4]
+    assert [m["version"] for m in applied] == [1, 2, 3, 4, 5]
 
     # Re-opening DB must be completely idempotent (no duplicate archives or extra versions).
     db_again = Database(center_settings.database_path)
-    assert db_again.schema_version() == 4
+    assert db_again.schema_version() == 5
     assert len(db_again.config_templates("codex")) == 2
     assert len(db_again.config_templates("claude")) == 2
     assert len(db_again.legacy_config_templates("codex")) == 1
@@ -312,7 +312,7 @@ def test_v241_database_migrates_cleanly_idempotently_and_protects_legacy_records
 
 def test_fresh_database_keeps_config_templates_empty_until_first_save(tmp_path: Path) -> None:
     db = Database(tmp_path / "fresh.db")
-    assert db.schema_version() == 4
+    assert db.schema_version() == 5
     assert db.get_manifest_version() == 0
     assert db.config_templates("codex") == []
     assert db.config_templates("claude") == []
@@ -423,8 +423,8 @@ def test_migration_003_upgrades_unmodified_v300_default_and_refreshes_signed_cac
     _seed_v300_database(center_settings.database_path, v300_default, schema_version=2)
 
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 4
-    assert [m["version"] for m in db.applied_migrations()] == [1, 2, 3, 4]
+    assert db.schema_version() == 5
+    assert [m["version"] for m in db.applied_migrations()] == [1, 2, 3, 4, 5]
 
     rows = db.config_templates("codex")
     assert [r["version"] for r in rows] == [3, 2, 1]
@@ -457,7 +457,7 @@ def test_migration_003_preserves_user_customized_v300_template(tmp_path: Path) -
     _seed_v300_database(db_path, customized, schema_version=2)
 
     db = Database(db_path)
-    assert db.schema_version() == 4
+    assert db.schema_version() == 5
     rows = db.config_templates("codex")
     # Must NOT overwrite or append a new version.
     assert [r["version"] for r in rows] == [2, 1]
@@ -469,7 +469,7 @@ def test_migration_003_ignores_malformed_latest_toml_safely(tmp_path: Path) -> N
     _seed_v300_database(db_path, "broken = [toml", claude_content="{not-json", schema_version=2)
 
     db = Database(db_path)
-    assert db.schema_version() == 4
+    assert db.schema_version() == 5
     rows = db.config_templates("codex")
     assert [r["version"] for r in rows] == [2, 1]
     assert [r["version"] for r in db.config_templates("claude")] == [2, 1]
@@ -490,7 +490,7 @@ def test_migration_004_upgrades_unmodified_v300_dual_defaults_and_caches_idempot
     )
 
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 4
+    assert db.schema_version() == 5
     codex_rows = db.config_templates("codex")
     claude_rows = db.config_templates("claude")
     assert [r["version"] for r in codex_rows] == [3, 2, 1]
@@ -541,7 +541,7 @@ def test_migration_004_upgrades_v301_defaults_with_independent_monotonic_manifes
     )
 
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 4
+    assert db.schema_version() == 5
     assert [r["version"] for r in db.config_templates("codex")] == [3, 2, 1]
     assert [r["version"] for r in db.config_templates("claude")] == [3, 2, 1]
     assert db.config_templates("codex")[0]["content"] == config_defaults.render_codex_config()
@@ -641,7 +641,7 @@ def test_migration_004_protects_customized_v301_codex_and_claude_templates(tmp_p
     )
 
     db = Database(db_path)
-    assert db.schema_version() == 4
+    assert db.schema_version() == 5
     assert [r["version"] for r in db.config_templates("codex")] == [2, 1]
     assert [r["version"] for r in db.config_templates("claude")] == [2, 1]
     assert db.config_templates("codex")[0]["content"] == custom_codex
@@ -650,3 +650,57 @@ def test_migration_004_protects_customized_v301_codex_and_claude_templates(tmp_p
     assert db.get_manifest_version() == 4
     # Confirm legacy fingerprint helper matches expected hashes directly.
     assert db_mod._LEGACY_V300_CODEX_CANON_SHA256 != db_mod._LEGACY_V301_CODEX_CANON_SHA256
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_migration_005_only_updates_exact_stock_template(center_settings: Settings, custom: bool) -> None:
+    path = center_settings.database_path
+    db = Database(path)
+    old = """model_provider = "codex_tg"
+model = "gpt-6.2-sol"
+model_reasoning_effort = "high"
+plan_mode_reasoning_effort = "high"
+model_reasoning_summary = "detailed"
+model_verbosity = "medium"
+# 上下文窗口与自动压缩阈值默认交给 Codex Runtime 按所选模型自适应；如需手动覆写可取消下方注释：
+# model_context_window = 272000
+# model_auto_compact_token_limit = 220000
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+web_search = "live"
+
+[features]
+memories = true
+multi_agent_v2 = true
+
+[agents]
+enabled = true
+max_threads = 6
+job_max_runtime_seconds = 1800
+
+[model_providers.codex_tg]
+name = "Codex TG Relay"
+# base_url 由部署表单或 Telegram /settings 写入
+env_key = "CODEX_TG_API_KEY"
+wire_api = "responses"
+requires_openai_auth = false
+# 第三方中转默认走稳定的 HTTP SSE；若确认中转站完整支持 Responses WebSocket，可设为 supports_websockets = true
+request_max_retries = 4
+stream_max_retries = 5
+stream_idle_timeout_ms = 300000
+"""
+    if custom:
+        old += "# private notes\n"
+    db.put_config_template("codex", old, hashlib.sha256(old.encode()).hexdigest())
+    db.set_manifest_version(9)
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version=5")
+    expected = old if custom else config_defaults.render_codex_config()
+    for _ in range(2):
+        with TestClient(create_app(center_settings), base_url="http://testserver") as client:
+            manifest = client.get("/codex-deploy/config-templates/latest.json").json()
+            assert manifest["codex"]["content"] == expected
+            assert manifest["version"] == ("9" if custom else "10")
+    rows = db.config_templates("codex")
+    assert len(rows) == (1 if custom else 2)
+    assert rows[-1]["content"] == old

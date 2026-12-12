@@ -285,6 +285,54 @@ def _make_turn_events(
 # ---------------------------------------------------------------------------
 
 
+def test_compaction_records_only_confirmed_main_session_usage() -> None:
+    parser = ClaudeStreamParser(session_id="session", turn_id="turn", context_window=200_000)
+    parser.feed_event({"type": "assistant", "message": {"usage": {"input_tokens": 120_000}}})
+    for subtype in ("compact_pending", "compact_failed"):
+        assert not parser.feed_event({"type": "system", "subtype": subtype})
+    event = {"type": "system", "subtype": "compact_boundary", "compact_metadata": {"postTokens": 0}}
+    assert not parser.feed_event({**event, "parent_tool_use_id": "agent"})
+    assert parser.latest_usage and parser.latest_usage.input_tokens == 120_000
+    boundary = parser.feed_event(event)
+    assert len(boundary) == 1 and isinstance(boundary[0], CompactEvent)
+    assert parser.latest_usage == boundary[0].usage == TokenUsage(total_tokens=0, context_window=200_000)
+    assert not parser.feed_event({
+        "type": "stream_event",
+        "parent_tool_use_id": "agent",
+        "event": {"type": "message_delta", "usage": {"output_tokens": 500}},
+    })
+
+
+def test_claude_billing_without_usage_sample_is_not_live_context() -> None:
+    parser = ClaudeStreamParser(session_id="session", turn_id="turn", context_window=200_000)
+    events = parser.feed_event({"type": "result", "usage": {"input_tokens": 500_000}})
+    assert parser.latest_usage is None
+    assert parser.final_usage and parser.final_usage.input_tokens == 500_000
+    assert len(events) == 1 and isinstance(events[0], UsageEvent) and events[0].is_cumulative
+
+
+def test_claude_duplicate_usage_and_compact_events_do_not_replay_old_context() -> None:
+    parser = ClaudeStreamParser(session_id="session", turn_id="turn", context_window=200_000)
+    usage = {"input_tokens": 12_000, "output_tokens": 300}
+    start = {"type": "message_start", "message": {"usage": usage}}
+    assert len(parser.feed_event({"type": "stream_event", "event": start})) == 1
+    assert not parser.feed_event({"type": "assistant", "message": {"usage": usage}})
+    boundary = {"type": "system", "subtype": "compact_boundary", "uuid": "compact-1"}
+    assert len(parser.feed_event(boundary)) == 1
+    assert parser.latest_usage is None
+    parser.feed_event({"type": "assistant", "message": {"usage": {"input_tokens": 100}}})
+    assert not parser.feed_event(boundary)
+    assert parser.latest_usage == TokenUsage(input_tokens=100, context_window=200_000)
+    assert not parser.feed_event({
+        "type": "result",
+        "parent_tool_use_id": "agent",
+        "usage": {"input_tokens": 900_000},
+    })
+    assert not parser.got_result
+    result = parser.feed_event({"type": "result", "usage": {"input_tokens": 12_100}})
+    assert len(result) == 1 and isinstance(result[0], UsageEvent) and result[0].is_cumulative
+
+
 def test_protocol_compliance_and_capabilities(tmp_path: Path) -> None:
     engine = ClaudeEngine(ClaudeEngineConfig(command="/usr/local/bin/claude", data_dir=tmp_path))
     typed_engine: AgentEngine = engine
@@ -876,7 +924,14 @@ async def test_full_stream_json_replay_events_subagents_tools_and_usage(
     assert events[-1].result == result
 
     # Verify engine cached main session usage properly
-    assert engine.latest_usage(sid) == result.usage
+    # The bill spans several calls and sub-agents, not the current context.
+    assert result.context_usage is not None
+    assert result.context_usage.effective_total_tokens == 11450
+    assert result.context_usage.context_window == 200000
+    assert engine.latest_usage(sid) == result.context_usage
+    assert all(e.usage.effective_total_tokens != 120 for e in usage_events)
+    assert compact_events[0].usage is not None
+    assert compact_events[0].usage.effective_total_tokens == 24000
 
 
 def test_stream_parser_error_result_emits_error_event() -> None:
@@ -967,6 +1022,9 @@ async def test_run_goal_multi_turn_completes_and_persists_to_sqlite(tmp_path: Pa
         assert result.usage is not None
         assert result.usage.effective_total_tokens == 3 * 750
         assert result.usage.total_cost_usd == pytest.approx(0.06)
+        assert result.context_usage is not None
+        assert result.context_usage.effective_total_tokens == 750
+        assert engine.latest_usage(result.session_id) == result.context_usage
 
         # Every goal turn forced --autocompact, and turns 2 & 3 resumed the session.
         assert all("--autocompact" in cmd for cmd in spawned_cmds)

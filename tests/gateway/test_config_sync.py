@@ -299,6 +299,30 @@ def test_three_way_handles_add_update_delete_bool_int_and_conflicts() -> None:
 
 
 @pytest.mark.asyncio
+async def test_sync_keeps_local_relay_when_public_template_adds_a_default_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "codex"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    private, pub = _generate_ed25519_pair(tmp_path)
+    sync = ConfigSync(tmp_path / "data", "https://center.invalid/releases", pub)
+    local = home / "config.toml"
+    local.write_text(render_and_merge_codex_config({"base_url": "https://friend.invalid/v1"}), encoding="utf-8")
+    for version, strategy, retries in (("1", None, 4), ("2", "template", 6)):
+        remote = render_codex_config(CodexTemplateOptions(request_max_retries=retries))
+        remote += 'http_headers = { "X-Relay" = "other" }\n'
+        manifest = _make_manifest(remote, render_claude_settings(), version=version)
+        _patch_httpx(monkeypatch, _signed_transport(private, manifest))
+        result = await sync.sync(strategy=strategy)
+        assert not result["conflicts"]
+        provider = tomlkit.loads(local.read_text(encoding="utf-8"))["model_providers"]["codex_tg"]
+        assert provider["base_url"] == "https://friend.invalid/v1"
+        assert "model_catalog_url" not in provider and "http_headers" not in provider
+        assert provider["request_max_retries"] == retries
+
+
+@pytest.mark.asyncio
 async def test_first_sync_with_empty_base_preserves_comments_and_local_additions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -845,6 +869,10 @@ def test_export_redacts_secrets_and_preserves_env_key(tmp_path: Path, monkeypatc
     # Direct redact_config check on embedded URL inside prose & non-secret "task-1"
     assert redact_config("visit https://u:p@host.example/a?k=v now") == "visit https://host.example/a now"
     assert redact_config("task-123") == "task-123"
+    defaults = tomlkit.loads(render_codex_config()).unwrap()
+    assert redact_config(defaults) == defaults
+    for name in ("api_key_model_discovery", "model_auto_compact_token_limit"):
+        assert redact_config({name: "opaque"}) == {name: "[REDACTED]"}
 
 
 # ---------------------------------------------------------------------------
@@ -1352,9 +1380,9 @@ async def test_sync_codex_local_legacy_alias_same_value_divergent_and_local_only
         return (
             "# Header comment keep\n"
             'model_provider = "codex_tg"\n'
-            'model = "gpt-6.2-sol"\n'
-            'model_reasoning_effort = "high"\n'
-            'plan_mode_reasoning_effort = "high"\n'
+            'model = "gpt-6.3-astra"\n'
+            'model_reasoning_effort = "xhigh"\n'
+            'plan_mode_reasoning_effort = "xhigh"\n'
             'model_reasoning_summary = "detailed"\n'
             'model_verbosity = "medium"\n'
             'approval_policy = "never"\n'
@@ -1539,7 +1567,7 @@ async def test_sync_codex_deprecated_multi_agent_out_of_order_inline_and_self_he
     oo_local = (
         "# Top header\n"
         'model_provider = "codex_tg"\n'
-        'model = "gpt-6.2-sol"\n'
+        'model = "gpt-6.3-astra"\n'
         "\n"
         "[agents.reviewer]\n"
         'description = "Code reviewer"\n'
@@ -1577,7 +1605,7 @@ async def test_sync_codex_deprecated_multi_agent_out_of_order_inline_and_self_he
     # 2b: Self-heal broken local file containing both max_threads and max_concurrent_threads_per_session
     broken_local = (
         'model_provider = "codex_tg"\n'
-        'model = "gpt-6.2-sol"\n'
+        'model = "gpt-6.3-astra"\n'
         "\n"
         "[agents]\n"
         "enabled = true\n"
@@ -1716,8 +1744,10 @@ async def test_sync_codex_context_limits_paired_invariant_empty_base_and_cross_e
     tpl_claude = render_claude_settings()
 
     # --- 4a: Empty base; local sets only ctx=200000, template sets only compact=250000 ---
-    local_4a = "# Keep ctx comment\n" + render_codex_config(CodexTemplateOptions(context_window=200_000))
-    tpl_4a = render_codex_config(CodexTemplateOptions(auto_compact_token_limit=250_000))
+    local_4a = "# Keep ctx comment\n" + render_codex_config(
+        CodexTemplateOptions(context_window=200_000, auto_compact_token_limit=None)
+    )
+    tpl_4a = render_codex_config(CodexTemplateOptions(context_window=None, auto_compact_token_limit=250_000))
     _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_4a, tpl_claude, version="1")))
 
     codex_path.write_text(local_4a, encoding="utf-8")
@@ -1852,10 +1882,10 @@ async def test_sync_codex_context_limits_paired_invariant_empty_base_and_cross_e
 
     # Regular conflict + simultaneous paired conflict are both reported in one pass
     local_4d = render_codex_config(
-        CodexTemplateOptions(model="local-m", context_window=200_000)
+        CodexTemplateOptions(model="local-m", context_window=200_000, auto_compact_token_limit=None)
     )
     tpl_4d = render_codex_config(
-        CodexTemplateOptions(model="tpl-m", auto_compact_token_limit=250_000)
+        CodexTemplateOptions(model="tpl-m", context_window=None, auto_compact_token_limit=250_000)
     )
     codex_path.write_text(local_4d, encoding="utf-8")
     _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(tpl_4d, tpl_claude, version="4")))
@@ -1873,7 +1903,9 @@ async def test_sync_codex_context_limits_paired_invariant_empty_base_and_cross_e
         "model_auto_compact_token_limit = 100000", "model_auto_compact_token_limit = 200000"
     )
     codex_path.write_text(broken_ctx_local, encoding="utf-8")
-    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(render_codex_config(), tpl_claude, version="5")))
+    # No remote limits: the invalid local pair must reach validation without a merge conflict.
+    no_limits = render_codex_config(CodexTemplateOptions(context_window=None, auto_compact_token_limit=None))
+    _patch_httpx(monkeypatch, _signed_transport(private, _make_manifest(no_limits, tpl_claude, version="5")))
     sync_invalid = ConfigSync(tmp_path / "data_4e", "https://center.invalid/releases", pub)
     with pytest.raises(ConfigSyncError, match="自动压缩阈值"):
         await sync_invalid.sync()

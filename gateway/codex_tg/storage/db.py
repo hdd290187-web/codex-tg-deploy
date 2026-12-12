@@ -73,7 +73,8 @@ class StorageDB:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms}")
-            conn.execute("PRAGMA synchronous=NORMAL")
+            # A committed task claim must survive power loss before tools start.
+            conn.execute("PRAGMA synchronous=FULL")
         except BaseException:
             conn.close()
             raise
@@ -337,6 +338,7 @@ class StorageDB:
                 DELETE FROM tasks
                 WHERE id NOT IN (SELECT id FROM tasks ORDER BY id DESC LIMIT ?)
                   AND status IN ('DONE', 'ERROR', 'INTERRUPTED', 'CANCELLED')
+                  AND reply_pending=0
                   AND completed_at IS NOT NULL
                   AND completed_at < ?
                   AND NOT EXISTS (SELECT 1 FROM artifacts WHERE artifacts.task_id = tasks.id)

@@ -58,14 +58,16 @@ from codex_tg.config_defaults import (
 
 def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path) -> None:
     assert CODEX_BASELINE_VERSION == "0.174.0"
-    assert DEFAULT_CODEX_MODEL == "gpt-6.2-sol"
-    assert DEFAULT_CODEX_EFFORT == "high"
-    assert DEFAULT_CODEX_PLAN_EFFORT == "high"
+    assert DEFAULT_CODEX_MODEL == "gpt-6.3-astra"
+    assert DEFAULT_CODEX_EFFORT == "xhigh"
+    assert DEFAULT_CODEX_PLAN_EFFORT == "xhigh"
     assert DEFAULT_CODEX_REASONING_SUMMARY == "detailed"
     assert DEFAULT_CODEX_VERBOSITY == "medium"
-    assert CODEX_MODEL_PRESETS == ("gpt-6.2-sol", "gpt-6.2-astra")
+    assert CODEX_MODEL_PRESETS == ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra")
     assert CLAUDE_MODEL_PRESETS == ("sonnet", "opus", "opus[1m]", "sonnet[1m]", "haiku")
-    assert CODEX_STABLE_FEATURES == ("memories", "multi_agent_v2")
+    assert set(CODEX_STABLE_FEATURES) == {
+        "api_key_model_discovery", "image_generation", "goals", "memories", "multi_agent_v2",
+    }
     assert {"default_subagent_model", "default_subagent_reasoning_effort", "interrupt_message"} <= CODEX_AGENTS_SCALAR_KEYS
     assert "codex" in MANAGED_TEMPLATE_FIELDS and "claude" in MANAGED_TEMPLATE_FIELDS
 
@@ -82,19 +84,20 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
 
     doc = tomllib.loads(rendered)
     assert doc["model_provider"] == "codex_tg"
-    assert doc["model"] == "gpt-6.2-sol"
-    assert doc["model_reasoning_effort"] == "high"
-    assert doc["plan_mode_reasoning_effort"] == "high"
+    assert doc["model"] == "gpt-6.3-astra"
+    assert doc["review_model"] == "gpt-6.2-sol"
+    assert doc["model_reasoning_effort"] == "xhigh"
+    assert doc["plan_mode_reasoning_effort"] == "xhigh"
     assert doc["model_reasoning_summary"] == "detailed"
     assert doc["model_verbosity"] == "medium"
-    assert "model_context_window" not in doc
-    assert "model_auto_compact_token_limit" not in doc
+    assert doc["model_context_window"] == 872_000
+    assert doc["model_auto_compact_token_limit"] == 740_000
     assert doc["approval_policy"] == "never"
     assert doc["sandbox_mode"] == "danger-full-access"
     assert doc["web_search"] == "live"
 
     features = doc["features"]
-    assert set(features.keys()) == {"memories", "multi_agent_v2"}
+    assert set(features) == set(CODEX_STABLE_FEATURES)
     for flag in CODEX_STABLE_FEATURES:
         assert features[flag] is True
     assert "multi_agent" not in features
@@ -108,7 +111,9 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
 
     provider = doc["model_providers"]["codex_tg"]
     assert provider["name"] == "Codex TG Relay"
-    assert "base_url" not in provider
+    assert provider["base_url"] == "https://api.openzzai.com/v1"
+    assert provider["model_catalog_url"] == provider["base_url"] + "/models"
+    assert "experimental_bearer_token" not in provider
     assert provider["env_key"] == "CODEX_TG_API_KEY"
     assert provider["wire_api"] == "responses"
     assert provider["requires_openai_auth"] is False
@@ -121,9 +126,6 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     assert not any(line.startswith("supports_websockets") for line in non_comment_lines)
     comment_lines = [line.strip() for line in rendered.splitlines() if line.strip().startswith("#")]
     assert any("HTTP SSE" in line and "supports_websockets = true" in line for line in comment_lines)
-    assert any("base_url 由部署表单或 Telegram /settings 写入" in line for line in comment_lines)
-    assert any("model_context_window = 272000" in line for line in comment_lines)
-    assert any("model_auto_compact_token_limit = 220000" in line for line in comment_lines)
     assert provider["request_max_retries"] == 4
     assert provider["stream_max_retries"] == 5
     assert provider["stream_idle_timeout_ms"] == 300_000
@@ -133,7 +135,7 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     result = audit_codex(config_path, str(bundled_codex_path()))
     assert result.state == "正常", result.detail
     assert "Responses" in result.detail
-    assert "未在文件中固定上下文窗口（由模型/Runtime决定）" in result.detail
+    assert "context=872000, auto_compact=740000" in result.detail
     assert "WebSocket=default(HTTP SSE)" in result.detail
 
     # Explicit supports_websockets = true and false are both valid and audited accurately.
@@ -200,14 +202,16 @@ def test_codex_template_options_and_agent_role_table(tmp_path: Path) -> None:
 
     # Explicit single-field window overrides (context only, compact only) are valid and clearly summarized.
     ctx_only_path = tmp_path / "ctx_only.toml"
-    ctx_only_path.write_text(render_codex_config(CodexTemplateOptions(context_window=272_000)), encoding="utf-8")
+    ctx_only_path.write_text(
+        render_codex_config(CodexTemplateOptions(context_window=272_000, auto_compact_token_limit=None)), encoding="utf-8"
+    )
     ctx_only_res = audit_codex(ctx_only_path, str(bundled_codex_path()))
     assert ctx_only_res.state == "正常", ctx_only_res.detail
     assert "context=272000, auto_compact=Runtime 默认" in ctx_only_res.detail
 
     compact_only_path = tmp_path / "compact_only.toml"
     compact_only_path.write_text(
-        render_codex_config(CodexTemplateOptions(auto_compact_token_limit=220_000)),
+        render_codex_config(CodexTemplateOptions(context_window=None, auto_compact_token_limit=220_000)),
         encoding="utf-8",
     )
     compact_only_res = audit_codex(compact_only_path, str(bundled_codex_path()))
@@ -358,7 +362,8 @@ def test_codex_negative_cases_rejected(tmp_path: Path) -> None:
         [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(ws_bad_path)],
         capture_output=True,
         text=True,
-        env={**os.environ, "PYTHONPATH": gateway_dir},
+        encoding="utf-8",
+        env={**os.environ, "PYTHONPATH": gateway_dir, "PYTHONUTF8": "1"},
         check=False,
     )
     assert ws_bad_cli.returncode != 0
@@ -579,7 +584,7 @@ def test_claude_negative_cases_and_help_probe(tmp_path: Path, monkeypatch: pytes
 
 def test_config_defaults_cli_render_and_validate(tmp_path: Path) -> None:
     gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway")
-    cli_env = {**os.environ, "PYTHONPATH": gateway_dir}
+    cli_env = {**os.environ, "PYTHONPATH": gateway_dir, "PYTHONUTF8": "1"}
 
     codex_out = tmp_path / "codex.toml"
     proc_render = subprocess.run(
@@ -596,6 +601,7 @@ def test_config_defaults_cli_render_and_validate(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=cli_env,
         check=False,
     )
@@ -618,6 +624,7 @@ def test_config_defaults_cli_render_and_validate(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=cli_env,
         check=False,
     )
@@ -631,6 +638,7 @@ def test_config_defaults_cli_render_and_validate(tmp_path: Path) -> None:
         input=claude_max,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=cli_env,
         check=False,
     )
@@ -646,6 +654,7 @@ def test_config_defaults_cli_render_and_validate(tmp_path: Path) -> None:
         [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(bad_file)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=cli_env,
         check=False,
     )
@@ -704,6 +713,17 @@ def test_deployment_center_uses_single_authoritative_template_source() -> None:
         )
 
 
+def test_discovery_flag_does_not_allow_credentials_in_templates() -> None:
+    default = render_codex_config()
+    for content in (
+        default.replace("api_key_model_discovery = true", 'api_key_model_discovery = "opaque"'),
+        default + 'experimental_bearer_token = "opaque"\n',
+        default + 'api_key_model_discovery = true\n',
+    ):
+        with pytest.raises(ValueError, match="模板不能包含"):
+            ConfigTemplateBody(engine="codex", content=content)
+
+
 def test_utf8_bom_handled_by_validator_and_cli(tmp_path: Path) -> None:
     codex_bom = "\ufeff" + render_codex_config()
     claude_bom = "\ufeff" + render_claude_settings()
@@ -718,11 +738,12 @@ def test_utf8_bom_handled_by_validator_and_cli(tmp_path: Path) -> None:
     assert audit_codex(bom_file).state == "正常"
 
     gateway_dir = str(Path(__file__).resolve().parents[1] / "gateway")
-    cli_env = {**os.environ, "PYTHONPATH": gateway_dir}
+    cli_env = {**os.environ, "PYTHONPATH": gateway_dir, "PYTHONUTF8": "1"}
     proc_file = subprocess.run(
         [sys.executable, "-m", "codex_tg.config_defaults", "validate", "--engine", "codex", str(bom_file)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=cli_env,
         check=False,
     )
@@ -733,6 +754,7 @@ def test_utf8_bom_handled_by_validator_and_cli(tmp_path: Path) -> None:
         input=claude_bom,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         env=cli_env,
         check=False,
     )

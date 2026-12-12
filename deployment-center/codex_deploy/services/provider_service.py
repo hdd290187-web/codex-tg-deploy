@@ -9,6 +9,7 @@ import socket
 import ssl
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import asdict
 from typing import Any, Final, Literal
 from urllib.parse import urlsplit, urlunsplit
 
@@ -16,10 +17,7 @@ import httpcore
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
-from ..config import import_config_defaults
 from ..security import redact
-
-_CONFIG_DEFAULTS = import_config_defaults()
 
 MAX_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024
 MAX_PAGES: Final[int] = 20
@@ -331,8 +329,11 @@ def _build_auth_headers(engine: Literal["codex", "claude"], api_key: str) -> lis
     ]
 
 
-def _extract_model_page(payload: object) -> tuple[list[dict[str, Any]], bool, str | None]:
+def _extract_model_page(payload: object, engine: str) -> tuple[list[dict[str, Any]], bool, str | None]:
     """Parse one page of provider ``/models`` response into normalized items + cursor info."""
+    # The deployment center adds gateway/ to its import path during config initialization.
+    from codex_tg.models import ProviderModel
+
     raw_entries: object
     has_more = False
     last_id: str | None = None
@@ -348,46 +349,37 @@ def _extract_model_page(payload: object) -> tuple[list[dict[str, Any]], bool, st
             raise ValueError("中转站返回的模型列表格式无法识别")
         if payload.get("has_more") is True:
             raw_last = payload.get("last_id")
-            if isinstance(raw_last, str) and raw_last.strip():
-                has_more = True
-                last_id = raw_last.strip()
+            if not isinstance(raw_last, str) or not raw_last.strip():
+                raise ValueError("中转站模型目录缺少分页标记")
+            has_more = True
+            last_id = raw_last.strip()
     else:
         raise ValueError("中转站返回的模型列表格式无法识别")
 
     assert isinstance(raw_entries, list)
     items: list[dict[str, Any]] = []
+    has_valid_id = False
     for entry in raw_entries:
-        if isinstance(entry, str):
-            model_id = entry.strip()
-            if _CONFIG_DEFAULTS.is_valid_model_name(model_id):
-                items.append({"id": model_id, "display_name": model_id})
+        model = ProviderModel.from_catalog(entry)
+        if model is None:
             continue
-        if not isinstance(entry, dict):
+        has_valid_id = True
+        if not ProviderModel.supports_engine(engine, entry):
             continue
-        if entry.get("available") is False or entry.get("enabled") is False:
-            continue
-        raw_id = entry.get("id")
-        if not isinstance(raw_id, str) or not raw_id.strip():
-            raw_id = entry.get("model")
-        if not isinstance(raw_id, str):
-            continue
-        model_id = raw_id.strip()
-        if not _CONFIG_DEFAULTS.is_valid_model_name(model_id):
-            continue
-        raw_display = entry.get("display_name")
-        display_name = (
-            raw_display.strip() if isinstance(raw_display, str) and raw_display.strip() else model_id
-        )
         item: dict[str, Any] = {
-            "id": model_id,
-            "display_name": display_name,
+            "id": model.model,
+            "display_name": model.display_name,
+            "capabilities": asdict(model.capabilities),
+            "capability_summary": model.capabilities.summary(),
         }
-        raw_types = entry.get("supported_endpoint_types")
+        raw_types = entry.get("supported_endpoint_types") if isinstance(entry, dict) else None
         if isinstance(raw_types, list):
             item["supported_endpoint_types"] = [
                 str(t).strip() for t in raw_types if isinstance(t, str) and t.strip()
             ]
         items.append(item)
+    if raw_entries and not has_valid_id:
+        raise ValueError("中转站模型目录没有有效的模型 ID")
     return items, has_more, last_id
 
 
@@ -531,7 +523,7 @@ class ProviderModelsService:
                         return _fail(f"中转站返回异常状态（HTTP {status}）{detail_part}")
 
                     try:
-                        page_items, has_more, last_id = _extract_model_page(payload)
+                        page_items, has_more, last_id = _extract_model_page(payload, req.engine)
                     except ValueError as exc:
                         return _fail(str(exc))
 
@@ -557,12 +549,14 @@ class ProviderModelsService:
                             detail_part = f"：{next_snippet}" if next_snippet else ""
                             return _fail(f"拉取模型分页失败（HTTP {next_status}）{detail_part}")
                         try:
-                            next_items, has_more, last_id = _extract_model_page(next_payload)
+                            next_items, has_more, last_id = _extract_model_page(next_payload, req.engine)
                         except ValueError as exc:
                             return _fail(str(exc))
                         for item in next_items:
                             merged.setdefault(item["id"], item)
 
+                    if has_more:
+                        return _fail("中转站模型目录分页重复或超出上限")
                     sorted_items = sorted(merged.values(), key=lambda entry: str(entry["id"]))
                     return {
                         "ok": True,

@@ -25,6 +25,7 @@ from ..config_defaults import (
     DEFAULT_CODEX_MODEL,
     DEFAULT_CODEX_PROVIDER_ID,
     DEFAULT_CODEX_PROVIDER_NAME,
+    codex_catalog_url,
     extract_claude_template_defaults,
     extract_codex_template_defaults,
     normalize_config_for_sync,
@@ -132,6 +133,16 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     existing_base_url = provider.get("base_url")
     if claim_base_url:
         provider["base_url"] = claim_base_url
+        same_provider = claim_base_url.rstrip("/") == str(existing_base_url).strip().rstrip("/")
+        if not same_provider:
+            # Header values, environment references and query parameters belong to the old relay.
+            for field in ("http_headers", "env_http_headers", "experimental_bearer_token", "query_params"):
+                provider.pop(field, None)
+        catalog = codex_catalog_url(claim_base_url, provider.get("model_catalog_url") if same_provider else None)
+        if catalog:
+            provider["model_catalog_url"] = catalog
+        else:
+            provider.pop("model_catalog_url", None)
     elif isinstance(existing_base_url, str) and existing_base_url.strip():
         trimmed_base_url = existing_base_url.strip()
         if trimmed_base_url != existing_base_url:

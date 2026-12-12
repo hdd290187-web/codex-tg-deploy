@@ -203,6 +203,7 @@ def parse_gateway_manifest(raw: bytes) -> GatewayManifest:
         size=size,
         sdk=sdk,
         published_at=published_at,
+        notes=str(data["notes"])[:800] if isinstance(data.get("notes"), str) else "",
     )
 
 

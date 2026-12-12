@@ -1,6 +1,14 @@
-# Codex TG Deployment Center & Gateway (v3.1.3)
+# Codex TG Deployment Center & Gateway (v3.2.0)
 
 面向**纯海外自有 Linux VPS（零代理直连）**的轻量一次性部署与签名发布中心 + 双引擎（**Codex** & **Claude Code**）Telegram 总指挥网关。
+
+### 给朋友部署
+
+1. 在部署中心绑定朋友自己的 Telegram Bot 和用户 ID，留空可选的中转站凭据，生成一次性安装命令。通过私密渠道发给机主，每台机器单独生成。
+2. 机主在自己的 Linux VPS 上检查并执行命令。安装后在 Bot 私聊的 `/settings` 中填写自己的中转站地址与 Key。Gateway 从本机配置向 Codex 注入 `CODEX_TG_API_KEY`，无需创建 `auth.json`。公共模板不含私人 Key。
+3. 发送 `/status` 和 `/diagnose` 核对服务状态。之后运行、会话和文件都在这台 VPS 上。用 `/update check` 查看已签名的新版本，确认后按需更新。用 `/syncconfig` 单独同步公共模板。
+
+**权限提醒** 默认配置允许引擎在服务账户权限下直接操作系统，安装脚本以 root 运行。只在机主知情并同意的专用 VPS 上部署，保护好 Bot Token 和绑定的 Telegram 账户。
 
 ---
 
@@ -14,7 +22,7 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 │                                                                            │
 │  [Nginx]                                                                   │
 │   ├─ /codex-deploy/releases/*   ── alias + sendfile 静态直出（不经 Python）  │
-│   │    ├─ latest.json(.sig) & codex-tg-3.1.3.tar.gz (~100-250 KB 源码包)    │
+│   │    ├─ latest.json(.sig) & codex-tg-3.2.0.tar.gz (签名清单与源码包)      │
 │   │    └─ components.json(.sig) & history/components-*.json(.sig)          │
 │   └─ /codex-deploy/*            ── 反代至 127.0.0.1:8787                    │
 │        └─ codex-deploy.service (非特权 User=codex-deploy，隔离 release 私钥) │
@@ -67,9 +75,9 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 | 官方基线版本 | `openai-codex==0.174.0` + `openai-codex-cli-bin==0.174.0`（PyPI 官方源 + SHA-256 校验） | `stable 2.1.332`（Anthropic GCS 官方通道 + SHA-256 校验） |
 | 传输与协议 | `wire_api = "responses"`，默认走稳定 HTTP SSE（中转站确认支持时可按需启用 `supports_websockets = true`） | 双向 `stream-json`，开启 `--autocompact` 与 `--forward-subagent-text` |
 | 全权执行基线 | `approval_policy = "never"`、`sandbox_mode = "danger-full-access"`、`web_search = "live"` | `permissions.defaultMode = "bypassPermissions"` + `--dangerously-skip-permissions` |
-| 默认模型与 Effort | `gpt-6.2-sol` · `high` / `medium` Verbosity（支持 8 档：`none/minimal/low/medium/high/xhigh/max/ultra` 及独立 Plan Effort） | `sonnet` · `high`（支持 5 档：`low/medium/high/xhigh/max`，放通 `opus[1m]`/`sonnet[1m]` 等方括号模型名） |
-| 生态与特性开关 | `[features]` 精简至非默认必要项（`memories`、`multi_agent_v2`）；`[agents]` `max_threads = 6`，白名单支持 `0.174.0` `default_subagent_model`/`default_subagent_reasoning_effort`/`interrupt_message` | `--setting-sources` 完整加载用户与项目级 `CLAUDE.md`、`AGENTS.md`、Skills、Plugins、Hooks；移除空 `modelSettings`/`mcpServers`，开启 `autoCompactEnabled` / `autoMemoryEnabled` / `fileCheckpointingEnabled` / `showThinkingSummaries` |
-| 上下文管理 | 上下文窗口与自动压缩阈值默认由 Codex Runtime 按所选模型自适应（可按需手动覆写），支持 `/compact` 原生压缩 | 自动压缩开启，`/compact` 诚实汇报 `--autocompact` 状态与实时 Token 占用 |
+| 默认模型与 Effort | 主模型 `gpt-6.3-astra`，审查模型 `gpt-6.2-sol`；推理和计划均为 `xhigh`，Verbosity 为 `medium` | `sonnet` · `high`（支持 5 档：`low/medium/high/xhigh/max`，放通 `opus[1m]`/`sonnet[1m]` 等方括号模型名） |
+| 生态与特性开关 | `[features]` 开启 `api_key_model_discovery`、`image_generation`、`goals`、`memories`、`multi_agent_v2`，`[agents]` 的 `max_threads = 6` | 加载用户与项目级 `CLAUDE.md`、`AGENTS.md`、Skills、Plugins、Hooks，开启 `autoCompactEnabled`、`autoMemoryEnabled`、`fileCheckpointingEnabled`、`showThinkingSummaries` |
+| 上下文管理 | 默认窗口 `872000`，自动压缩阈值 `740000`；可手动 `/compact`，实际容量取决于模型和中转站 | 自动压缩开启，`/compact` 诚实汇报 `--autocompact` 状态与实时 Token 占用 |
 
 ---
 
@@ -92,38 +100,43 @@ v3.0 彻底移除历史代理组件（Mihomo/PySocks）、离线 Wheelhouse 镜�
 
 | 命令 | 用法与说明 |
 | :--- | :--- |
-| `/goal` | 查看活跃 Goal，或 `/goal <目标> [--max-turns N] [--token-budget N] [--max-budget-usd X]` 启动长任务；支持 `/goal pause`、`/goal clear` |
-| `/steer` | `/steer <纠偏指令>` 向运行中任务实时纠偏（亦可直接 Reply 进度卡片） |
-| `/stop` | 优雅中断当前工作区正在运行的任务 |
-| `/compact` | 触发上下文压缩（Codex 执行原生压缩；Claude 汇报自动压缩状态与实时 Token 占用） |
+| `/help` | 查看当前版本和按用途分组的完整命令 |
+| `/status` | 查看当前目录、引擎、活跃任务、队列、Goal、上下文及更新状态 |
 | `/new` | 为当前工作区创建全新会话 |
 | `/sessions` | 分页浏览并切换当前引擎的历史会话 |
 | `/cd` | 查看当前目录，或 `/cd <路径>` 切换工作目录（私聊自动按目录恢复/隔离会话） |
+| `/models` | 切换模型。查看目录声明的上下文、图片输入、生图和工具能力。缺失的信息显示为未知，查询不会发起推理 |
+| `/context` | 查看引擎报告的当前用量、占比、剩余量和本工作区当前引擎最近 5 条成功压缩记录。支持刷新与手动压缩 |
+| `/goal` | 查看活跃 Goal，或 `/goal <目标> [--max-turns N] [--token-budget N] [--max-budget-usd X]` 启动长任务。支持 `/goal pause`、`/goal clear` |
+| `/stop` | 优雅中断当前工作区正在运行的任务 |
 | `/queue` | 查看当前工作区等待队列，或 `/queue clear` 清空等待队列（不影响运行中任务） |
-| `/batch` | 开启多文件手动聚合批次（配合 `/run` 提交、`/cancel` 取消；相册与连续突发上传也会自动聚合） |
+| `/tasks` | 查看当前工作区的任务历史，或 `/tasks <任务ID>` 查看详情并在失败或中断后确认重试 |
 | `/files` | 查看近期成品文件列表并支持安全重发（状态待确认时触发二次确认） |
-| `/tasks` | 查看近期任务历史，或 `/tasks <任务ID>` 查看详情并在失败/中断状态手动重试 |
-| `/status` | 查看 Gateway/引擎版本、当前目录、活跃 Goal 及双引擎实时 Token 占用 |
 | `/settings` | 打开 ≤ 2 层统一设置面板：切换引擎、动态拉取或自定义模型、Effort / Plan Effort、中转站凭据、前置指令与已绑定群组管理 |
-| `/syncconfig` | 同步部署中心签名配置模板（`/syncconfig [status\|export\|local\|template]`），支持 `tomlkit` AST 三方合并、冲突交互裁决与脱敏导出 |
-| `/update` | 打开升级面板或 `/update [normal\|force\|gateway\|codex\|claude\|all]`，升级前自动创建加密备份并由独立 `codex-tg-update@<mode>.service` 原子切换 |
+| `/diagnose` | 后台检查内存、磁盘、SQLite 与 WAL、systemd、引擎和签名清单，不调用模型 |
+| `/update` | 与 `/update check` 一样只检查本机版本、已验签版本和更新说明。可用按钮或 `/update all` 升级全部，也支持 `normal`、`force`、`gateway`、`codex`、`claude`。按组件独立备份与回滚 |
 
-### 4.2 辅助与运维命令（7 项）
+### 4.2 辅助与运维命令（11 项）
 
 | 命令 | 用法与说明 |
 | :--- | :--- |
-| `/start` | 显示 v3.0 快速使用指引 |
+| `/start` | 显示和 `/help` 相同的快速使用指引 |
+| `/retry` | 发送 `/retry 42` 或 `/retry #42`，核对可能已经执行的操作再确认。相同原任务只会创建一个重试任务 |
+| `/steer` | `/steer <纠偏指令>` 向运行中任务实时纠偏，也可以直接回复进度卡片 |
+| `/compact` | Codex 执行原生压缩，Claude 汇报自动压缩状态与实时用量 |
+| `/batch` | 开启多文件手动聚合批次 |
+| `/syncconfig` | 同步已签名的公共模板。支持 `status`、`export`、`local`、`template`，可查看差异、脱敏导出和处理冲突 |
 | `/bindgroup` | 在开启 Topics 的私密超级群内授权绑定，或 `/bindgroup unbind` 解绑；私聊发送可查看已授权数量 |
 | `/run` | 立即提交当前 `/batch` 手动多文件批次 |
 | `/cancel` | 取消当前待输入配置项或待提交批次 |
 | `/sendfile` | `/sendfile <VPS 绝对文件路径>` 登记后台安全发送队列（不阻塞当前任务） |
-| `/diagnose` | 后台一键环境诊断（不调用模型），检测异常权限时提供一键修复确认按钮 |
 | `/backup` | 管理 AES-256-GCM 加密配置备份：`/backup`（交互恢复面板）、`/backup create`、`/backup list` |
 
 ---
 
 ## 5. 高可靠底座能力
 
+- **断电与断网恢复** 重启后继续处理未开始的队列。已经开始但结果不确定的任务会标记中断，等待机主核对并确认重试。已保存的结果在网络恢复后补发，极端情况下 Telegram 已接收但本机尚未记录回执，可能收到重复消息。
 - **AES-GCM 耐用入站缓冲**：Telegram 入站文本、媒体与多文件批次加密持久化落盘，进程重启不丢失。
 - **多文件 / 相册 / Batch 聚合**：自动合并媒体组（Album）与短时间连续突发附件，也支持 `/batch` → 上传多个文件 → `/run` 手动提交。
 - **Stdio MCP 安全文件交付**：
@@ -169,8 +182,8 @@ CODEX_DEPLOY_BOOTSTRAP_PASSWORD='<strong-passphrase>' \
   .venv/bin/python release-tools/bootstrap_center.py \
     --public-base-url https://<your-domain>/codex-deploy
 
-# 3. 打包并签名轻量 Gateway Release（~100-250 KB）
-.venv/bin/python release-tools/release.py release --version 3.1.3
+# 3. 打包并签名 Gateway Release
+.venv/bin/python release-tools/release.py release --version 3.2.0
 
 # 4. 沙箱自检并签发初始 components.json(.sig)
 .venv/bin/python release-tools/component_sync_cli.py bootstrap
@@ -185,31 +198,17 @@ systemctl enable --now codex-deploy.service \
 
 ---
 
-## 7. 从 v2.4.1 升级迁移到 v3.1.1 指南
+## 7. 安装与更新 v3.2.0
 
-### 7.1 免重填凭据一键就地迁移（推荐，v3.1.1 新增）
+### 7.1 重新安装
 
-对于已部署 `v2.4.1` 且位于**海外直连网络**的 Linux VPS，无需重新绑定 Telegram Bot 或重新填写中转站 API Key，以 `root` 执行一条命令即可原地无损升级至 `v3.1.1`：
+1. 先确认没有正在执行的任务，备份现有配置和重要文件。换机时停掉旧机上使用同一 Bot 的服务，避免两个网关同时轮询。
+2. 在部署中心生成新的一次性安装命令，由机主在目标 VPS 以 `root` 执行。安装链接含短期凭据，不要公开分享。覆盖安装会保留已有 SQLite 数据和会话，沿用旧工作区时请到 `/settings` 核对模型和推理强度。
+3. 安装后在 Telegram 查看 `/status`、`/models` 和 `/diagnose`。如果中转站未提供默认模型，选择该站实际支持的模型。仅启用配置开关不会增加服务端能力。
 
-```bash
-curl -fsSL https://gpt.cevyo.com/codex-deploy/migrate-v3.sh | bash
-```
+### 7.2 后续更新
 
-> 自建 Deployment Center 请将域名替换为你的 `PUBLIC_BASE_URL`（例如 `https://<your-domain>/codex-deploy/migrate-v3.sh`），亦可在部署中心首页右侧边栏展开「从 v2.x 老版本一键迁移」一键复制。若机器已是 `v3.x`，脚本会安全提示直接在 Telegram 使用 `/update` 升级（如需强制执行可附加 `--force`）。
-
-迁移脚本 [migrate-v3.sh](installer/migrate-v3.sh) 配合 [migrate_helper.py](gateway/codex_tg/updater/migrate_helper.py) 自动完成：
-- **零改动直连预检**：剥离全部代理环境变量直连探测 Telegram API 与 Release 源；无法直连海外网络的机器立即安全中止、零磁盘改动，原有 `v2.4.1` 完好运行。
-- **全量 `0700` 冷备与 SQLite 热备**：变更前完整备份旧版 `env`、systemd 单元、`telegram-proxy.conf`、旧代理目录与 `gateway.db`（含停服后字节级快照），任意步骤或自检失败自动原子回滚恢复原 `v2.4.1` 服务。
-- **免重填凭据与工作区无损继承**：使用本机 `/etc/codex-tg-release.pub` Ed25519 强验签拉取 `v3.1.1` 与官方 Codex/Claude 组件，原样保留 Bot Token、`ALLOWED_*`、中转站凭据、`credentials.json`、`auth.json`、`~/.codex/sessions`、`~/.claude` 与业务目录，自动安装 `/etc/codex-tg-config.pub`、清洗旧代理/Mihomo/Tavily/`ResponsesAdapter` 配置残留，并通过 SQLite 显式迁移 `v5` 自动回填 `dm:<chat_id>` 工作区与 `dm_cwd_sessions` 历史会话。
-- **健康验收后再清理旧代理**：确认新 Gateway 自检与 `/health` 通过后，彻底停用并删除旧 `codex-tg-proxy*`、`/opt/codex-tg-proxy` 与 `codex-tg.service.d/telegram-proxy.conf`。
-
-### 7.2 覆盖重装升级（重新配置凭据场景）
-
-如需在 `v2.4.1` 海外 VPS 上更换 Bot 或中转站凭据，亦可直接重跑 Deployment Center 首页生成的新一键安装命令覆盖升级：
-
-1. 在已升级至 v3.1.1 的 Deployment Center 面板完成登录与表单配置，生成一次性安装命令并在目标 VPS 以 `root` 执行。
-2. 安装脚本 [install.sh](installer/install.sh) 会自动备份旧配置与旧代理 drop-in、保留 `/root/.codex` 与 `/root/.claude` 历史会话及既有 SQLite 数据（自动完成 `v1 → v5` 迁移）、构建隔离 `.venv` 并校验安装官方组件；待自检与 `/health` 全部通过后彻底清理旧代理单元、`/opt/codex-tg-proxy` 与 `telegram-proxy.conf`，失败自动原子回滚。
-3. 升级完成后，在 Telegram 发送 `/status` 与 `/diagnose` 确认双引擎版本、配置模板同步与连通性正常。
+发布中心会保存带签名的版本清单、更新说明和配置模板。机主在 Telegram 打开 `/update`，核对可用版本再选择组件。显示「未验证」时，先用 `/diagnose` 检查连通性和发布公钥。组件更新完成后，按需使用 `/syncconfig` 查看并合并公共模板。同步会保留本机指定的中转站和配套目录。
 
 ---
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import validate_directory
+from ..context_history import recent_compactions
 from ..engine.protocol import AttachmentRef, CompactOutcome, SteerOutcome
 from ..storage import WorkspaceRecord
 from ..ui.formatters import (
@@ -32,19 +33,22 @@ from .menus import OpsMenuService, SettingsMenuService
 
 _COMPACT_HEADLINES: dict[CompactOutcome, str] = {
     CompactOutcome.COMPACTED: "🗜️ 上下文压缩完成",
-    CompactOutcome.AUTO_MANAGED: "🗜️ 自动压缩已启用（无需伪造总结压缩）",
+    CompactOutcome.AUTO_MANAGED: "自动压缩由引擎管理",
     CompactOutcome.NOOP: "🗜️ 当前会话无需压缩",
     CompactOutcome.UNSUPPORTED: "🗜️ 当前引擎不支持手动压缩",
     CompactOutcome.FAILED: "🗜️ 上下文压缩失败",
 }
 
 _START_GUIDE = (
-    "👋 欢迎使用 Codex TG Gateway v3.0\n\n"
-    "• 工作区隔离：私聊通过 /cd 自动按目录隔离并恢复上下文；私密超级群开启 Topics 后发送 /bindgroup，每个 Topic 独立并发运行。\n"
-    "• 长任务与纠偏：/goal 启动持久化长任务；运行中发送 /steer <指令> 或直接回复进度卡片即可实时纠偏；/stop 优雅中断；/compact 压缩上下文。\n"
-    "• 会话与队列：/new 新建会话 · /sessions 切换历史 · /queue 查看/清空队列 · /batch 多文件批次。\n"
-    "• 状态与设置：/status 查看版本、Goal 与双引擎实时 Token 占用；所有引擎、模型、Effort、中转站凭据、前置指令与群组管理统一在 /settings。\n"
-    "• 运维工具：/files · /sendfile · /tasks · /syncconfig · /backup · /diagnose · /update。"
+    "直接发消息开始任务。回复进度卡片可补充指令。\n\n"
+    "会话\n/new 新建 · /sessions 切换 · /cd 目录\n"
+    "/models 模型与能力 · /context 用量与历史 · /compact 压缩\n\n"
+    "任务\n/goal 目标 · /steer 补充指令 · /stop 停止\n"
+    "/queue 队列 · /tasks 记录 · /retry 任务编号\n\n"
+    "文件\n/batch 收集 · /run 提交 · /cancel 取消\n"
+    "/files 成品 · /sendfile 绝对路径\n\n"
+    "管理\n/status 状态 · /settings 设置 · /bindgroup 绑定群组\n"
+    "/diagnose 诊断 · /backup 备份 · /syncconfig 同步模板 · /update 更新"
 )
 
 
@@ -76,13 +80,23 @@ class CommandRouter:
         if cmd not in SUPPORTED_COMMANDS:
             await self.ctx.send(
                 chat_id,
-                "不支持的命令。请使用 /start 查看命令说明，或在 /settings 中调整引擎、模型、Effort、凭据与群组设置。",
+                "不支持的命令。用 /help 或 /start 查看全部命令，/settings 调整设置。",
                 topic_id=topic_id,
             )
             return
 
-        if cmd == "/start":
-            await self.ctx.send(chat_id, _START_GUIDE, topic_id=topic_id)
+        if cmd in {"/start", "/help"}:
+            await self.ctx.send(chat_id, f"Codex TG v{self.ctx.config.version}\n{_START_GUIDE}", topic_id=topic_id)
+        elif cmd == "/models":
+            await self.settings_menu.show_model_panel(workspace, chat_id, topic_id=topic_id)
+        elif cmd == "/context":
+            await self.show_context(workspace, chat_id, topic_id=topic_id)
+        elif cmd == "/retry":
+            raw_id = arg.removeprefix("#")
+            if not raw_id.isascii() or not raw_id.isdecimal() or len(raw_id) > 18:
+                await self.ctx.send(chat_id, "用法：/retry 任务编号，例如 /retry 42。用 /tasks 查看编号。", topic_id=topic_id)
+                return
+            await self.ops_menu.confirm_retry(workspace, chat_id, int(raw_id), topic_id=topic_id)
         elif cmd == "/goal":
             await self._cmd_goal(workspace, chat_id, arg, sender_id, topic_id=topic_id)
         elif cmd == "/steer":
@@ -236,6 +250,24 @@ class CommandRouter:
             chat_id,
             "⏹️ 已登记中断请求，正在优雅停止当前工作区任务。" if stopped else "当前工作区没有正在执行的任务。",
             topic_id=topic_id,
+        )
+
+    async def show_context(
+        self, workspace: WorkspaceRecord, chat_id: int, *, topic_id: int | None, message_id: int | None = None
+    ) -> None:
+        usage = self.ctx.workspace_usage_for_engine(workspace, workspace.engine)
+        records = await recent_compactions(self.ctx.storage, workspace.workspace_key, workspace.engine)
+        lines = [
+            f"上下文 · {workspace.engine} · {workspace.model or '默认'}",
+            format_token_usage(usage),
+        ]
+        if usage and usage.context_window:
+            lines.append(f"剩余约 {max(0, usage.context_window - usage.effective_total_tokens):,} tokens")
+        lines.extend(["", "本工作区最近压缩记录", *(records or ["暂无已完成的压缩"])])
+        await self.ctx.send_or_edit_keyboard(
+            chat_id, "\n".join(lines),
+            [[{"text": "刷新用量", "callback_data": "ctx:refresh"}, {"text": "压缩上下文", "callback_data": "ctx:compact"}]],
+            topic_id=topic_id, message_id=message_id,
         )
 
     async def _cmd_compact(self, workspace: WorkspaceRecord, chat_id: int, *, topic_id: int | None = None) -> None:

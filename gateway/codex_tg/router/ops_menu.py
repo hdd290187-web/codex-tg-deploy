@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..artifacts import ArtifactError
 from ..diagnostics import diagnose
-from ..storage import WorkspaceRecord
+from ..storage import WorkspaceRecord, make_dm_workspace_key, make_topic_workspace_key
 from ..ui.formatters import humanize_error
 from ._ops_actions import (
     RETRYABLE_TASK_STATES,
@@ -22,6 +22,7 @@ from ._ops_actions import (
     run_start_update,
 )
 from .context import RouterContext
+from .update_panel import update_preview
 
 
 class OpsMenuService:
@@ -87,7 +88,7 @@ class OpsMenuService:
             await self.ctx.send_keyboard(
                 chat_id,
                 f"文件 F{artifact_id}（{item['name']}）上次发送结果待确认，重发可能造成重复文件。\n确认重新发送？",
-                [[{"text": "确认重发", "callback_data": f"ops:confirm:{token}"}, {"text": "取消", "callback_data": "ops:cancel"}]],
+                [[{"text": "确认重发", "callback_data": f"ops:confirm:{token}"}, {"text": "取消", "callback_data": f"ops:cancel:{token}"}]],
                 topic_id=topic_id,
             )
             return
@@ -98,17 +99,22 @@ class OpsMenuService:
         else:
             await self.ctx.send(chat_id, f"文件 F{artifact_id} 当前状态不可重发。", topic_id=topic_id)
 
+    def _task_workspace(self, chat_id: int, topic_id: int | None) -> str:
+        if chat_id == self.ctx.config.allowed_chat_id and topic_id is None:
+            return make_dm_workspace_key(chat_id)
+        return make_topic_workspace_key(chat_id, topic_id or 0)
+
     async def show_tasks(
         self, chat_id: int, argument: str = "", *, topic_id: int | None = None, message_id: int | None = None
     ) -> None:
         if argument.strip():
             cleaned = argument.strip().lstrip("#")
-            if not cleaned.isdigit():
+            if not cleaned.isascii() or not cleaned.isdecimal() or len(cleaned) > 18:
                 await self.ctx.send(chat_id, "用法：/tasks [任务ID]", topic_id=topic_id)
                 return
             await self.show_task_detail(chat_id, int(cleaned), topic_id=topic_id)
             return
-        rendered = await render_tasks_list(self.ctx, chat_id)
+        rendered = await render_tasks_list(self.ctx, chat_id, self._task_workspace(chat_id, topic_id))
         if rendered is None:
             await self.ctx.send(chat_id, "暂无任务历史记录。", topic_id=topic_id)
             return
@@ -117,10 +123,28 @@ class OpsMenuService:
             chat_id, text, keyboard, message_id=message_id, topic_id=topic_id
         )
 
+    async def confirm_retry(
+        self, workspace: WorkspaceRecord, chat_id: int, tid: int, *, topic_id: int | None
+    ) -> None:
+        row = await self.ctx.storage.tasks.atask(tid, chat_id)
+        if not row or row.get("workspace_key") != workspace.workspace_key or row.get("status") not in RETRYABLE_TASK_STATES:
+            await self.ctx.send(chat_id, "仅可重试当前工作区内失败或中断的任务。", topic_id=topic_id)
+            return
+        token = self.ctx.register_confirm(
+            kind="retry_task", chat_id=chat_id, workspace_key=workspace.workspace_key,
+            topic_id=topic_id, payload={"task_id": tid},
+        )
+        await self.ctx.send_keyboard(
+            chat_id,
+            f"重试任务 #{tid}？此前的操作可能已经部分完成，请先检查结果，避免重复执行。",
+            [[{"text": "确认重试", "callback_data": f"ops:confirm:{token}"}, {"text": "取消", "callback_data": f"ops:cancel:{token}"}]],
+            topic_id=topic_id,
+        )
+
     async def show_task_detail(
         self, chat_id: int, task_id: int, *, topic_id: int | None = None
     ) -> None:
-        rendered = await render_task_detail(self.ctx, chat_id, task_id)
+        rendered = await render_task_detail(self.ctx, chat_id, task_id, self._task_workspace(chat_id, topic_id))
         if rendered is None:
             await self.ctx.send(chat_id, f"未找到任务 #{task_id}。", topic_id=topic_id)
             return
@@ -134,10 +158,14 @@ class OpsMenuService:
         self, callback_id: str, data: str, chat_id: int, *, topic_id: int | None = None
     ) -> None:
         parts = data.split(":")
-        if len(parts) != 3 or not parts[2].isdigit():
+        if len(parts) != 3 or not parts[2].isascii() or not parts[2].isdecimal() or len(parts[2]) > 18:
             await self.ctx.answer_callback(callback_id, "无效的任务按钮", show_alert=True)
             return
         action, task_id = parts[1], int(parts[2])
+        task = await self.ctx.storage.tasks.atask(task_id, chat_id)
+        if not task or task["workspace_key"] != self._task_workspace(chat_id, topic_id):
+            await self.ctx.answer_callback(callback_id, "当前工作区没有该任务。", show_alert=True)
+            return
         if action == "detail":
             await self.ctx.answer_callback(callback_id)
             detail = self.ctx.scheduler.detail_for_task(task_id)
@@ -219,11 +247,12 @@ class OpsMenuService:
         self, chat_id: int, argument: str = "", *, topic_id: int | None = None, message_id: int | None = None
     ) -> None:
         mode = argument.strip().lower()
-        if not mode:
+        if mode in {"", "check"}:
             await self.ctx.send_or_edit_keyboard(
                 chat_id,
-                "⬆️ 组件升级中心\n升级前会自动创建加密备份，并由独立 updater 负责原子切换与失败回滚。",
+                await update_preview(self.ctx),
                 [
+                    [{"text": "一键升级全部", "callback_data": "upd:all"}, {"text": "刷新版本", "callback_data": "upd:check"}],
                     [{"text": "更新 Gateway", "callback_data": "upd:normal"}, {"text": "强制重装 Gateway", "callback_data": "upd:force"}],
                     [{"text": "升级 Codex", "callback_data": "upd:codex"}, {"text": "升级 Claude", "callback_data": "upd:claude"}],
                 ],
@@ -277,11 +306,15 @@ class OpsMenuService:
                 await self.ctx.send_keyboard(
                     chat_id,
                     f"确定恢复加密备份 `{parts[2]}`？恢复前会自动创建当前状态快照。",
-                    [[{"text": "确认恢复", "callback_data": f"ops:confirm:{tok}"}, {"text": "取消", "callback_data": "ops:cancel"}]],
+                    [[{"text": "确认恢复", "callback_data": f"ops:confirm:{tok}"}, {"text": "取消", "callback_data": f"ops:cancel:{tok}"}]],
                     topic_id=topic_id,
                 )
             return True
         if data.startswith("upd:"):
+            if data == "upd:check":
+                await self.ctx.answer_callback(callback_id, "正在检查版本")
+                await self.handle_update(chat_id, "check", topic_id=topic_id, message_id=message_id)
+                return True
             await self.ctx.answer_callback(callback_id, "正在校验并启动 updater…")
             await run_start_update(self.ctx, self._update_launcher, chat_id, data.split(":", 1)[1], topic_id=topic_id)
             return True
@@ -296,34 +329,22 @@ class OpsMenuService:
         action = parts[1] if len(parts) > 1 else ""
         arg = parts[2] if len(parts) > 2 else ""
         if action == "cancel":
+            if arg:
+                self.ctx.pop_confirm(arg)
             await self.ctx.answer_callback(callback_id, "已取消")
             await self.ctx.edit_keyboard(chat_id, message_id, "操作已取消。", [])
             return True
-        if action == "file" and arg.isdigit():
+        if action == "file" and arg.isascii() and arg.isdecimal() and len(arg) <= 18:
             await self.ctx.answer_callback(callback_id)
             await self._handle_file_resend(workspace, chat_id, int(arg), topic_id=topic_id)
             return True
-        if action == "task" and arg.isdigit():
+        if action == "task" and arg.isascii() and arg.isdecimal() and len(arg) <= 18:
             await self.ctx.answer_callback(callback_id)
             await self.show_task_detail(chat_id, int(arg), topic_id=topic_id)
             return True
-        if action == "retry" and arg.isdigit():
-            tid = int(arg)
-            row = await self.ctx.storage.tasks.atask(tid, chat_id)
-            if row is None or str(row.get("status") or "") not in RETRYABLE_TASK_STATES:
-                await self.ctx.answer_callback(callback_id, "该任务当前状态不可手动重试", show_alert=True)
-                return True
-            tok = self.ctx.register_confirm(
-                kind="retry_task", chat_id=chat_id, workspace_key=workspace.workspace_key,
-                topic_id=topic_id, payload={"task_id": tid},
-            )
+        if action == "retry" and arg.isascii() and arg.isdecimal() and len(arg) <= 18:
             await self.ctx.answer_callback(callback_id)
-            await self.ctx.send_keyboard(
-                chat_id,
-                f"确定在当前工作区（引擎 {workspace.engine}，目录 {workspace.cwd}）重新提交任务 #{tid}？",
-                [[{"text": "确认重试", "callback_data": f"ops:confirm:{tok}"}, {"text": "取消", "callback_data": "ops:cancel"}]],
-                topic_id=topic_id,
-            )
+            await self.confirm_retry(workspace, chat_id, int(arg), topic_id=topic_id)
             return True
         if action == "repair":
             tok = self.ctx.register_confirm(
@@ -333,7 +354,7 @@ class OpsMenuService:
             await self.ctx.send_keyboard(
                 chat_id,
                 "确定修复 Gateway 运行目录（上传/日志/交付仓库）权限为 0700？",
-                [[{"text": "确认修复", "callback_data": f"ops:confirm:{tok}"}, {"text": "取消", "callback_data": "ops:cancel"}]],
+                [[{"text": "确认修复", "callback_data": f"ops:confirm:{tok}"}, {"text": "取消", "callback_data": f"ops:cancel:{tok}"}]],
                 topic_id=topic_id,
             )
             return True

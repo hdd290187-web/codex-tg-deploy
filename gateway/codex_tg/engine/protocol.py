@@ -239,7 +239,7 @@ class TurnRequest:
 
 @dataclass(frozen=True, slots=True)
 class TurnResult:
-    """Final outcome of a turn or goal run."""
+    """Final outcome, with live context separate from cumulative billing usage."""
 
     engine_id: EngineId
     session_id: str
@@ -252,6 +252,7 @@ class TurnResult:
     started_at: float | None = None
     completed_at: float | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    context_usage: TokenUsage | None = None
 
 
 @dataclass(frozen=True, slots=True)

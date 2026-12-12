@@ -34,16 +34,17 @@ def test_fresh_database_pragmas_schema_and_idempotent_migrations(tmp_path: Path)
     db_path = tmp_path / "gateway.db"
     with UnifiedStorage(db_path, busy_timeout_ms=7500) as storage:
         assert storage.healthy() is True
-        assert storage.schema_version() == LATEST_SCHEMA_VERSION == 5
+        assert storage.schema_version() == LATEST_SCHEMA_VERSION == 6
 
         applied = storage.applied_migrations()
-        assert [m.version for m in applied] == [1, 2, 3, 4, 5]
+        assert [m.version for m in applied] == [1, 2, 3, 4, 5, 6]
         assert [m.name for m in applied] == [
             "v1_unified_core_schema",
             "v2_workspaces_groups_dm_cwd",
             "v3_goals_and_runtime_indexes",
             "v4_sanitize_goal_metadata",
             "v5_backfill_legacy_chat_workspaces",
+            "v6_task_recovery",
         ]
         for record, definition in zip(applied, MIGRATIONS, strict=True):
             assert record.checksum == compute_migration_checksum(definition)
@@ -53,7 +54,7 @@ def test_fresh_database_pragmas_schema_and_idempotent_migrations(tmp_path: Path)
             assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
             assert int(conn.execute("PRAGMA foreign_keys").fetchone()[0]) == 1
             assert int(conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 7500
-            assert int(conn.execute("PRAGMA synchronous").fetchone()[0]) == 1  # NORMAL
+            assert int(conn.execute("PRAGMA synchronous").fetchone()[0]) == 2  # FULL
 
             tables = {
                 str(row[0])
@@ -140,28 +141,29 @@ def test_incremental_target_version_and_atomic_rollback_on_failure(tmp_path: Pat
         assert [m.version for m in applied_v4] == [4]
         assert db.schema_version() == 4
 
-        applied_v5 = db.migrate()
+        applied_v5 = db.migrate(target_version=5)
         assert [m.version for m in applied_v5] == [5]
         assert db.schema_version() == 5
 
-        # A failing custom migration v6 must roll back all DDL atomically.
-        def broken_v6(conn: sqlite3.Connection) -> None:
+        assert [m.version for m in db.migrate()] == [6]
+        # A failing custom migration must roll back all DDL atomically.
+        def broken_v7(conn: sqlite3.Connection) -> None:
             conn.execute("CREATE TABLE temp_broken_table (id INTEGER PRIMARY KEY)")
-            raise RuntimeError("boom during v6")
+            raise RuntimeError("boom during v7")
 
         custom_catalog = (
             *MIGRATIONS,
             Migration(
-                version=6,
-                name="v6_broken",
+                version=7,
+                name="v7_broken",
                 description="Intentionally fails mid-transaction",
-                apply=broken_v6,
+                apply=broken_v7,
             ),
         )
-        with pytest.raises(RuntimeError, match="boom during v6"):
+        with pytest.raises(RuntimeError, match="boom during v7"):
             db.migrate(migrations=custom_catalog)
 
-        assert db.schema_version() == 5
+        assert db.schema_version() == 6
         with db.connect() as conn:
             row = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_broken_table'"
@@ -235,7 +237,7 @@ def test_legacy_v241_database_upgrades_losslessly_and_guards_integrity(tmp_path:
         raw.close()
 
     with UnifiedStorage(db_path) as storage:
-        assert storage.schema_version() == 5
+        assert storage.schema_version() == 6
 
         # Legacy chat & task rows are preserved with default values for newly added columns.
         assert storage.sessions.thread_id(9) == "thr_legacy"
@@ -774,6 +776,22 @@ def test_crash_recovery_tasks_deliveries_batches_and_inbox(tmp_path: Path) -> No
         assert u100_done is not None and u100_done.state == "DONE" and u100_done.payload is None
 
 
+def test_pending_reply_survives_pruning_until_acknowledged(tmp_path: Path) -> None:
+    with UnifiedStorage(tmp_path / "pending.db") as storage:
+        storage.sessions.ensure_chat(7, 9)
+        tid, _, _ = storage.tasks.enqueue(7, 9, "thr", "work", [])
+        assert storage.tasks.claim_next()
+        storage.tasks.complete(tid, "result")
+        with storage.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET completed_at=1 WHERE id=?", (tid,))
+        assert storage.prune_old_records(keep_tasks=0)["tasks"] == 0
+        assert storage.tasks.pending_replies()[0]["final_response"] == "result"
+        storage.tasks.acknowledge_reply(tid)
+        storage.tasks.complete(tid, "late duplicate")
+        assert not storage.tasks.pending_replies()
+        assert storage.prune_old_records(keep_tasks=0)["tasks"] == 1
+
+
 def test_prune_old_records_respects_fk_references_and_retention(tmp_path: Path) -> None:
     with UnifiedStorage(tmp_path / "prune.db") as storage:
         storage.sessions.ensure_chat(7, 9)
@@ -967,7 +985,7 @@ async def test_async_repositories_delivered_resend_and_closed_db_guard(tmp_path:
     try:
         assert await storage.ahealthy() is True
         assert await storage.aschema_version() == LATEST_SCHEMA_VERSION
-        assert len(await storage.aapplied_migrations()) == 5
+        assert len(await storage.aapplied_migrations()) == 6
 
         await storage.db.aset_meta_batch({"alpha": "1", "beta": "2"})
         assert await storage.db.aget_meta("alpha") == "1"
@@ -1727,7 +1745,7 @@ def test_migration_v5_backfills_authentic_v241_schema_and_protects_groups(tmp_pa
         raw.close()
 
     with UnifiedStorage(db_path) as storage:
-        assert storage.schema_version() == 5
+        assert storage.schema_version() == 6
         assert storage.inbox.get_offset() == 888
 
         # Normal DM chat 101: both Codex and Claude settings/sessions backfilled accurately.
@@ -1829,7 +1847,7 @@ def test_migration_v5_preserves_existing_v3_workspaces_and_skips_authorized_grou
         )
 
         applied = apply_migrations(conn)
-        assert [m.version for m in applied] == [5]
+        assert [m.version for m in applied] == [5, 6]
         assert applied[0].name == "v5_backfill_legacy_chat_workspaces"
 
         # Existing v3 workspace dm:303 must stay untouched.

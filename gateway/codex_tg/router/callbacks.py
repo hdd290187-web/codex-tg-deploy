@@ -58,6 +58,14 @@ class CallbackRouter:
         ):
             return
 
+        if data in {"ctx:refresh", "ctx:compact"}:
+            await self.ctx.answer_callback(callback_id)
+            if data == "ctx:compact":
+                await self.command_router._cmd_compact(workspace, chat_id, topic_id=topic_id)
+            else:
+                await self.command_router.show_context(workspace, chat_id, topic_id=topic_id, message_id=message_id)
+            return
+
         if data.startswith("task:"):
             await self.ops_menu.handle_task_card_callback(
                 callback_id, data, chat_id, topic_id=topic_id

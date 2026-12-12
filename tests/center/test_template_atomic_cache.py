@@ -18,6 +18,15 @@ from codex_tg import config_defaults
 from .conftest import login_and_get_csrf
 
 
+@pytest.mark.parametrize("header", ["Authorization", "PROXY-authorization", "X-Api-Key", " authorization "])
+def test_credential_headers_are_rejected_without_blocking_actor_flag(header: str) -> None:
+    template = config_defaults.render_codex_config() + "\n[model_providers.codex_tg.http_headers]\n"
+    template += 'x-openai-actor-authorization = "true"\n'
+    assert template_service_mod.validate_template_content("codex", template) == []
+    errors = template_service_mod.validate_template_content("codex", template + f'"{header}" = "opaque"\n')
+    assert any("API Key" in error for error in errors)
+
+
 def test_get_endpoints_never_touch_private_key_and_self_verify(
     center_client: TestClient,
     center_settings: Settings,
@@ -370,9 +379,9 @@ def test_config_defaults_official_default_legacy_detail_and_home_ssr_prefill(
     assert defaults_resp.status_code == 200
     defaults_data = defaults_resp.json()
     assert defaults_data["manifest_version"] == "0"
-    assert defaults_data["codex"]["model"] == "gpt-6.2-sol"
-    assert defaults_data["codex"]["reasoning_effort"] == "high"
-    assert defaults_data["codex"]["plan_reasoning_effort"] == "high"
+    assert defaults_data["codex"]["model"] == "gpt-6.3-astra"
+    assert defaults_data["codex"]["reasoning_effort"] == "xhigh"
+    assert defaults_data["codex"]["plan_reasoning_effort"] == "xhigh"
     assert defaults_data["codex"]["verbosity"] == "medium"
     assert defaults_data["codex"]["baseline_version"] == "0.174.0"
     assert defaults_data["codex"]["efforts"] == list(config_defaults.CODEX_REASONING_EFFORTS)

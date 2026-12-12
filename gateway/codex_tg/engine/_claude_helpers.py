@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final
 
 from .protocol import (
@@ -257,6 +257,8 @@ def handle_system_event(
     event: Mapping[str, Any],
 ) -> list[AgentEvent]:
     """Handle Claude ``system`` records (``init`` and compaction boundaries)."""
+    if event.get("parent_tool_use_id"):
+        return []
     subtype = str(event.get("subtype") or "").strip().lower()
     if subtype == "init":
         sid = opt_str(event.get("session_id"))
@@ -274,24 +276,23 @@ def handle_system_event(
         return []
 
     compact_meta = event.get("compactMetadata") or event.get("compact_metadata")
-    has_compact_marker = (
-        subtype in _COMPACT_SYSTEM_SUBTYPES
-        or "compact" in subtype
-        or isinstance(compact_meta, Mapping)
-        or bool(event.get("compaction"))
-        or bool(event.get("isCompactSummary"))
-    )
-    if not has_compact_marker:
+    if subtype not in _COMPACT_SYSTEM_SUBTYPES or event.get("is_error"):
         return []
+    compact_uuid = opt_str(event.get("uuid"))
+    if compact_uuid is not None:
+        if compact_uuid in parser.compact_uuids:
+            return []
+        parser.compact_uuids.add(compact_uuid)
 
     detail_parts: list[str] = []
+    post_tokens = None
     if isinstance(compact_meta, Mapping):
         trigger = opt_str(compact_meta.get("trigger"))
         pre_tokens = opt_int(
-            compact_meta.get("pre_tokens") or compact_meta.get("preTokens")
+            compact_meta.get("pre_tokens", compact_meta.get("preTokens"))
         )
         post_tokens = opt_int(
-            compact_meta.get("post_tokens") or compact_meta.get("postTokens")
+            compact_meta.get("post_tokens", compact_meta.get("postTokens"))
         )
         if trigger:
             detail_parts.append(f"trigger={trigger}")
@@ -309,18 +310,21 @@ def handle_system_event(
         detail = f"Claude 自动压缩边界（{subtype or 'compact'}）"
 
     usage_raw = event.get("usage")
-    usage = (
-        parser.parse_usage(usage_raw)
-        if isinstance(usage_raw, Mapping) and usage_raw
-        else parser.latest_usage
-    )
+    parser.stream_msg_usage = None
+    if post_tokens is not None and post_tokens >= 0:
+        parser.latest_usage = TokenUsage(total_tokens=post_tokens, context_window=parser.context_window)
+    elif isinstance(usage_raw, Mapping) and usage_raw:
+        parser.latest_usage = parser.parse_usage(usage_raw)
+    else:
+        # A boundary with no measurement invalidates the pre-compaction sample.
+        parser.latest_usage = None
     return [
         CompactEvent(
             session_id=parser.session_id,
             outcome=CompactOutcome.COMPACTED,
             turn_id=parser.turn_id,
             detail=detail,
-            usage=usage,
+            usage=parser.latest_usage,
         )
     ]
 
@@ -330,6 +334,8 @@ def handle_result_event(
     event: Mapping[str, Any],
 ) -> list[AgentEvent]:
     """Handle terminal Claude ``result`` records (cost, modelUsage, errors)."""
+    if event.get("parent_tool_use_id"):
+        return []
     parser.got_result = True
     emitted: list[AgentEvent] = []
 
@@ -361,11 +367,20 @@ def handle_result_event(
     if cw is not None:
         parser.context_window = cw
 
+    # result.usage covers all calls, including sub-agents. Only enrich the
+    # last main message with its context window; never replace it with a bill.
+    if parser.latest_usage is not None:
+        enriched = replace(
+            parser.latest_usage,
+            context_window=parser.context_window,
+            total_cost_usd=parser.total_cost_usd,
+        )
+        emitted.extend(parser.record_live_usage(enriched))
+
     usage_raw = event.get("usage")
     if isinstance(usage_raw, Mapping) and usage_raw:
         usage = parser.parse_usage(usage_raw, total_cost_usd=parser.total_cost_usd)
         parser.final_usage = usage
-        parser.latest_usage = usage
         emitted.append(
             UsageEvent(
                 session_id=parser.session_id,
@@ -375,30 +390,7 @@ def handle_result_event(
             )
         )
     elif parser.latest_usage is not None:
-        enriched = TokenUsage(
-            input_tokens=parser.latest_usage.input_tokens,
-            output_tokens=parser.latest_usage.output_tokens,
-            cached_input_tokens=parser.latest_usage.cached_input_tokens,
-            cache_creation_input_tokens=parser.latest_usage.cache_creation_input_tokens,
-            reasoning_output_tokens=parser.latest_usage.reasoning_output_tokens,
-            total_tokens=parser.latest_usage.total_tokens,
-            context_window=parser.context_window or parser.latest_usage.context_window,
-            total_cost_usd=(
-                parser.total_cost_usd
-                if parser.total_cost_usd is not None
-                else parser.latest_usage.total_cost_usd
-            ),
-        )
-        parser.final_usage = enriched
-        parser.latest_usage = enriched
-        emitted.append(
-            UsageEvent(
-                session_id=parser.session_id,
-                usage=enriched,
-                turn_id=parser.turn_id,
-                is_cumulative=True,
-            )
-        )
+        parser.final_usage = parser.latest_usage
 
     if parser.is_error:
         emitted.append(

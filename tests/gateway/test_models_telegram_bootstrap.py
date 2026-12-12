@@ -596,14 +596,14 @@ def test_config_from_env_and_engine_lazy_exports(
     monkeypatch.delenv("CLAUDE_CODE_EFFORT", raising=False)
     loaded = config.Config.from_env()
     assert loaded.allowed_user_id == 1001
-    assert loaded.model == "gpt-6.2-sol"
-    assert loaded.reasoning_effort == "high"
-    assert loaded.plan_reasoning_effort == "high"
+    assert loaded.model == "gpt-6.3-astra"
+    assert loaded.reasoning_effort == "xhigh"
+    assert loaded.plan_reasoning_effort == "xhigh"
     assert loaded.claude_model == "sonnet"
     assert loaded.claude_effort == "high"
     assert loaded.release_base_url == "https://rel.invalid"
     assert loaded.codex_prompt_enabled is True
-    assert loaded.version == "3.1.3"
+    assert loaded.version == "3.2.0"
     assert loaded.release_public_key_path == Path("/etc/codex-tg-release.pub")
     assert loaded.config_public_key_path == Path("/etc/codex-tg-config.pub")
 
@@ -618,9 +618,9 @@ def test_config_from_env_and_engine_lazy_exports(
     monkeypatch.setenv("CLAUDE_CODE_MODEL", "")
     monkeypatch.setenv("CLAUDE_CODE_EFFORT", "")
     loaded_blank = config.Config.from_env()
-    assert loaded_blank.model == "gpt-6.2-sol"
-    assert loaded_blank.reasoning_effort == "high"
-    assert loaded_blank.plan_reasoning_effort == "high"
+    assert loaded_blank.model == "gpt-6.3-astra"
+    assert loaded_blank.reasoning_effort == "xhigh"
+    assert loaded_blank.plan_reasoning_effort == "xhigh"
     assert loaded_blank.claude_model == "sonnet"
     assert loaded_blank.claude_effort == "high"
 

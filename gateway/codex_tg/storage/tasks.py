@@ -12,6 +12,20 @@ from .sessions import ChatSettingsRecord
 _VALID_ENGINES: frozenset[str] = frozenset({"codex", "claude"})
 
 
+def decode_task_attachments(raw: str) -> list[dict[str, Any]]:
+    error = "原附件记录无效，请重新上传并提交任务。"
+    try:
+        items = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(error) from exc
+    if not isinstance(items, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"].strip()
+        for item in items
+    ):
+        raise ValueError(error)
+    return items
+
+
 def _settings_from_row(row: sqlite3.Row) -> ChatSettingsRecord:
     reasoning = str(row["reasoning_effort"] or "medium")
     return ChatSettingsRecord(
@@ -52,6 +66,7 @@ class TaskStore:
         *,
         workspace_key: str | None = None,
         topic_id: int | None = None,
+        goal_spec_json: str | None = None,
     ) -> tuple[int, int, int]:
         with self.db.transaction() as conn:
             if source_ref:
@@ -151,8 +166,8 @@ class TaskStore:
                     chat_id, user_id, thread_id, thread_task_number, model,
                     reasoning_effort, plan_reasoning_effort, engine, session_id,
                     effort, endpoint_ref, codex_prompt_ref, text, attachments_json,
-                    status, created_at, cwd, kind, source_ref, workspace_key, topic_id
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, cwd, kind, source_ref, workspace_key, topic_id, goal_spec_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     chat_id,
@@ -176,6 +191,7 @@ class TaskStore:
                     source_ref,
                     workspace_key,
                     topic_id,
+                    goal_spec_json,
                 ),
             )
             assert cursor.lastrowid is not None
@@ -225,6 +241,7 @@ class TaskStore:
         *,
         workspace_key: str | None = None,
         topic_id: int | None = None,
+        goal_spec_json: str | None = None,
     ) -> tuple[int, int, int]:
         return await self.db.run(
             self.enqueue,
@@ -245,6 +262,7 @@ class TaskStore:
             batch_id,
             workspace_key=workspace_key,
             topic_id=topic_id,
+            goal_spec_json=goal_spec_json,
         )
 
     def claim_next(self, workspace_key: str | None = None) -> dict[str, Any] | None:
@@ -307,6 +325,15 @@ class TaskStore:
                     return None
 
             started_at = int(time.time())
+            try:
+                attachments = decode_task_attachments(row["attachments_json"])
+            except ValueError as exc:
+                # Rolling back this row would crash every later claim for the same workspace.
+                conn.execute(
+                    "UPDATE tasks SET status='ERROR', completed_at=?, error=?, reply_pending=1 WHERE id=?",
+                    (started_at, str(exc), row["id"]),
+                )
+                return None
             conn.execute(
                 "UPDATE tasks SET status='RUNNING', started_at=? WHERE id=?",
                 (started_at, int(row["id"])),
@@ -314,7 +341,8 @@ class TaskStore:
             result: dict[str, Any] = dict(row)
             result["status"] = "RUNNING"
             result["started_at"] = started_at
-            result["attachments"] = json.loads(str(result.pop("attachments_json")))
+            del result["attachments_json"]
+            result["attachments"] = attachments
             return result
 
     async def aclaim_next(self, workspace_key: str | None = None) -> dict[str, Any] | None:
@@ -367,7 +395,8 @@ class TaskStore:
     def complete(self, task_id: int, response: str) -> None:
         with self.db.transaction() as conn:
             conn.execute(
-                "UPDATE tasks SET status='DONE', completed_at=?, final_response=? WHERE id=?",
+                """UPDATE tasks SET status='DONE', completed_at=?, final_response=?, reply_pending=1
+                   WHERE id=? AND status NOT IN ('DONE','INTERRUPTED','ERROR','CANCELLED')""",
                 (int(time.time()), response[-20000:], task_id),
             )
 
@@ -377,7 +406,8 @@ class TaskStore:
     def fail(self, task_id: int, error: str, *, interrupted: bool = False) -> None:
         with self.db.transaction() as conn:
             conn.execute(
-                "UPDATE tasks SET status=?, completed_at=?, error=? WHERE id=?",
+                """UPDATE tasks SET status=?, completed_at=?, error=?, reply_pending=1
+                   WHERE id=? AND status NOT IN ('DONE','INTERRUPTED','ERROR','CANCELLED')""",
                 (
                     "INTERRUPTED" if interrupted else "ERROR",
                     int(time.time()),
@@ -395,6 +425,7 @@ class TaskStore:
                 """
                 UPDATE tasks
                 SET status='INTERRUPTED',
+                    reply_pending=1,
                     completed_at=?,
                     error='Gateway or server restarted; task was not retried.'
                 WHERE status IN ('RUNNING', 'STOPPING')
@@ -405,6 +436,29 @@ class TaskStore:
 
     async def arecover_interrupted(self) -> int:
         return await self.db.run(self.recover_interrupted)
+
+    def pending_workspaces(self) -> list[str]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT workspace_key FROM tasks WHERE status='QUEUED' AND workspace_key IS NOT NULL"
+            ).fetchall()
+        return [str(row["workspace_key"]) for row in rows]
+
+    def pending_replies(self, *, after_id: int = 0) -> list[dict[str, Any]]:
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                """SELECT id, user_id, chat_id, topic_id, workspace_key, status, final_response, error
+                   FROM tasks WHERE reply_pending=1 AND id>? ORDER BY id LIMIT 20""",
+                (after_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def acknowledge_reply(self, task_id: int) -> None:
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE tasks SET reply_pending=0 WHERE id=?", (task_id,))
+
+    async def aacknowledge_reply(self, task_id: int) -> None:
+        await self.db.run(self.acknowledge_reply, task_id)
 
     def queue_count(self, workspace_key: str | None = None) -> int:
         with self.db.connect() as conn:
@@ -489,7 +543,7 @@ class TaskStore:
     async def atask(self, task_id: int, chat_id: int) -> dict[str, Any] | None:
         return await self.db.run(self.task, task_id, chat_id)
 
-    def task_history(self, chat_id: int, limit: int = 8) -> list[dict[str, Any]]:
+    def task_history(self, chat_id: int, limit: int = 8, workspace_key: str | None = None) -> list[dict[str, Any]]:
         with self.db.connect() as conn:
             rows = conn.execute(
                 """
@@ -497,15 +551,15 @@ class TaskStore:
                        (SELECT COUNT(*) FROM artifacts a WHERE a.task_id=t.id) AS files,
                        (SELECT COUNT(*) FROM artifacts a WHERE a.task_id=t.id AND a.status='DELIVERED') AS delivered
                 FROM tasks t
-                WHERE chat_id=?
+                WHERE t.chat_id=? AND (? IS NULL OR t.workspace_key=?)
                 ORDER BY id DESC LIMIT ?
                 """,
-                (chat_id, limit),
+                (chat_id, workspace_key, workspace_key, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 
-    async def atask_history(self, chat_id: int, limit: int = 8) -> list[dict[str, Any]]:
-        return await self.db.run(self.task_history, chat_id, limit)
+    async def atask_history(self, chat_id: int, limit: int = 8, workspace_key: str | None = None) -> list[dict[str, Any]]:
+        return await self.db.run(self.task_history, chat_id, limit, workspace_key)
 
     def add_event(self, kind: str, summary: str, task_id: int | None = None) -> None:
         with self.db.transaction() as conn:

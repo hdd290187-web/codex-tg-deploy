@@ -1112,6 +1112,7 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
     assert "supports_websockets" not in codex_cfg["model_providers"]["codex_tg"]
     assert codex_cfg["model_providers"]["codex_tg"]["wire_api"] == "responses"
     assert codex_cfg["model_providers"]["codex_tg"]["base_url"] == "https://codex.invalid/v1"
+    assert "model_catalog_url" not in codex_cfg["model_providers"]["codex_tg"]
 
     # Explicit supports_websockets = true / false in template must be preserved verbatim.
     ws_true_rendered = render_and_merge_codex_config(
@@ -1201,6 +1202,7 @@ def test_config_init_blank_claim_inherits_custom_templates_and_omits_placeholder
 
     custom_codex_tpl = render_codex_config(
         CodexTemplateOptions(
+            base_url=None,
             model="gpt-6.2-astra",
             effort="medium",
             plan_effort="ultra",
@@ -1291,9 +1293,9 @@ def test_config_init_blank_claim_inherits_custom_templates_and_omits_placeholder
         "release_base_url": "https://center.invalid/releases",
     }
     minimal_env = build_env_file_content(minimal_claim, paths=paths)
-    assert 'CODEX_TG_MODEL="gpt-6.2-sol"' in minimal_env
-    assert 'CODEX_TG_REASONING_EFFORT="high"' in minimal_env
-    assert 'CODEX_TG_PLAN_REASONING_EFFORT="high"' in minimal_env
+    assert 'CODEX_TG_MODEL="gpt-6.3-astra"' in minimal_env
+    assert 'CODEX_TG_REASONING_EFFORT="xhigh"' in minimal_env
+    assert 'CODEX_TG_PLAN_REASONING_EFFORT="xhigh"' in minimal_env
     assert 'CLAUDE_CODE_MODEL="sonnet"' in minimal_env
     assert 'CLAUDE_CODE_EFFORT="high"' in minimal_env
 

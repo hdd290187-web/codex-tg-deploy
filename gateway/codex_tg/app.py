@@ -48,6 +48,7 @@ from .router import (
     extract_topic_id,
 )
 from .scheduler import TaskScheduler
+from .scheduler._recovery import monitor_recovery
 from .scheduler._runner import attachments_from_raw
 from .storage import ChatSettingsRecord, UnifiedStorage
 from .telegram import Telegram
@@ -374,10 +375,12 @@ class Gateway:
                 await asyncio.to_thread(self.backups.create, "initial-configuration")
         await self.health.start()
         if interrupted_tasks or interrupted_goals:
-            await self.router_ctx.send(
-                self.config.allowed_chat_id,
-                f"Gateway 重启恢复：已标记 {interrupted_tasks} 个中断任务、暂停 {interrupted_goals} 个活跃 Goal（未自动重试，请用 /tasks 或 /goal 查看）。",
-            )
+            with contextlib.suppress(Exception):
+                await self.router_ctx.send(
+                    self.config.allowed_chat_id,
+                    f"重启恢复：{interrupted_tasks} 个任务中断，{interrupted_goals} 个 Goal 已暂停。"
+                    "未自动重试，请用 /tasks 或 /goal 查看。",
+                )
         await self.storage.tasks.aadd_event("START", f"Gateway v{self.config.version} started")
 
     async def maintenance(self) -> None:
@@ -392,6 +395,7 @@ class Gateway:
         workers = [
             asyncio.create_task(self.inbox.poll(), name="telegram-poll"),
             asyncio.create_task(self.inbox.dispatch(), name="inbox-dispatch"),
+            asyncio.create_task(monitor_recovery(self.scheduler), name="task-recovery"),
             asyncio.create_task(self.batches.run(), name="upload-batches"),
             asyncio.create_task(self.delivery.delivery_worker(), name="file-delivery"),
             asyncio.create_task(self.maintenance(), name="maintenance"),
@@ -401,11 +405,12 @@ class Gateway:
         engine_lines = "\n".join(
             f"{eng.capabilities.display_name}：{self.router_ctx.engine_state(eng.engine_id)[0]}" for eng in self.registry.all()
         )
-        await self.router_ctx.send(
-            self.config.allowed_chat_id,
-            f"Codex TG Gateway v{self.config.version} 已上线\n主机：{platform.node()} · {platform.system()} {platform.release()}\n默认工作区引擎：{ws.engine} · 目录：{ws.cwd}\n{engine_lines}",
-        )
         try:
+            with contextlib.suppress(Exception):
+                await self.router_ctx.send(
+                    self.config.allowed_chat_id,
+                    f"Codex TG Gateway v{self.config.version} 已上线\n主机：{platform.node()} · {platform.system()} {platform.release()}\n默认工作区引擎：{ws.engine} · 目录：{ws.cwd}\n{engine_lines}",
+                )
             await self.stop_event.wait()
         finally:
             for task in (*workers, *list(self._background_tasks)):

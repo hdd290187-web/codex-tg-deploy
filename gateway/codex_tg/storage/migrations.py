@@ -673,6 +673,18 @@ def _build_seed(*parts: object) -> str:
     return "\n---\n".join(str(part).replace("\r\n", "\n").strip() for part in parts)
 
 
+_V6_STATEMENTS = (
+    "ALTER TABLE tasks ADD COLUMN goal_spec_json TEXT",
+    "ALTER TABLE tasks ADD COLUMN reply_pending INTEGER NOT NULL DEFAULT 0",
+    "CREATE INDEX idx_task_pending_reply ON tasks(id) WHERE reply_pending = 1",
+)
+
+
+def _apply_v6_task_recovery(conn: sqlite3.Connection) -> None:
+    for statement in _V6_STATEMENTS:
+        conn.execute(statement)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(
         version=1,
@@ -717,6 +729,13 @@ MIGRATIONS: tuple[Migration, ...] = (
         description="Backfill legacy v2.4.1 chats rows into DM workspaces and dm_cwd_sessions idempotently.",
         apply=_apply_v5_backfill_legacy_chat_workspaces,
         checksum_seed=_build_seed(_V5_SEED_MARKER),
+    ),
+    Migration(
+        version=6,
+        name="v6_task_recovery",
+        description="Persist queued goal limits and pending task replies atomically.",
+        apply=_apply_v6_task_recovery,
+        checksum_seed=_build_seed(_V6_STATEMENTS),
     ),
 )
 

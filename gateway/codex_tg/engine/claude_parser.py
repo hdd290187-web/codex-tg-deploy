@@ -84,7 +84,8 @@ class ClaudeStreamParser:
         self.current_stream_text_by_scope: dict[str | None, list[str]] = {}
         self.streamed_text_scopes: set[str | None] = set()
         self.streamed_thinking_scopes: set[str | None] = set()
-        self.stream_msg_usage_by_scope: dict[str | None, TokenUsage] = {}
+        self.stream_msg_usage: TokenUsage | None = None
+        self.compact_uuids: set[str] = set()
 
         self.active_subagents: dict[str, SubAgentTracker] = {}
         self.active_tools: dict[str, ToolTracker] = {}
@@ -144,6 +145,13 @@ class ClaudeStreamParser:
             self.active_subagents[agent_id] = tracker
         return tracker
 
+    def record_live_usage(self, usage: TokenUsage) -> list[AgentEvent]:
+        """A message can report the same snapshot in its stream and assistant record."""
+        if usage == self.latest_usage:
+            return []
+        self.latest_usage = usage
+        return [UsageEvent(session_id=self.session_id, turn_id=self.turn_id, usage=usage)]
+
     def feed_line(self, raw_line: bytes | str) -> list[AgentEvent]:
         """Parse a single NDJSON line from Claude Code stdout."""
         text = (
@@ -193,24 +201,17 @@ def handle_stream_event(
         parser.streamed_text_scopes.discard(parent_tool_use_id)
         parser.streamed_thinking_scopes.discard(parent_tool_use_id)
         parser.current_stream_text_by_scope[parent_tool_use_id] = []
-        parser.stream_msg_usage_by_scope.pop(parent_tool_use_id, None)
+        if parent_tool_use_id is not None:
+            return []
+        parser.stream_msg_usage = None
 
         msg = inner.get("message")
         if isinstance(msg, Mapping):
             usage_raw = msg.get("usage")
             if isinstance(usage_raw, Mapping) and usage_raw:
                 usage = parser.parse_usage(usage_raw)
-                parser.stream_msg_usage_by_scope[parent_tool_use_id] = usage
-                if parent_tool_use_id is None or parser.latest_usage is None:
-                    parser.latest_usage = usage
-                emitted.append(
-                    UsageEvent(
-                        session_id=parser.session_id,
-                        usage=usage,
-                        turn_id=parser.turn_id,
-                        is_cumulative=False,
-                    )
-                )
+                parser.stream_msg_usage = usage
+                emitted.extend(parser.record_live_usage(usage))
         return emitted
 
     if inner_type == "content_block_start":
@@ -220,20 +221,10 @@ def handle_stream_event(
 
     if inner_type == "message_delta":
         usage_raw = inner.get("usage")
-        if isinstance(usage_raw, Mapping) and usage_raw:
-            base = parser.stream_msg_usage_by_scope.get(parent_tool_use_id)
-            usage = parser.parse_usage(usage_raw, base=base)
-            parser.stream_msg_usage_by_scope[parent_tool_use_id] = usage
-            if parent_tool_use_id is None or parser.latest_usage is None:
-                parser.latest_usage = usage
-            emitted.append(
-                UsageEvent(
-                    session_id=parser.session_id,
-                    usage=usage,
-                    turn_id=parser.turn_id,
-                    is_cumulative=False,
-                )
-            )
+        if parent_tool_use_id is None and isinstance(usage_raw, Mapping) and usage_raw:
+            usage = parser.parse_usage(usage_raw, base=parser.stream_msg_usage)
+            parser.stream_msg_usage = usage
+            emitted.extend(parser.record_live_usage(usage))
         return emitted
 
     if inner_type == "content_block_delta":
@@ -313,18 +304,9 @@ def handle_assistant_event(
             parser.model = model
 
     usage_raw = message.get("usage")
-    if isinstance(usage_raw, Mapping) and usage_raw:
-        usage = parser.parse_usage(usage_raw)
-        if parent_tool_use_id is None or parser.latest_usage is None:
-            parser.latest_usage = usage
-        emitted.append(
-            UsageEvent(
-                session_id=parser.session_id,
-                usage=usage,
-                turn_id=parser.turn_id,
-                is_cumulative=False,
-            )
-        )
+    if parent_tool_use_id is None and isinstance(usage_raw, Mapping) and usage_raw:
+        usage = parser.parse_usage(usage_raw, base=parser.stream_msg_usage)
+        emitted.extend(parser.record_live_usage(usage))
 
     streamed_chunks = parser.current_stream_text_by_scope.get(parent_tool_use_id, [])
     streamed_joined = "".join(streamed_chunks)
@@ -406,7 +388,8 @@ def handle_assistant_event(
     parser.streamed_text_scopes.discard(parent_tool_use_id)
     parser.streamed_thinking_scopes.discard(parent_tool_use_id)
     parser.current_stream_text_by_scope.pop(parent_tool_use_id, None)
-    parser.stream_msg_usage_by_scope.pop(parent_tool_use_id, None)
+    if parent_tool_use_id is None:
+        parser.stream_msg_usage = None
     return emitted
 
 

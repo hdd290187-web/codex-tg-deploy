@@ -99,9 +99,11 @@ def test_config_defaults_codex_validation_branches() -> None:
     assert any("base_url 无效" in e for e in cd.validate_codex_config(doc_empty_url))
 
     # Context window / compact token limit single-field and negative int edge cases
-    assert cd.validate_codex_config(cd.build_codex_config(cd.CodexTemplateOptions(context_window=272_000))) == []
     assert cd.validate_codex_config(
-        cd.build_codex_config(cd.CodexTemplateOptions(auto_compact_token_limit=220_000))
+        cd.build_codex_config(cd.CodexTemplateOptions(context_window=272_000, auto_compact_token_limit=None))
+    ) == []
+    assert cd.validate_codex_config(
+        cd.build_codex_config(cd.CodexTemplateOptions(context_window=None, auto_compact_token_limit=220_000))
     ) == []
     doc_neg_ctx = cd.build_codex_config()
     doc_neg_ctx["model_context_window"] = 0

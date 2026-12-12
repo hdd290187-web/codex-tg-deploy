@@ -19,21 +19,31 @@ from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from ..config_defaults import CODEX_BASELINE_VERSION, CODEX_REASONING_EFFORTS
 from ..pre_instructions import compose_developer_instructions, sync_agents_md
 from ..storage.goals import GoalRecord, GoalStore
-from .codex_ops import (
+from ._codex_goal import (
+    execute_goal,
+)
+from ._codex_inspect import (
+    check_codex_health,
+    list_codex_sessions,
+    probe_codex_endpoint,
+)
+from ._codex_runtime import (
     CodexEngineConfig,
     CodexRuntimeState,
     SessionState,
+)
+from ._codex_sdk import (
     build_sdk_config,
-    check_codex_health,
+)
+from ._codex_turn import (
+    execute_turn,
+)
+from .codex_ops import (
     execute_clear_goal,
     execute_compact,
-    execute_goal,
     execute_interrupt,
     execute_pause_goal,
     execute_steer,
-    execute_turn,
-    list_codex_sessions,
-    probe_codex_endpoint,
 )
 from .protocol import (
     CompactResult,
@@ -308,9 +318,7 @@ class CodexEngine:
         resolved_instructions = self._resolve_developer_instructions(
             developer_instructions
         )
-        model_provider = (
-            self.config.provider_id if self.config.endpoint_base_url else None
-        )
+        model_provider = self.config.active_provider_id
         thread = await client.thread_start(
             approval_mode=ApprovalMode.deny_all,
             cwd=cwd,
@@ -353,9 +361,7 @@ class CodexEngine:
         resolved_instructions = self._resolve_developer_instructions(
             developer_instructions
         )
-        model_provider = (
-            self.config.provider_id if self.config.endpoint_base_url else None
-        )
+        model_provider = self.config.active_provider_id
         try:
             thread = await client.thread_resume(
                 session_id,
@@ -591,9 +597,7 @@ class CodexEngine:
             previous.handle.workspace_key if previous is not None else ""
         )
         resolved_instructions = self._resolve_developer_instructions(None)
-        model_provider = (
-            self.config.provider_id if self.config.endpoint_base_url else None
-        )
+        model_provider = self.config.active_provider_id
         thread = await client.thread_resume(
             session_id,
             approval_mode=ApprovalMode.deny_all,

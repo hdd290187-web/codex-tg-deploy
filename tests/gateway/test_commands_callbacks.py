@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -17,12 +18,14 @@ from _commander_doubles import (
 )
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from test_updater import _make_components_fixture
 
 from codex_tg.app import Gateway
 from codex_tg.config_defaults import render_claude_settings, render_codex_config
 from codex_tg.engine import CompactOutcome, GoalStatus, TokenUsage
 from codex_tg.models import ProviderModel
 from codex_tg.router import SUPPORTED_COMMANDS, TELEGRAM_MENU_COMMANDS
+from codex_tg.router.context import AUXILIARY_COMMANDS
 from codex_tg.storage import make_dm_workspace_key
 
 
@@ -126,30 +129,21 @@ async def _make_env(
 async def test_menu_commands_strict_limit_and_set_my_commands_on_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    expected = (
-        ("goal", "启动或查看长任务目标"),
-        ("steer", "向运行中任务实时纠偏"),
-        ("stop", "停止当前运行任务"),
-        ("compact", "压缩当前会话上下文"),
-        ("new", "新建当前工作区会话"),
-        ("sessions", "切换历史会话"),
-        ("cd", "查看或切换工作目录"),
-        ("queue", "查看或清空等待队列"),
-        ("batch", "开启多文件手动批次"),
-        ("files", "查看成品与重发文件"),
-        ("tasks", "查看任务历史与详情"),
-        ("status", "查看版本、引擎、Goal 与 Token 占用"),
-        ("settings", "引擎、模型、Effort、凭据与群组设置"),
-        ("syncconfig", "同步配置模板、冲突处理与导出"),
-        ("update", "升级 Gateway / Codex / Claude"),
-    )
-    assert len(TELEGRAM_MENU_COMMANDS) == 15
-    assert len(TELEGRAM_MENU_COMMANDS) <= 15
-    assert expected == TELEGRAM_MENU_COMMANDS
+    expected = "help status new sessions cd models context goal stop queue tasks files settings diagnose update"
+    assert [name for name, _ in TELEGRAM_MENU_COMMANDS] == expected.split()
+    assert not set(expected.split()).intersection(AUXILIARY_COMMANDS)
+    assert all(0 < len(description) <= 256 for _, description in TELEGRAM_MENU_COMMANDS)
 
     gw, _codex, _claude, tg, _catalog = await _make_env(tmp_path, monkeypatch)
     try:
         assert tg.commands_set == [list(TELEGRAM_MENU_COMMANDS)]
+        await gw.handle_message(make_message("/help", message_id=1))
+        guide = tg.sent[-1]["text"]
+        assert gw.config.version in guide
+        assert all(command in guide for command in SUPPORTED_COMMANDS - {"/start", "/help"})
+        await gw.handle_message(make_message("/models", message_id=2))
+        assert "模型目录" in tg.keyboards[-1]["text"]
+        assert "工具 未知" in tg.keyboards[-1]["text"]
     finally:
         await gw.close()
 
@@ -162,7 +156,6 @@ async def test_all_legacy_v1_v2_aliases_removed_and_rejected(
         "/pwd",
         "/clearqueue",
         "/resume",
-        "/help",
         "/engine",
         "/model",
         "/reasoning",
@@ -263,6 +256,16 @@ async def test_compact_codex_native_vs_claude_honest_auto_compact_with_cache_tok
         assert "上下文压缩完成" in codex_reply
         assert "17,500" in codex_reply
 
+        await gw.handle_message(make_message("/context", message_id=3))
+        panel = tg.keyboards[-1]
+        assert "17,500 / 1,050,000 (1.7%)" in panel["text"]
+        assert "剩余约 1,032,500 tokens" in panel["text"]
+        assert panel["text"].count("手动请求") == 1
+        await gw.handle_callback(make_callback("ctx:compact", message_id=panel["message_id"]))
+        await gw.handle_callback(make_callback("ctx:refresh", message_id=panel["message_id"]))
+        assert tg.edits[-1]["message_id"] == panel["message_id"]
+        assert tg.edits[-1]["text"].count("手动请求") == 2
+
         # Switch to Claude -> honest auto-compact report with cache read/creation tokens, zero fake prompt turn!
         ws = gw.workspace_manager.switch_engine(dm_ws, "claude", registry=gw.registry)
         ws = gw.workspace_manager.persist_session_id(ws, "claude-s1")
@@ -278,9 +281,11 @@ async def test_compact_codex_native_vs_claude_honest_auto_compact_with_cache_tok
         assert claude.compacted_sessions == ["claude-s1"]
         assert len(claude.run_requests) == 0
         claude_reply = tg.sent[-1]["text"]
-        assert "自动压缩已启用" in claude_reply
+        assert "自动压缩由引擎管理" in claude_reply
         assert "缓存读取 18,500" in claude_reply
         assert "缓存写入 3,200" in claude_reply
+        await gw.handle_message(make_message("/context", message_id=4))
+        assert "暂无已完成的压缩" in tg.keyboards[-1]["text"]
     finally:
         await gw.close()
 
@@ -368,7 +373,7 @@ async def test_settings_full_flow_engine_model_effort_endpoint_instructions_grou
 
         custom_btn = next(b for b in _flatten_buttons(tg.edits[-1]["keyboard"]) if ":custom:0" in b["callback_data"])
         await gw.handle_callback(make_callback(custom_btn["callback_data"], message_id=mid))
-        assert "gpt-6.2-sol" in tg.sent[-1]["text"]
+        assert "gpt-6.3-astra" in tg.sent[-1]["text"]
         await gw.handle_message(make_message("opus[1m]", message_id=2))
         assert gw.workspace_manager.get_workspace(dm_ws).model == "opus[1m]"  # type: ignore[union-attr]
 
@@ -466,7 +471,7 @@ async def test_syncconfig_three_way_merge_conflict_resolution_status_and_export(
     # Pre-seed a conflicting local Codex config.toml (model differs from template).
     codex_home = tmp_path / "codex_home"
     codex_home.mkdir(exist_ok=True)
-    local_conflict = codex_template.replace('model = "gpt-6.2-sol"', 'model = "local-custom-model"')
+    local_conflict = codex_template.replace('model = "gpt-6.3-astra"', 'model = "local-custom-model"')
     (codex_home / "config.toml").write_text(local_conflict, encoding="utf-8")
 
     gw, codex, claude, tg, _catalog = await _make_env(tmp_path, monkeypatch)
@@ -485,7 +490,7 @@ async def test_syncconfig_three_way_merge_conflict_resolution_status_and_export(
         assert "同步完成" in tg.sent[-1]["text"]
         assert codex.reload_count == 1
         assert claude.reload_count == 1
-        assert 'model = "gpt-6.2-sol"' in (codex_home / "config.toml").read_text("utf-8")
+        assert 'model = "gpt-6.3-astra"' in (codex_home / "config.toml").read_text("utf-8")
 
         # 3) /syncconfig status
         await gw.handle_message(make_message("/syncconfig status", message_id=2))
@@ -539,6 +544,57 @@ async def test_backup_create_list_and_confirmed_restore(
 
 
 @pytest.mark.asyncio
+async def test_update_preview_checks_signed_notes_and_components_independently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launched: list[str] = []
+    gw, _, claude, tg, _ = await _make_env(tmp_path, monkeypatch, update_calls=launched)
+    try:
+        gw.router_ctx.config = replace(gw.config, version="3.1.3")
+        health = await claude.health_check()
+
+        async def cli_health():
+            return replace(health, version="2.1.332 (Claude Code)")
+
+        monkeypatch.setattr(claude, "health_check", cli_health)
+        private = Ed25519PrivateKey.generate()
+        gw.config.release_public_key_path.write_bytes(private.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+        ))
+        release = json.dumps({
+            "version": "3.2.0", "archive": "codex-tg-3.2.0.tar.gz", "sha256": "a" * 64,
+            "notes": "版本说明示例",
+        }).encode()
+        components, sig, _ = _make_components_fixture(tmp_path, private)
+        files = {
+            "latest.json": release, "latest.json.sig": private.sign(release),
+            "components.json": components.read_bytes(), "components.json.sig": sig.read_bytes(),
+        }
+
+        def download(url: str, path: Path, **kwargs: object) -> int:
+            return path.write_bytes(files[url.rsplit("/", 1)[-1]])
+
+        monkeypatch.setattr("codex_tg.router.update_panel.download_file", download)
+        await gw.handle_message(make_message("/update check", message_id=1))
+        panel = tg.keyboards[-1]
+        assert "3.1.3 → 3.2.0 · 可更新" in panel["text"]
+        assert "版本说明示例" in panel["text"]
+        assert "0.174.0 → 0.174.0 · 已是最新" in panel["text"]
+        assert "2.1.332 → 2.1.335 · 可更新" in panel["text"]
+        files["latest.json.sig"] = bytes(64)
+        await gw.handle_callback(make_callback("upd:check", message_id=panel["message_id"]))
+        refresh = tg.edits[-1]["text"]
+        assert "版本说明示例" not in refresh and "3.2.0" not in refresh
+        assert "未验证" in refresh and "2.1.335" in refresh
+        assert not launched
+        files["latest.json.sig"] = private.sign(release)
+        await gw.handle_callback(make_callback("upd:all", message_id=panel["message_id"]))
+        assert launched == ["all"]
+    finally:
+        await gw.close()
+
+
+@pytest.mark.asyncio
 async def test_update_menu_and_mode_trigger_with_busy_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -550,7 +606,7 @@ async def test_update_menu_and_mode_trigger_with_busy_guard(
         await gw.handle_message(make_message("/update", message_id=1))
         upd_kb = tg.keyboards[-1]
         upd_cbs = {b["callback_data"] for b in _flatten_buttons(upd_kb["keyboard"])}
-        assert upd_cbs == {"upd:normal", "upd:force", "upd:codex", "upd:claude"}
+        assert upd_cbs == {"upd:normal", "upd:force", "upd:codex", "upd:claude", "upd:all", "upd:check"}
 
         await gw.handle_callback(make_callback("upd:codex", message_id=upd_kb["message_id"]))
         assert launched == ["codex"]
@@ -589,6 +645,7 @@ async def test_diagnose_files_sendfile_tasks_retry_sessions_and_new(
         diag_msgs = [m["text"] for m in tg.sent if "Gateway 一键诊断" in m["text"]]
         assert len(diag_msgs) == 1
         assert "SQLite：正常" in diag_msgs[0]
+        assert "内存：" in diag_msgs[0] and "WAL" in diag_msgs[0]
         assert "sk-codex-" not in diag_msgs[0]
 
         # 2) /sendfile + /files resend (DELIVERED direct & UNKNOWN confirm).
@@ -619,6 +676,17 @@ async def test_diagnose_files_sendfile_tasks_retry_sessions_and_new(
                 break
             await asyncio.sleep(0.02)
         failed_tid = gw.storage.tasks.task_history(2002, 1)[0]["id"]
+
+        await gw.handle_message(make_message("/retry " + "9" * 100, message_id=40))
+        assert "用法：/retry" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message(f"/retry #{failed_tid}", message_id=41))
+        first = tg.keyboards[-1]
+        assert "避免重复执行" in first["text"]
+        confirm, cancel = _flatten_buttons(first["keyboard"])
+        await gw.handle_callback(make_callback(cancel["callback_data"], message_id=first["message_id"]))
+        await gw.handle_callback(make_callback(confirm["callback_data"], message_id=first["message_id"]))
+        assert "已过期" in tg.answers[-1]["text"]
+        assert len(codex.run_requests) == 1
 
         await gw.handle_message(make_message("/tasks", message_id=5))
         tasks_kb = tg.keyboards[-1]
@@ -672,6 +740,32 @@ async def test_diagnose_files_sendfile_tasks_retry_sessions_and_new(
         gw.pending_inputs.set(dm_ws, {"kind": "custom_model", "engine": "codex"})
         await gw.handle_message(make_message("/cancel", message_id=12))
         assert gw.pending_inputs.get(dm_ws) is None
+    finally:
+        await gw.close()
+
+
+@pytest.mark.asyncio
+async def test_tasks_and_live_callbacks_stay_in_their_original_topic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gw, _, _, tg, _ = await _make_env(tmp_path, monkeypatch)
+    try:
+        group = -100333555
+        await gw.handle_message(make_message("/bindgroup", chat_id=group, chat_type="supergroup"))
+        ws = gw.workspace_manager.resolve_workspace(group, 11, "supergroup")
+        tid, _, _ = gw.storage.tasks.enqueue(
+            user_id=1001, chat_id=group, thread_id="t11", text="topic eleven", attachments=[],
+            workspace_key=ws.workspace_key, topic_id=11, cwd=str(tmp_path), engine="codex", status="ERROR",
+        )
+        await gw.handle_message(make_message("/tasks", chat_id=group, chat_type="supergroup", topic_id=11, message_id=2))
+        assert "topic eleven" in tg.keyboards[-1]["text"]
+        await gw.handle_message(make_message("/tasks", chat_id=group, chat_type="supergroup", topic_id=22, message_id=3))
+        assert "暂无任务历史" in tg.sent[-1]["text"]
+        await gw.handle_message(make_message(f"/tasks {tid}", chat_id=group, chat_type="supergroup", topic_id=22, message_id=4))
+        assert "未找到任务" in tg.sent[-1]["text"]
+        for action in ("detail", "stop"):
+            await gw.handle_callback(make_callback(f"task:{action}:{tid}", chat_id=group, chat_type="supergroup", topic_id=22))
+            assert "当前工作区" in tg.answers[-1]["text"]
     finally:
         await gw.close()
 

@@ -17,6 +17,8 @@ import release as release_tool
 from argon2 import PasswordHasher
 from cryptography.hazmat.primitives import serialization
 
+from codex_tg.updater.crypto import parse_gateway_manifest
+
 from .conftest import (
     ROOT,
     KeyMaterial,
@@ -98,16 +100,15 @@ def test_release_tool_builds_lightweight_signed_gateway_archive_under_500kb(
 ) -> None:
     releases_dir = tmp_path / "releases"
     keys_dir = key_material.release_private.parent
-    version_file = tmp_path / "VERSION"
-    version_file.write_text("2.9.9\n", encoding="ascii")
+    version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
 
     manifest = release_tool.publish(
-        "3.0.0",
+        version,
         project_root=ROOT,
         release_dir=releases_dir,
         keys_dir=keys_dir,
     )
-    archive_path = releases_dir / "codex-tg-3.0.0.tar.gz"
+    archive_path = releases_dir / f"codex-tg-{version}.tar.gz"
     assert archive_path.is_file()
     archive_size = archive_path.stat().st_size
     assert 0 < archive_size < 500 * 1024, f"Gateway archive unexpectedly large: {archive_size} bytes"
@@ -123,18 +124,21 @@ def test_release_tool_builds_lightweight_signed_gateway_archive_under_500kb(
     assert "codex_tg/__init__.py" in names
     assert "config-template-public.pem" in names
 
-    # Verify latest.json(.sig) and codex-tg-3.0.0.json(.sig) with Ed25519 public key.
+    # Both signed manifests must include only this release's changelog section.
     pub = serialization.load_pem_public_key(key_material.release_public.read_bytes())
-    for stem in ("latest", "codex-tg-3.0.0"):
+    for stem in ("latest", f"codex-tg-{version}"):
         m_bytes = (releases_dir / f"{stem}.json").read_bytes()
         s_bytes = (releases_dir / f"{stem}.json.sig").read_bytes()
         pub.verify(s_bytes, m_bytes)
-        assert json.loads(m_bytes.decode("utf-8"))["version"] == "3.0.0"
+        parsed = parse_gateway_manifest(m_bytes)
+        assert parsed.version == version
+        assert 0 < len(parsed.notes) <= 800 and "## [" not in parsed.notes
+        assert parsed.notes == manifest["notes"]
 
     # Re-publishing the same version fails safely.
     with pytest.raises(RuntimeError, match="already exists"):
         release_tool.publish(
-            "3.0.0",
+            version,
             project_root=ROOT,
             release_dir=releases_dir,
             keys_dir=keys_dir,

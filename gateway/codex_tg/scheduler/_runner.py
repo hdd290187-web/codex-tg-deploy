@@ -6,15 +6,15 @@ import contextlib
 import inspect
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 from ..artifacts import validate_directory
 from ..engine.protocol import (
     AgentEvent,
     AttachmentRef,
+    CompactEvent,
     EngineId,
-    GoalSpec,
     TokenUsage,
     TurnRequest,
     TurnResult,
@@ -24,6 +24,7 @@ from ..engine.protocol import (
 from ..storage import WorkspaceRecord
 from ..ui.formatters import humanize_error
 from ..ui.progress_board import ProgressBoard
+from ._recovery import authorized_task, deliver_reply, goal_from_task, retry_hint
 
 
 def attachments_from_raw(raw: Sequence[Mapping[str, Any]]) -> tuple[AttachmentRef, ...]:
@@ -86,9 +87,7 @@ async def execute_scheduled_task(
     running_task_cls: type[Any],
     workspace_key: str,
     task: dict[str, Any],
-    goal_spec: GoalSpec | None,
-    send_text: Callable[[int, str, int | None], Awaitable[None]],
-    record_usage: Callable[[str, str, TokenUsage], None],
+    record_usage: Callable[[str, str, str, TokenUsage], None],
     record_detail: Callable[[int, str], None],
 ) -> None:
     """Execute one claimed task or goal end-to-end with ProgressBoard and delivery hooks."""
@@ -108,12 +107,11 @@ async def execute_scheduled_task(
     model = str(task.get("model") or workspace.model or "") or None
     effort = str(task.get("effort") or workspace.effort or "") or None
     raw_cwd = str(task.get("cwd") or workspace.cwd or "/")
-    resolved_goal = goal_spec
-    if kind == "goal" and resolved_goal is None:
-        resolved_goal = GoalSpec(objective=str(task["text"]))
+    resolved_goal = goal_from_task(task)
 
     async def _alert(alert_text: str) -> None:
-        await send_text(chat_id, alert_text, topic_id)
+        if authorized_task(scheduler, task):
+            await scheduler._send_text(chat_id, alert_text, topic_id)
 
     def _log_event(ev_kind: str, summary: str) -> None:
         with contextlib.suppress(Exception):
@@ -143,6 +141,7 @@ async def execute_scheduled_task(
 
     card_msg_id: int | None = None
     running: Any = None
+    committed = False
     try:
         cwd = validate_directory(raw_cwd)
         board.cwd = cwd
@@ -266,11 +265,10 @@ async def execute_scheduled_task(
             ev_turn = getattr(event, "turn_id", None)
             if isinstance(ev_turn, str) and ev_turn:
                 running.turn_id = ev_turn
-            if isinstance(event, UsageEvent) and (
-                not event.is_cumulative
-                or (workspace_key, engine_id) not in scheduler._latest_usage
-            ):
-                record_usage(workspace_key, engine_id, event.usage)
+            if isinstance(event, UsageEvent) and not event.is_cumulative:
+                record_usage(workspace_key, engine_id, event.session_id or session_handle.session_id, event.usage)
+            if isinstance(event, CompactEvent):
+                await scheduler._record_compaction(workspace_key, engine_id, session_handle.session_id, event)
             await board.handle_event(event)
 
         await board.set_status("⏳ 等待模型响应…")
@@ -279,36 +277,42 @@ async def execute_scheduled_task(
             if kind == "goal"
             else await engine.run_turn(turn_request, on_event=_on_event)
         )
-        if result.usage is not None:
-            record_usage(workspace_key, engine_id, result.usage)
+        context_usage = result.context_usage or (result.usage if engine_id == "codex" else None)
+        if context_usage is not None:
+            record_usage(workspace_key, engine_id, result.session_id or session_handle.session_id, context_usage)
         if result.session_id and result.session_id != task_ws.session_id:
             scheduler.workspace_manager.persist_session_id(task_ws, result.session_id)
 
         record_detail(task_id, board.render_detail())
         if result.status == TurnStatus.INTERRUPTED:
             await scheduler.storage.tasks.afail(task_id, "Interrupted by user", interrupted=True)
+            committed = True
             await scheduler.storage.tasks.aadd_event("INTERRUPTED", "Task interrupted", task_id)
             await board.finish(status=TurnStatus.INTERRUPTED, summary="任务已中断")
+            await scheduler.storage.tasks.aacknowledge_reply(task_id)
         elif result.status == TurnStatus.FAILED:
             err_msg = humanize_error(result.error or "执行失败", scheduler.sanitizer)
             await scheduler.storage.tasks.afail(task_id, err_msg)
+            committed = True
             await scheduler.storage.tasks.aadd_event("ERROR", err_msg[:300], task_id)
             await board.finish(status=TurnStatus.FAILED, summary=err_msg)
-            with contextlib.suppress(Exception):
-                await send_text(
-                    chat_id,
-                    f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}",
-                    topic_id,
-                )
+            await deliver_reply(
+                scheduler, task,
+                f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}\n{retry_hint(task_id)}",
+            )
         else:
             reply = scheduler.sanitizer.sanitize(result.final_text or "任务已完成。")
             await scheduler.storage.tasks.acomplete(task_id, reply)
+            committed = True
             await scheduler.storage.tasks.aadd_event("DONE", "Task completed", task_id)
             if scheduler.delivery_service is not None:
                 scheduler.delivery_service.notify_delivery_available()
             await board.finish(status=TurnStatus.COMPLETED, summary="执行完成")
-            await send_text(chat_id, reply, topic_id)
+            await deliver_reply(scheduler, task, reply)
     except Exception as exc:
+        if committed:
+            _log_event("REPLY_PENDING", "Terminal response deferred")
+            return
         err_msg = humanize_error(exc, scheduler.sanitizer)
         await scheduler.storage.tasks.afail(task_id, err_msg)
         await scheduler.storage.tasks.aadd_event("ERROR", err_msg[:300], task_id)
@@ -316,10 +320,9 @@ async def execute_scheduled_task(
         with contextlib.suppress(Exception):
             await board.finish(status=TurnStatus.FAILED, summary=err_msg)
         with contextlib.suppress(Exception):
-            await send_text(
-                chat_id,
-                f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}",
-                topic_id,
+            await deliver_reply(
+                scheduler, task,
+                f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}\n{retry_hint(task_id)}",
             )
     finally:
         await board.close()
@@ -379,16 +382,21 @@ async def run_workspace_worker(
                 ws_engine = ws_rec.engine if ws_rec is not None else ""
             scheduler._inflight_tasks[workspace_key] = (tid, ws_engine)
             try:
+                if not authorized_task(scheduler, task):
+                    await scheduler.storage.tasks.afail(tid, "工作区授权已失效，已取消执行。", interrupted=True)
+                    continue
                 await execute_scheduled_task(
                     scheduler=scheduler,
                     running_task_cls=running_task_cls,
                     workspace_key=workspace_key,
                     task=task,
-                    goal_spec=scheduler._goal_specs.pop(tid, None),
-                    send_text=scheduler._send_text,
                     record_usage=scheduler._record_usage,
                     record_detail=scheduler._record_detail,
                 )
+            except Exception as exc:
+                # Early setup errors must not strand a RUNNING claim and block the entire lane.
+                await scheduler.storage.tasks.afail(tid, humanize_error(exc, scheduler.sanitizer))
+                logger.warning("Task %s setup failed: %s", tid, type(exc).__name__)
             finally:
                 scheduler._inflight_tasks.pop(workspace_key, None)
             if workspace_key in scheduler._pending_compacts:

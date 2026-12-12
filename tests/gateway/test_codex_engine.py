@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import time
 from collections.abc import AsyncIterator
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from openai_codex.generated import v2_all as v2
 from openai_codex.models import InitializeResponse, Notification, ServerInfo
 
 from codex_tg.config_defaults import CODEX_BASELINE_VERSION, CODEX_REASONING_EFFORTS
+from codex_tg.engine import _codex_inspect
 from codex_tg.engine import codex as codex_module
 from codex_tg.engine import codex_events as codex_events_module
 from codex_tg.engine import codex_ops as codex_ops_module
@@ -635,6 +637,32 @@ async def test_protocol_conformance_capabilities_and_health() -> None:
 
 
 @pytest.mark.asyncio
+async def test_health_uses_server_then_installed_sdk_or_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine, clients = _make_engine()
+    await engine.start()
+
+    def installed_version(name: str) -> str:
+        assert name == "openai-codex"
+        return "0.172.0"
+
+    def unavailable(name: str) -> str:
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(_codex_inspect, "distribution_version", installed_version)
+    clients[0]._init = InitializeResponse(serverInfo=ServerInfo(version="0.171.0"))
+    assert (await engine.health_check()).version == "0.171.0"
+    clients[0]._init = InitializeResponse()
+    assert (await engine.health_check()).version == "0.172.0"
+    monkeypatch.setattr(_codex_inspect, "distribution_version", unavailable)
+    health = await engine.health_check()
+    assert health.healthy and health.version is None
+    assert health.metadata["baseline_version"] == CODEX_BASELINE_VERSION
+    await engine.close()
+
+
+@pytest.mark.asyncio
 async def test_engine_registry_lifecycle_and_fault_isolated_health() -> None:
     codex_engine, clients = _make_engine()
     claude_engine = StubClaudeEngine(fail_health=True)
@@ -782,6 +810,7 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     assert 'model_providers.codex_tg.wire_api="responses"' in overrides
     assert 'model_providers.codex_tg.requires_openai_auth=false' in overrides
     assert 'model_providers.codex_tg.base_url="https://relay.example.com/v1"' in overrides
+    assert not any("model_catalog_url" in value for value in overrides)
     assert 'mcp_servers.telegram.command="/usr/bin/python3"' in overrides
     assert 'mcp_servers.telegram.args=["-m", "codex_tg.delivery_mcp"]' in overrides
     assert "mcp_servers.telegram.required=false" in overrides
@@ -1213,6 +1242,10 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
             ),
         ),
         _notif(
+            "thread/compacted",
+            v2.ContextCompactedNotification(thread_id=session.session_id, turn_id="turn-1"),
+        ),
+        _notif(
             "thread/tokenUsage/updated",
             v2.ThreadTokenUsageUpdatedNotification(
                 thread_id=session.session_id,
@@ -1411,6 +1444,7 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
     assert len(usage_events) == 1
     assert usage_events[0].is_cumulative is False
     assert usage_events[0].usage.total_tokens == 13_500
+    assert result.context_usage == usage_events[0].usage
 
     compact_events = [e for e in events if isinstance(e, CompactEvent)]
     assert len(compact_events) == 1
@@ -2241,6 +2275,20 @@ async def test_event_driven_compact_success_failure_timeout_and_active_waiter() 
     assert raw.registered_states[-1].finished is True
     assert raw.registered_states[-1].woken is True
 
+    # A successful compaction without a fresh sample invalidates the old context only.
+    assert engine.latest_usage(session.session_id) == res.usage
+    billed = engine.get_cumulative_usage(session.session_id)
+    raw.compact_scripts[session.session_id] = [
+        _notif(
+            "thread/compacted",
+            v2.ContextCompactedNotification(thread_id=session.session_id, turn_id="compact-t2"),
+        ),
+    ]
+    unmeasured = await engine.compact(session.session_id)
+    assert unmeasured.outcome == CompactOutcome.COMPACTED and unmeasured.usage is None
+    assert engine.latest_usage(session.session_id) is None
+    assert billed is not None and engine.get_cumulative_usage(session.session_id) == billed
+
     # 7d. Active regular turn rejects compact() immediately instead of blocking on mismatched turn_id
     started = asyncio.Event()
     gate = asyncio.Event()
@@ -2832,6 +2880,7 @@ async def test_apply_endpoint_defers_reload_while_turn_active_and_flushes_when_i
     assert clients[1].sdk_config.env is not None
     assert clients[1].sdk_config.env["CODEX_TG_API_KEY"] == new_key
     assert 'model_providers.codex_tg.base_url="https://new-relay.invalid/v1"' in clients[1].sdk_config.config_overrides
+    assert not any("model_catalog_url" in value for value in clients[1].sdk_config.config_overrides)
     await engine.close()
 
 
@@ -2987,7 +3036,10 @@ async def test_compact_v0174_item_completed_grace_period_without_turn_completed(
 
 
 @pytest.mark.asyncio
-async def test_compact_during_active_goal_wakes_on_context_compaction_thread_item() -> None:
+@pytest.mark.parametrize("legacy_first", [False, True])
+async def test_compact_during_active_goal_wakes_on_context_compaction_thread_item(
+    legacy_first: bool,
+) -> None:
     """Active Goal waiter wakes immediately on ItemCompletedNotification(ContextCompactionThreadItem)."""
     engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=120.0))
     await engine.start()
@@ -3051,6 +3103,11 @@ async def test_compact_during_active_goal_wakes_on_context_compaction_thread_ite
             ),
         ),
     ]
+    if legacy_first:
+        legacy = v2.ContextCompactedNotification(
+            thread_id=session.session_id, turn_id="goal-cmp-item-t1"
+        )
+        raw.compact_scripts[session.session_id].insert(0, _notif("thread/compacted", legacy))
 
     goal_events: list[AgentEvent] = []
     goal_task = asyncio.create_task(
@@ -3077,10 +3134,62 @@ async def test_compact_during_active_goal_wakes_on_context_compaction_thread_ite
     assert compact_res.outcome == CompactOutcome.COMPACTED
     assert goal_res.goal_status == GoalStatus.COMPLETED
     assert elapsed < 2.0
-    assert any(
-        isinstance(e, CompactEvent) and e.outcome == CompactOutcome.COMPACTED
-        for e in goal_events
+    assert [e.outcome for e in goal_events if isinstance(e, CompactEvent)] == [
+        CompactOutcome.COMPACTED
+    ]
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_compactions_preserve_only_fresh_main_thread_samples() -> None:
+    engine, clients = _make_engine()
+    await engine.start()
+    session = await engine.create_session(cwd="/repo", workspace_key="ws:compact-stream")
+    sid = session.session_id
+    turn = "turn-compact"
+    first = v2.ThreadItem(v2.ContextCompactionThreadItem(id="first", type="contextCompaction"))
+    second = v2.ThreadItem(v2.ContextCompactionThreadItem(id="second", type="contextCompaction"))
+    sample = v2.TokenUsageBreakdown(
+        input_tokens=1200, output_tokens=100, cached_input_tokens=800,
+        cache_write_input_tokens=0, reasoning_output_tokens=0, total_tokens=1300,
     )
+    usage = v2.ThreadTokenUsageUpdatedNotification(
+        thread_id=sid, turn_id=turn,
+        token_usage=v2.ThreadTokenUsage(
+            last=sample, total=sample.model_copy(update={"total_tokens": 86_000}),
+            model_context_window=200_000,
+        ),
+    )
+
+    def completed(item: v2.ThreadItem) -> Notification:
+        return _notif("item/completed", v2.ItemCompletedNotification(
+            thread_id=sid, turn_id=turn, item=item, completed_at_ms=2000,
+        ))
+
+    script = [
+        _notif("item/started", v2.ItemStartedNotification(
+            thread_id=sid, turn_id=turn, item=first, started_at_ms=1000,
+        )),
+        _notif("thread/tokenUsage/updated", usage),
+        _notif("thread/tokenUsage/updated", usage),
+        completed(first),
+        completed(first),
+        completed(second),
+        _notif("thread/tokenUsage/updated", usage.model_copy(update={"thread_id": "child"})),
+        _notif("thread/compacted", v2.ContextCompactedNotification(thread_id="child", turn_id=turn)),
+    ]
+    clients[0].enqueue_handle(sid, FakeTurnHandle(thread_id=sid, turn_id=turn, notifications=script))
+    events: list[AgentEvent] = []
+    result = await engine.run_turn(
+        TurnRequest(session=session, prompt="work", workspace_key=session.workspace_key),
+        on_event=events.append,
+    )
+    samples = [event.usage for event in events if isinstance(event, UsageEvent)]
+    assert len(samples) == 1 and samples[0].effective_total_tokens == 1300
+    assert [event.usage for event in events if isinstance(event, CompactEvent)] == [samples[0], None]
+    assert result.context_usage is None and engine.latest_usage(sid) is None
+    billed = engine.get_cumulative_usage(sid)
+    assert billed is not None and billed.effective_total_tokens == 86_000
     await engine.close()
 
 

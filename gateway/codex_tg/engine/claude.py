@@ -17,7 +17,23 @@ from typing import Any, Final
 from ..config_defaults import CLAUDE_BASELINE_VERSION, CLAUDE_EFFORT_LEVELS
 from ..config_files import claude_snapshot
 from ..storage.goals import GoalStore
-from .claude_ops import (
+from ._claude_command import (
+    build_claude_command,
+    build_claude_environment,
+    find_session_path,
+    validate_effort,
+    validate_model,
+)
+from ._claude_goal import (
+    run_claude_goal,
+)
+from ._claude_inspect import (
+    build_honest_compact_result,
+    check_claude_health,
+    list_claude_sessions,
+    probe_claude_endpoint,
+)
+from ._claude_runtime import (
     GOAL_BLOCKED_MARKER,
     GOAL_COMPLETE_MARKER,
     UNSET,
@@ -28,24 +44,18 @@ from .claude_ops import (
     StdoutStreamProtocol,
     SubprocessProtocol,
     UnsetType,
-    build_claude_command,
-    build_claude_environment,
-    build_honest_compact_result,
-    check_claude_health,
+)
+from ._claude_turn import (
+    execute_claude_turn,
+)
+from .claude_ops import (
     clear_claude_goal,
     close_turn_stdin,
     default_process_factory,
-    execute_claude_turn,
-    find_session_path,
     interrupt_active_work,
-    list_claude_sessions,
     pause_claude_goal,
-    probe_claude_endpoint,
-    run_claude_goal,
     steer_active_turn,
     terminate_process,
-    validate_effort,
-    validate_model,
 )
 from .claude_parser import ClaudeStreamParser
 from .protocol import (

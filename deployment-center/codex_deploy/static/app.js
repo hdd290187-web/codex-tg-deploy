@@ -59,10 +59,10 @@
     pendingRollbackId: "",
     defaults: {
       codex: {
-        model: byId("model") ? byId("model").value : "gpt-6.2-sol",
-        reasoning_effort: byId("effort") ? byId("effort").value : "high",
-        plan_reasoning_effort: byId("plan-effort") ? byId("plan-effort").value : "high",
-        presets: ["gpt-6.2-sol", "gpt-6.2-astra"],
+        model: byId("model")?.value || "",
+        reasoning_effort: byId("effort")?.value || "",
+        plan_reasoning_effort: byId("plan-effort")?.value || "",
+        presets: Array.from(document.querySelectorAll("#codex-model-presets option"), option => option.value),
       },
       claude: {
         model: byId("claude-model") ? byId("claude-model").value : "sonnet",
@@ -74,6 +74,8 @@
       codex: [],
       claude: [],
     },
+    modelDetails: { codex: null, claude: null },
+    probeGeneration: { codex: 0, claude: 0 },
   };
 
   async function api(path, options = {}) {
@@ -253,7 +255,6 @@
   function refreshModelPicker(engine) {
     const datalist = byId(`${engine}-model-presets`);
     const select = byId(`${engine}-model-select`);
-    const input = byId(engine === "codex" ? "model" : "claude-model");
     if (!datalist || !select) return;
 
     const presets = state.defaults[engine].presets || [];
@@ -282,7 +283,6 @@
       })
     );
 
-    const prevSelected = select.value;
     select.replaceChildren();
     const placeholder = document.createElement("option");
     placeholder.value = "";
@@ -300,16 +300,35 @@
       select.append(opt);
     });
 
-    if (prevSelected && seen.has(prevSelected)) {
-      select.value = prevSelected;
-    } else if (input && seen.has(input.value.trim())) {
-      select.value = input.value.trim();
+    renderCapabilities(engine);
+  }
+
+  function renderCapabilities(engine) {
+    const input = byId(engine === "codex" ? "model" : "claude-model");
+    const selected = input.value.trim() || state.defaults[engine].model;
+    byId(`${engine}-model-select`).value = selected;
+    const target = byId(`${engine}-capabilities`);
+    const details = state.modelDetails[engine];
+    target.classList.toggle("hidden", !details);
+    target.textContent = !details ? "" : details.has(selected)
+      ? `目录声明（未实测） · ${details.get(selected)}`
+      : "当前模型未列入中转站目录，能力未知";
+  }
+
+  function clearProbe(engine) {
+    state.probeGeneration[engine] += 1;
+    setProbeStatus(engine, "");
+    if (state.modelDetails[engine]) {
+      state.modelDetails[engine] = null;
+      state.fetchedModels[engine] = [];
+      refreshModelPicker(engine);
     }
   }
 
   byId("codex-model-select").addEventListener("change", (event) => {
     if (event.target.value) {
       byId("model").value = event.target.value;
+      renderCapabilities("codex");
       updateStep2Summary();
     }
   });
@@ -317,6 +336,7 @@
   byId("claude-model-select").addEventListener("change", (event) => {
     if (event.target.value) {
       byId("claude-model").value = event.target.value;
+      renderCapabilities("claude");
       updateStep3Summary();
     }
   });
@@ -380,6 +400,7 @@
   ["base-url", "api-key"].forEach((id) => {
     const el = byId(id);
     el.addEventListener("input", () => {
+      clearProbe("codex");
       validateCredentialPair("codex");
       updateStep2Summary();
     });
@@ -389,6 +410,7 @@
   ["claude-base-url", "claude-api-key"].forEach((id) => {
     const el = byId(id);
     el.addEventListener("input", () => {
+      clearProbe("claude");
       validateCredentialPair("claude");
       updateStep3Summary();
     });
@@ -406,6 +428,9 @@
   });
 
   /* Provider connectivity test & model fetch */
+  byId("model").addEventListener("input", () => renderCapabilities("codex"));
+  byId("claude-model").addEventListener("input", () => renderCapabilities("claude"));
+
   function setProbeStatus(engine, text, kind = "") {
     const el = byId(`${engine}-probe-result`);
     if (!el) return;
@@ -420,6 +445,8 @@
     const btn = byId(`${engine}-test-models`);
     const baseUrl = urlInput.value.trim();
     const apiKey = keyInput.value.trim();
+    clearProbe(engine);
+    const generation = state.probeGeneration[engine];
 
     if (!baseUrl || !apiKey) {
       if (!baseUrl) urlInput.classList.add("is-invalid");
@@ -446,6 +473,7 @@
         method: "POST",
         body: JSON.stringify({ engine, base_url: baseUrl, api_key: apiKey }),
       });
+      if (generation !== state.probeGeneration[engine]) return;
       if (!data.ok) {
         const latencyText = Number.isFinite(data.latency_ms) ? `（${data.latency_ms} ms）` : "";
         setProbeStatus(engine, `${data.error || "连接测试失败"}${latencyText}`, "error");
@@ -453,6 +481,9 @@
       }
       const models = Array.isArray(data.models) ? data.models : [];
       state.fetchedModels[engine] = models;
+      state.modelDetails[engine] = new Map(
+        data.items.map(item => [item.id, item.capability_summary || "能力未知"])
+      );
       refreshModelPicker(engine);
       setProbeStatus(
         engine,
@@ -460,6 +491,7 @@
         "ok"
       );
     } catch (exc) {
+      if (generation !== state.probeGeneration[engine]) return;
       setProbeStatus(engine, exc.message || "中转站探测失败", "error");
     } finally {
       btn.disabled = false;
@@ -964,8 +996,10 @@
     setInlineError(byId("codex-prompt-error"), "");
     setInlineError(byId("codex-pair-error"), "");
     setInlineError(byId("claude-pair-error"), "");
-    setProbeStatus("codex", "", "");
-    setProbeStatus("claude", "", "");
+    clearProbe("codex");
+    clearProbe("claude");
+    renderCapabilities("codex");
+    renderCapabilities("claude");
     [2, 3, 4].forEach((n) => setAccordionExpanded(n, false));
     updateCodexPromptCount();
     updateStep2Summary();

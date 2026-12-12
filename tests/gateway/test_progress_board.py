@@ -621,7 +621,7 @@ async def test_humanize_error_uses_cd_not_legacy_pwd_and_cumulative_usage_update
     assert "/pwd" not in err_msg
     assert "/cd" in err_msg
 
-    # Non-blocking 1: repeated cumulative UsageEvent updates must refresh board.usage every time
+    # A billing total alone cannot determine the active context window.
     clock = _Clock(1.0)
     tg = _FakeBoardTelegram()
     board = ProgressBoard(
@@ -644,7 +644,11 @@ async def test_humanize_error_uses_cd_not_legacy_pwd_and_cumulative_usage_update
             is_cumulative=True,
         )
     )
-    assert board.usage is not None and board.usage.effective_total_tokens == 1_200
+    assert board.cumulative_usage is not None and board.cumulative_usage.effective_total_tokens == 1_200
+    assert board.usage is None
+    assert "1,200 / 200,000" not in board.render_card()[0]
+    live = TokenUsage(input_tokens=700, output_tokens=100, total_tokens=800, context_window=200_000)
+    await board.handle_event(UsageEvent(session_id="s-cum", usage=live, is_cumulative=False))
 
     await board.handle_event(
         UsageEvent(
@@ -653,9 +657,14 @@ async def test_humanize_error_uses_cd_not_legacy_pwd_and_cumulative_usage_update
             is_cumulative=True,
         )
     )
-    assert board.usage is not None and board.usage.effective_total_tokens == 3_500
+    assert board.cumulative_usage is not None and board.cumulative_usage.effective_total_tokens == 3_500
+    assert board.usage is live
     card_text, _ = board.render_card()
-    assert "3,500 / 200,000" in card_text
+    assert "800 / 200,000" in card_text
+    assert "3,500 / 200,000" not in card_text
+    await board.handle_event(CompactEvent(session_id="s-cum", outcome=CompactOutcome.COMPACTED))
+    assert board.usage is None
+    assert "800 / 200,000" not in board.render_card()[0]
     await board.close()
 
 

@@ -30,28 +30,32 @@ from ..workspace.manager import WorkspaceManager
 LOG = logging.getLogger("codex_tg.router")
 
 TELEGRAM_MENU_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("goal", "启动或查看长任务目标"),
-    ("steer", "向运行中任务实时纠偏"),
-    ("stop", "停止当前运行任务"),
-    ("compact", "压缩当前会话上下文"),
-    ("new", "新建当前工作区会话"),
+    ("help", "全部命令与常用操作"),
+    ("status", "工作区、当前任务与用量"),
+    ("new", "在当前目录新建会话"),
     ("sessions", "切换历史会话"),
     ("cd", "查看或切换工作目录"),
+    ("models", "切换模型与查看能力"),
+    ("context", "上下文占用与压缩记录"),
+    ("goal", "启动或查看长任务"),
+    ("stop", "停止本工作区的当前任务"),
     ("queue", "查看或清空等待队列"),
-    ("batch", "开启多文件手动批次"),
-    ("files", "查看成品与重发文件"),
-    ("tasks", "查看任务历史与详情"),
-    ("status", "查看版本、引擎、Goal 与 Token 占用"),
-    ("settings", "引擎、模型、Effort、凭据与群组设置"),
-    ("syncconfig", "同步配置模板、冲突处理与导出"),
-    ("update", "升级 Gateway / Codex / Claude"),
+    ("tasks", "任务详情与重试"),
+    ("files", "查看与重发成品"),
+    ("settings", "引擎、凭据和群组设置"),
+    ("diagnose", "检查主机、数据库与服务"),
+    ("update", "检查版本与升级组件"),
 )
 
 AUXILIARY_COMMANDS: tuple[str, ...] = (
+    "retry",
+    "steer",
+    "compact",
+    "batch",
+    "syncconfig",
     "run",
     "cancel",
     "sendfile",
-    "diagnose",
     "backup",
     "start",
     "bindgroup",
@@ -383,24 +387,20 @@ class RouterContext:
     def workspace_usage_for_engine(
         self, workspace: WorkspaceRecord, engine_id: str
     ) -> TokenUsage | None:
-        usage = self.scheduler.latest_usage(workspace.workspace_key, engine_id)
-        if usage is not None:
-            return usage
-        session_id: str | None
         if workspace.engine == engine_id:
-            session_id = workspace.session_id
-        else:
-            sessions_map = workspace.metadata.get("sessions")
-            session_id = (
-                str(sessions_map[engine_id])
-                if isinstance(sessions_map, Mapping) and sessions_map.get(engine_id)
-                else None
+            # The scheduler also invalidates pre-compaction samples before a fresh measurement.
+            return self.scheduler.latest_usage(workspace.workspace_key, engine_id)
+        sessions_map = workspace.metadata.get("sessions")
+        session_id = (
+            str(sessions_map[engine_id])
+            if isinstance(sessions_map, Mapping) and sessions_map.get(engine_id)
+            else None
+        )
+        if session_id is None and workspace.mode == "dm":
+            dm_rec = self.storage.sessions.get_dm_cwd_session(
+                workspace.chat_id, engine_id, workspace.cwd
             )
-            if session_id is None and workspace.mode == "dm":
-                dm_rec = self.storage.sessions.get_dm_cwd_session(
-                    workspace.chat_id, engine_id, workspace.cwd
-                )
-                session_id = dm_rec.session_id if dm_rec is not None else None
+            session_id = dm_rec.session_id if dm_rec is not None else None
         if not session_id:
             return None
         engine = self.registry.get(engine_id)

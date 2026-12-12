@@ -14,6 +14,7 @@ import httpx
 
 from .config_defaults import MODEL_NAME_RE, is_valid_model_name
 from .credentials import validate_url
+from .model_capabilities import ModelCapabilities
 
 MODEL_ID = MODEL_NAME_RE
 
@@ -26,6 +27,39 @@ class ModelDiscoveryError(RuntimeError):
 class ProviderModel:
     model: str
     display_name: str
+    capabilities: ModelCapabilities = ModelCapabilities()
+
+    @classmethod
+    def from_catalog(cls, row: object) -> ProviderModel | None:
+        item = {"id": row} if isinstance(row, str) else row
+        if not isinstance(item, dict):
+            return None
+        for key in ("id", "model", "slug"):
+            model = item.get(key)
+            if isinstance(model, str) and model.strip():
+                break
+        else:
+            return None
+        model = model.strip()
+        if not is_valid_model_name(model):
+            return None
+        label = item.get("display_name")
+        display = " ".join(label.split())[:100] if isinstance(label, str) else ""
+        return cls(model, display or model, ModelCapabilities.from_catalog(item))
+
+    @staticmethod
+    def supports_engine(engine: str, row: object) -> bool:
+        if not isinstance(row, dict):
+            return True
+        if row.get("available") is False or row.get("enabled") is False:
+            return False
+        protocols = row.get("supported_endpoint_types")
+        if not isinstance(protocols, list) or not protocols:
+            return True
+        return any(
+            isinstance(p, str) and p.strip().lower() in _ENGINE_MODEL_SPECS[engine].protocols
+            for p in protocols
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,21 +197,12 @@ class ModelCatalog:
                 raise ModelDiscoveryError("无法识别模型目录格式")
             valid_rows = 0
             for row in rows:
-                item = {"id": row} if isinstance(row, str) else row
-                if not isinstance(item, dict):
-                    continue
-                model = item.get("id", item.get("model"))
-                if not is_valid_model_name(model):
+                model = ProviderModel.from_catalog(row)
+                if model is None:
                     continue
                 valid_rows += 1
-                if item.get("available") is False or item.get("enabled") is False:
-                    continue
-                protocols = item.get("supported_endpoint_types")
-                if isinstance(protocols, list) and protocols and not spec.protocols.intersection(protocols):
-                    continue
-                label = item.get("display_name") or model
-                label = " ".join(str(label).split())[:100]
-                models[model] = ProviderModel(model, label)
+                if ProviderModel.supports_engine(engine, row):
+                    models.setdefault(model.model, model)
             if rows and not valid_rows:
                 raise ModelDiscoveryError("模型目录没有有效的模型 ID")
             if not isinstance(data, dict) or not data.get("has_more"):

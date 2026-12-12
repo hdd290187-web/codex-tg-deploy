@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..config_defaults import DEFAULT_CODEX_MODEL
-from ..models import ModelDiscoveryError
+from ..models import ModelCatalog, ModelDiscoveryError, ProviderModel
 from ..storage import WorkspaceRecord
 from ..ui.formatters import humanize_error
 from ._settings_panels import (
@@ -91,19 +91,21 @@ class SettingsMenuService:
         entry = self._model_menus.get(token) if token else None
         if entry is None or refresh or entry.get("engine") != ws.engine:
             endpoint = self.ctx.endpoint_for(ws.engine)
-            models_list: list[tuple[str, str]] = []
+            models_list: list[ProviderModel] = []
             error_note = ""
             try:
-                fetched = await self.ctx.model_catalog.options(ws.engine, endpoint, refresh=refresh)
-                models_list = [(m.model, m.display_name) for m in fetched]
+                models_list = await self.ctx.model_catalog.options(ws.engine, endpoint, refresh=refresh)
             except ModelDiscoveryError as exc:
                 error_note = str(exc)
             except Exception as exc:
                 error_note = humanize_error(exc, self.ctx.sanitizer)
+            if token:
+                self._model_menus.pop(token, None)
             token = uuid.uuid4().hex[:10]
             entry = {
                 "workspace_key": ws.workspace_key,
                 "engine": ws.engine,
+                "endpoint": ModelCatalog.identity(ws.engine, endpoint),
                 "models": models_list,
                 "error": error_note,
                 "expires_at": time.monotonic() + _MODEL_MENU_TTL,
@@ -309,6 +311,11 @@ class SettingsMenuService:
         if entry.get("engine") != workspace.engine:
             await self.ctx.answer_callback(callback_id, "引擎已切换，请刷新模型目录", show_alert=True)
             return True
+        if action != "ref" and entry["endpoint"] != ModelCatalog.identity(
+            workspace.engine, self.ctx.endpoint_for(workspace.engine)
+        ):
+            await self.ctx.answer_callback(callback_id, "中转站已变更，请刷新模型目录", show_alert=True)
+            return True
         if action == "pg" and arg.lstrip("-").isdigit():
             await self.ctx.answer_callback(callback_id)
             await self.show_model_panel(
@@ -319,7 +326,7 @@ class SettingsMenuService:
         if action == "ref":
             await self.ctx.answer_callback(callback_id, "正在刷新目录…")
             await self.show_model_panel(
-                workspace, chat_id, topic_id=topic_id, message_id=message_id, refresh=True
+                workspace, chat_id, topic_id=topic_id, message_id=message_id, refresh=True, token=token
             )
             return True
         if action == "custom":
@@ -334,12 +341,12 @@ class SettingsMenuService:
             )
             return True
         if action == "sel" and arg.isdigit():
-            models_list: list[tuple[str, str]] = list(entry.get("models") or [])
+            models_list: list[ProviderModel] = entry["models"]
             idx = int(arg)
             if idx < 0 or idx >= len(models_list):
                 await self.ctx.answer_callback(callback_id, "模型索引无效", show_alert=True)
                 return True
-            selected = models_list[idx][0]
+            selected = models_list[idx].model
             updated = self.ctx.workspace_manager.set_model(workspace.workspace_key, selected)
             await self.ctx.answer_callback(callback_id, f"已选择模型 {selected}")
             await self.show_model_panel(

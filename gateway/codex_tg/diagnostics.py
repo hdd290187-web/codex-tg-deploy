@@ -77,6 +77,27 @@ def _resolve_codex_home() -> Path:
     return Path("/root/.codex") if os.name == "posix" else (Path.home() / ".codex")
 
 
+def memory_status(proc: Path = Path("/proc/meminfo"), cgroup: Path = Path("/sys/fs/cgroup")) -> tuple[str, str]:
+    """Report available host RAM, constrained by the cgroup v2 limit if lower."""
+    try:
+        fields = {key: int(values.split()[0]) * 1024 for line in proc.read_text("ascii").splitlines()
+                  for key, _, values in [line.partition(":")] if key in {"MemTotal", "MemAvailable"}}
+        total, free = fields["MemTotal"], fields["MemAvailable"]
+        if total <= 0 or not 0 <= free <= total:
+            raise ValueError
+    except (OSError, ValueError, IndexError, KeyError):
+        return "未检测", "无法读取系统内存指标"
+    scope = "主机"
+    with contextlib.suppress(OSError, ValueError):
+        limit = int((cgroup / "memory.max").read_text("ascii"))
+        current = int((cgroup / "memory.current").read_text("ascii"))
+        if 0 < limit < total and current >= 0:
+            total, free = limit, max(0, min(free, limit - current))
+            scope = "容器"
+    state = "偏低" if free < 128 * 1024**2 or free / total < 0.10 else "正常"
+    return state, f"{scope}可用 {free / 1024**2:.0f} / {total / 1024**2:.0f} MiB（{free / total:.0%}）"
+
+
 def _audit_codex_local(
     _data_dir: Path, _health_meta: Mapping[str, Any]
 ) -> list[tuple[str, str, str]]:
@@ -161,7 +182,7 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
     svc_state = await systemd_state("codex-tg.service")
     item(
         "Gateway/systemd",
-        "正常" if svc_state == "active" else "状态",
+        "正常" if svc_state == "active" else "异常" if svc_state in {"failed", "inactive"} else "未确认",
         f"v{cfg.version} / {svc_state} / UID {uid}",
     )
 
@@ -220,9 +241,18 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
     except Exception as exc:
         item("Telegram Bot API", "异常", sanitizer.sanitize(str(exc)) or type(exc).__name__)
 
-    db_ok = await target.storage.ahealthy()
-    schema_ver = await target.storage.aschema_version()
-    item("SQLite", "正常" if db_ok else "异常", f"quick_check 通过 / schema v{schema_ver}")
+    try:
+        db_ok = await target.storage.ahealthy()
+        schema_ver = await target.storage.aschema_version()
+        sizes = []
+        for suffix in ("", "-wal"):
+            db_file = Path(str(cfg.database_path) + suffix)
+            sizes.append(db_file.stat().st_size if db_file.is_file() else 0)
+        check = "通过" if db_ok else "失败"
+        item("SQLite", "正常" if db_ok else "异常",
+             f"quick_check {check} / schema v{schema_ver} / 数据 {sizes[0]/1024**2:.1f} MiB / WAL {sizes[1]/1024**2:.1f} MiB")
+    except Exception as exc:
+        item("SQLite", "异常", f"无法完成检查：{type(exc).__name__}")
 
     for name, folder in (("上传目录", cfg.upload_dir), ("成品目录", target.delivery.artifacts.vault)):
         try:
@@ -247,8 +277,14 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
             f"最近文件 {latest['name']} / {latest['status']} / {latest.get('error') or 'OK'}",
         )
 
-    free = shutil.disk_usage(data_dir).free
-    item("磁盘空间", "正常" if free >= 512 * 1024 * 1024 else "异常", f"剩余 {free / 1024**3:.2f} GiB")
+    item("内存", *await asyncio.to_thread(memory_status))
+    try:
+        disk = shutil.disk_usage(data_dir)
+        remaining = disk.free / max(1, disk.total)
+        item("磁盘空间", "正常" if disk.free >= 512 * 1024**2 and remaining >= 0.05 else "偏低",
+             f"剩余 {disk.free / 1024**3:.2f} / {disk.total / 1024**3:.2f} GiB（{remaining:.0%}）")
+    except OSError as exc:
+        item("磁盘空间", "异常", type(exc).__name__)
 
     missing = [dep for dep in ("curl", "openssl", "systemctl") if not shutil.which(dep)]
     item("必要依赖", "异常" if missing else "正常", ", ".join(missing) if missing else "curl / openssl / systemctl")
@@ -326,9 +362,10 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
         item("加密配置备份", "异常", f"解密校验失败：{type(exc).__name__}")
 
     report = sanitizer.sanitize("\n".join(lines))
-    await target.storage.db.aset_meta(
-        "last_diagnosis_sha256", hashlib.sha256(report.encode("utf-8")).hexdigest()
-    )
+    with contextlib.suppress(Exception):
+        await target.storage.db.aset_meta(
+            "last_diagnosis_sha256", hashlib.sha256(report.encode("utf-8")).hexdigest()
+        )
     return report, repairable
 
 

@@ -346,7 +346,7 @@ async def test_ops_menu_files_tasks_backup_syncconfig_update_and_diagnose(
         )
         # Non-retryable while QUEUED
         await gw.handle_callback(make_callback(f"ops:retry:{tid}", callback_id="r-no", message_id=201))
-        assert "不可手动重试" in tg.answers[-1]["text"]
+        assert "仅可重试" in tg.sent[-1]["text"]
 
         gw.storage.tasks.fail(tid, "boom")
         await gw.handle_message(make_message(f"/tasks #{tid}", message_id=7))
@@ -417,6 +417,19 @@ async def test_ops_menu_files_tasks_backup_syncconfig_update_and_diagnose(
 # ---------------------------------------------------------------------------
 # diagnostics.py & default_update_launcher
 # ---------------------------------------------------------------------------
+
+
+def test_memory_status_respects_limits_and_unavailable_metrics(tmp_path: Path) -> None:
+    info = tmp_path / "meminfo"
+    assert diagnostics.memory_status(info, tmp_path)[0] == "未检测"
+    info.write_text("MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n", encoding="ascii")
+    (tmp_path / "memory.max").write_text("max", encoding="ascii")
+    assert diagnostics.memory_status(info, tmp_path) == ("正常", "主机可用 512 / 1024 MiB（50%）")
+    (tmp_path / "memory.max").write_text(str(256 * 1024**2), encoding="ascii")
+    (tmp_path / "memory.current").write_text(str(240 * 1024**2), encoding="ascii")
+    assert diagnostics.memory_status(info, tmp_path) == ("偏低", "容器可用 16 / 256 MiB（6%）")
+    info.write_text("MemTotal: 0 kB\nMemAvailable: 0 kB\n", encoding="ascii")
+    assert diagnostics.memory_status(info, tmp_path)[0] == "未检测"
 
 
 @pytest.mark.asyncio

@@ -46,9 +46,13 @@ CLAUDE_BASELINE_VERSION: Final[str] = "2.1.332"
 DEFAULT_CODEX_PROVIDER_ID: Final[str] = "codex_tg"
 DEFAULT_CODEX_PROVIDER_NAME: Final[str] = "Codex TG Relay"
 DEFAULT_CODEX_ENV_KEY: Final[str] = "CODEX_TG_API_KEY"
-DEFAULT_CODEX_MODEL: Final[str] = "gpt-6.2-sol"
-DEFAULT_CODEX_EFFORT: Final[str] = "high"
-DEFAULT_CODEX_PLAN_EFFORT: Final[str] = "high"
+DEFAULT_CODEX_BASE_URL: Final[str] = "https://api.openzzai.com/v1"
+DEFAULT_CODEX_MODEL: Final[str] = "gpt-6.3-astra"
+DEFAULT_CODEX_REVIEW_MODEL: Final[str] = "gpt-6.2-sol"
+DEFAULT_CODEX_EFFORT: Final[str] = "xhigh"
+DEFAULT_CODEX_PLAN_EFFORT: Final[str] = DEFAULT_CODEX_EFFORT
+DEFAULT_CODEX_CONTEXT_WINDOW: Final[int] = 872_000
+DEFAULT_CODEX_AUTO_COMPACT_LIMIT: Final[int] = 740_000
 DEFAULT_CODEX_REASONING_SUMMARY: Final[str] = "detailed"
 DEFAULT_CODEX_VERBOSITY: Final[str] = "medium"
 
@@ -56,7 +60,7 @@ DEFAULT_CLAUDE_MODEL: Final[str] = "sonnet"
 DEFAULT_CLAUDE_EFFORT: Final[str] = "high"
 DEFAULT_CLAUDE_LANGUAGE: Final[str] = "chinese"
 
-CODEX_MODEL_PRESETS: Final[tuple[str, ...]] = ("gpt-6.2-sol", "gpt-6.2-astra")
+CODEX_MODEL_PRESETS: Final[tuple[str, ...]] = (DEFAULT_CODEX_MODEL, DEFAULT_CODEX_REVIEW_MODEL, "gpt-6.2-astra")
 CLAUDE_MODEL_PRESETS: Final[tuple[str, ...]] = (
     "sonnet",
     "opus",
@@ -74,7 +78,7 @@ MANAGED_TEMPLATE_FIELDS: Final[dict[str, tuple[dict[str, str], ...]]] = {
         {
             "field": "model_providers.codex_tg.base_url",
             "managed_by": "deploy_form_or_settings",
-            "description": "中转站地址由部署表单或 Telegram /settings 写入，默认模板不写死占位 URL",
+            "description": "部署表单或 Telegram /settings 指定的中转站优先，模型目录随地址切换",
         },
         {
             "field": "model_providers.codex_tg.env_key",
@@ -136,6 +140,9 @@ CODEX_WEB_SEARCH_MODES: Final[tuple[str, ...]] = (
     "live",
 )
 CODEX_STABLE_FEATURES: Final[tuple[str, ...]] = (
+    "api_key_model_discovery",
+    "image_generation",
+    "goals",
     "memories",
     "multi_agent_v2",
 )
@@ -203,8 +210,31 @@ def _is_valid_http_url(value: object) -> bool:
     stripped = value.strip()
     if not stripped:
         return False
-    parsed = urlsplit(stripped)
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    try:
+        parsed = urlsplit(stripped)
+        return (
+            parsed.scheme in {"http", "https"} and bool(parsed.hostname) and parsed.username is None
+            and not parsed.query and not parsed.fragment and parsed.port != 0
+            and not any(ch.isspace() or ord(ch) < 32 for ch in stripped)
+        )
+    except ValueError:
+        return False
+
+
+def codex_catalog_url(base_url: str, explicit: object = None) -> str | None:
+    """Only Codex-native catalogs belong here, not generic OpenAI model lists."""
+    if not _is_valid_http_url(base_url):
+        return None
+    if explicit is None:
+        return DEFAULT_CODEX_BASE_URL + "/models" if base_url.rstrip("/") == DEFAULT_CODEX_BASE_URL else None
+    if not isinstance(explicit, str) or not _is_valid_http_url(explicit):
+        return None
+
+    def origin(url: str) -> tuple[str, str | None, int]:
+        parsed = urlsplit(url)
+        return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    return explicit if origin(base_url) == origin(explicit) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,15 +243,16 @@ class CodexTemplateOptions:
 
     provider_id: str = DEFAULT_CODEX_PROVIDER_ID
     provider_name: str = DEFAULT_CODEX_PROVIDER_NAME
-    base_url: str | None = None
+    base_url: str | None = DEFAULT_CODEX_BASE_URL
     env_key: str = DEFAULT_CODEX_ENV_KEY
     model: str = DEFAULT_CODEX_MODEL
+    review_model: str = DEFAULT_CODEX_REVIEW_MODEL
     effort: str = DEFAULT_CODEX_EFFORT
     plan_effort: str | None = None
     reasoning_summary: str = DEFAULT_CODEX_REASONING_SUMMARY
     verbosity: str = DEFAULT_CODEX_VERBOSITY
-    context_window: int | None = None
-    auto_compact_token_limit: int | None = None
+    context_window: int | None = DEFAULT_CODEX_CONTEXT_WINDOW
+    auto_compact_token_limit: int | None = DEFAULT_CODEX_AUTO_COMPACT_LIMIT
     approval_policy: str = "never"
     sandbox_mode: str = "danger-full-access"
     web_search: str = "live"
@@ -291,6 +322,8 @@ def build_codex_config(options: CodexTemplateOptions | None = None) -> dict[str,
     }
     if opts.base_url is not None:
         provider_table["base_url"] = opts.base_url
+        if catalog := codex_catalog_url(opts.base_url):
+            provider_table["model_catalog_url"] = catalog
     provider_table.update(
         {
             "env_key": opts.env_key,
@@ -313,6 +346,7 @@ def build_codex_config(options: CodexTemplateOptions | None = None) -> dict[str,
     document: dict[str, Any] = {
         "model_provider": opts.provider_id,
         "model": opts.model,
+        "review_model": opts.review_model,
         "model_reasoning_effort": opts.effort,
         "plan_mode_reasoning_effort": plan_effort,
         "model_reasoning_summary": opts.reasoning_summary,
@@ -348,6 +382,7 @@ def render_codex_config(options: CodexTemplateOptions | None = None) -> str:
     top_level_keys = (
         "model_provider",
         "model",
+        "review_model",
         "model_reasoning_effort",
         "plan_mode_reasoning_effort",
         "model_reasoning_summary",
@@ -361,18 +396,6 @@ def render_codex_config(options: CodexTemplateOptions | None = None) -> str:
     for key in top_level_keys:
         if key in data:
             doc.add(key, data[key])
-        if (
-            key == "model_verbosity"
-            and "model_context_window" not in data
-            and "model_auto_compact_token_limit" not in data
-        ):
-            doc.add(
-                tomlkit.comment(
-                    "上下文窗口与自动压缩阈值默认交给 Codex Runtime 按所选模型自适应；如需手动覆写可取消下方注释："
-                )
-            )
-            doc.add(tomlkit.comment("model_context_window = 272000"))
-            doc.add(tomlkit.comment("model_auto_compact_token_limit = 220000"))
 
     doc.add(tomlkit.nl())
     features_tbl = tomlkit.table()
@@ -553,10 +576,11 @@ def _validate_codex_provider(provider_id: str, provider: object, errors: list[st
     if wire_api != "responses":
         errors.append(f"provider {provider_id} 的 wire_api 必须为 'responses'")
 
-    if "base_url" in provider:
-        base_url = provider["base_url"]
-        if not _is_valid_http_url(base_url):
-            errors.append(f"provider {provider_id} 的 base_url 无效")
+    for field in ("base_url", "model_catalog_url"):
+        if field in provider and not _is_valid_http_url(provider[field]):
+            errors.append(f"provider {provider_id} 的 {field} 无效")
+    if "model_catalog_url" in provider and not codex_catalog_url(provider.get("base_url", ""), provider["model_catalog_url"]):
+        errors.append(f"provider {provider_id} 的 model_catalog_url 必须与 base_url 同源")
 
     env_key = provider.get("env_key")
     if env_key is not None and (not isinstance(env_key, str) or not env_key.strip()):
@@ -672,12 +696,14 @@ def validate_codex_config(document: object) -> list[str]:
     elif providers is not None:
         errors.append("model_providers 必须是对象")
 
-    if "model" in document:
-        model = document["model"]
+    for field in ("model", "review_model"):
+        if field not in document:
+            continue
+        model = document[field]
         if not isinstance(model, str) or not model.strip():
-            errors.append("model 必须是非空字符串")
+            errors.append(f"{field} 必须是非空字符串")
         elif not is_valid_model_name(model):
-            errors.append(f"model={model!r} 格式无效")
+            errors.append(f"{field}={model!r} 格式无效")
 
     enum_checks: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("approval_policy", CODEX_APPROVAL_POLICIES),

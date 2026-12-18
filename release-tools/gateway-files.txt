@@ -102,6 +102,7 @@ codex_tg/updater/deployment.py
 codex_tg/updater/host.py
 codex_tg/updater/install_helper.py
 codex_tg/updater/io_ops.py
+codex_tg/updater/legacy_preferences.py
 codex_tg/updater/local_credentials.py
 codex_tg/updater/locales/en.json
 codex_tg/updater/locales/zh-CN.json

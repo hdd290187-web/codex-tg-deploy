@@ -411,6 +411,29 @@ class Gateway:
         with workspace_scope(self.storage, make_dm_workspace_key(self.config.allowed_chat_id)):
             await self._start()
 
+    def _activation_pending(self) -> bool:
+        # The manager owns this marker outside the mutable data directory. It
+        # contains private recovery details, so the service only checks its name.
+        try:
+            (self.data_dir.parent / "pending.json").lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    async def _wait_for_activation(self) -> None:
+        # The manager probes the new process before committing the switch. Until
+        # then a rollback would replace this inbox and any new uploads. In
+        # particular, do not acknowledge an update by sending the next offset.
+        self.health.activation_pending = self._activation_pending()
+        await self.health.start()
+        if self.health.activation_pending:
+            LOG.info("ACTIVATION_PENDING: deferring gateway workers until the host commits the switch")
+        while self.health.activation_pending and not self.stop_event.is_set():
+            try:
+                await asyncio.wait_for(self.stop_event.wait(), timeout=0.25)
+            except asyncio.TimeoutError:
+                self.health.activation_pending = self._activation_pending()
+
     async def _start(self) -> None:
         # Give the host manager an existing service-owned lock inode before
         # readiness, even on a brand-new installation with no active workspace.
@@ -423,7 +446,6 @@ class Gateway:
             raise RuntimeError(t("runtime.webhook_active"))
         self.config.upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.config.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        cleanup_expired_uploads(self.config, self.storage)
         self.delivery.clear_delivery_context()
         await self.storage.artifacts.arecover_deliveries()
         interrupted_tasks = await self.storage.tasks.arecover_interrupted()
@@ -444,7 +466,10 @@ class Gateway:
         if not self.backups.list():
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self.backups.create, "initial-configuration")
-        await self.health.start()
+        await self._wait_for_activation()
+        if self.stop_event.is_set():
+            return
+        cleanup_expired_uploads(self.config, self.storage)
         if interrupted_tasks or interrupted_goals:
             with contextlib.suppress(Exception):
                 await self.router_ctx.send(
@@ -465,6 +490,9 @@ class Gateway:
         except BaseException:
             await self.close()
             raise
+        if self.stop_event.is_set():
+            await self.close()
+            return
         await self.scheduler.start_pending_workers()
         workers = [
             asyncio.create_task(self.inbox.poll(), name="telegram-poll"),

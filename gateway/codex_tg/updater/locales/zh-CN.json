@@ -17,8 +17,8 @@
   "source.pending": "该 Bot 有待处理更新或队列状态未知。请使用新 Bot，或去掉 owner_id，改用私聊绑定。绑定口令及之前的消息不会执行。",
   "source.owner": "请在 120 秒内私聊 @{bot} 发送 {command}，切勿转发。",
   "source.bot": "已验证 @{bot}。已有 webhook：{webhook}。未做更改。",
-  "source.hook": "该 Bot 正在向其他服务转发消息。如需断开并保留待处理更新，请在本机执行 takeover --confirm-bot {bot}，再重新安装。",
-  "source.taken": "已断开 @{bot} 的 webhook，保留了待处理更新。",
+  "source.hook": "此 Bot 正在向其他服务转发消息。请在源码根目录核实 Bot 身份。\nsudo python3 -I installer/self_host.py verify-bot\n仅在你有权管理 @{bot} 且确定要断开其 webhook 时继续。先停止原接收端。以下接管命令会请求保留待处理更新。\nsudo python3 -I installer/self_host.py takeover --confirm-bot {bot}",
+  "source.taken": "已断开 @{bot} 的 webhook，并已请求 Telegram 保留待处理更新。若首次安装尚未完成，请保留原选项重新执行 install 命令。若网关已安装，请重启并检查服务。\nsudo systemctl restart codex-tg.service\nsudo python3 -I installer/self_host.py check",
   "source.login": "请用 sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login --device-auth 以服务账户登录，然后重启 codex-tg.service。切勿复制 root 的登录凭据。",
   "source.ok": "网关 {version} 已通过 127.0.0.1:{port} 健康检查。请用所有者账号私聊发送 /status 和 /diagnose。提交任务前请核对凭据，模型请求可能产生费用。",
   "source.mode": "执行模式：{mode}。运行账户：codex-tg。工作区：{workspace}。",
@@ -126,7 +126,11 @@
   "source.busy": "请等当前任务、传输和维护操作完成后重试。仍可立即撤销全权。",
   "source.pending_work": "请保持工作区模式。完成或取消待处理的任务、上传批次和运行中的目标，再核对收件箱后开启全权。",
   "source.queue_failed": "服务账户无法核验本机队列。开启全权前请先核对数据库及其权限。",
-  "source.bot_conflict": "Bot ID 已变更。新 Bot 请单独安装。更换令牌时必须使用原 Bot 的新令牌。",
+  "source.custom_uploads": "检测到自定义上传目录。请保留当前安装并备份该目录，迁移前核对未提交的批次和既有附件路径。",
+  "source.bot_conflict": "新旧 Bot ID 不一致，或无法核实是否为同一 Bot。请管理员在主机上核对原环境文件的备份。轮换令牌时只能使用同一 Bot 的新令牌。切勿在日志或聊天中输入令牌或密钥。新 Bot 请单独安装。",
   "source.choose_credentials": "无法安全判断应保留哪些凭据。请明确指定服务商，或在主机上重新绑定。",
+  "source.api_status": "Codex 已配置为使用 API 密钥。提交任务前请核实服务商和计费账户。",
+  "source.auth_unconfigured": "Codex 尚未配置接入方式。请先在主机上配置凭据，再提交任务。",
+  "source.auth_unknown": "当前 Codex 认证方式未知。请先在主机上检查凭据存储，并用 /status 核实绑定后再提交任务。",
   "source.login_status": "请用 sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login status 检查登录状态。如未登录，请用 codex-tg 账户完成设备登录并重启 codex-tg.service。"
 }

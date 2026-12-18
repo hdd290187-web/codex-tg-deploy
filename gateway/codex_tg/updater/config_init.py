@@ -22,6 +22,7 @@ import tomlkit
 from .._config_merge import _equal, render_toml
 from .._config_normalize import claude_restrictions, codex_read_only, template_data
 from ..config_defaults import (
+    CLAUDE_BOOL_KEYS,
     CLAUDE_EFFORT_LEVELS,
     DEFAULT_CLAUDE_EFFORT,
     DEFAULT_CLAUDE_MODEL,
@@ -49,7 +50,9 @@ from ..credentials import (
 )
 from ..pre_instructions import PromptStore
 from ..storage import UnifiedStorage
+from .host import DEFAULT_PORT
 from .io_ops import atomic_write_bytes, sanitize_detail
+from .legacy_preferences import portable_claude, portable_codex, validated_host_limits
 from .messages import CommandParser, language
 from .migrate_helper import (
     parse_env_file,
@@ -314,6 +317,7 @@ def build_env_file_content(
     paths: UpdaterPaths,
     env: Mapping[str, str] | None = None,
     upload_retention_days: int = 7,
+    previous: Mapping[str, str] | None = None,
 ) -> str:
     """Build `/etc/codex-tg.env` contents with zero proxy variables."""
     prompt_text = str(claim.get("codex_pre_instructions") or "")
@@ -352,7 +356,13 @@ def build_env_file_content(
     claim_claude_effort = str(claim.get("claude_effort") or "").strip()
     effective_claude_effort = claim_claude_effort or str(claude_defaults["effort"])
 
-    health_port = str(claim.get("health_port") or "17654")
+    # Startup cleanup runs immediately. Only the host controls upload limits
+    # and retention. A claim can explicitly select a different listening port.
+    limits = validated_host_limits(previous or {})
+    limits.update(validated_host_limits({
+        "CODEX_TG_UPLOAD_RETENTION_DAYS": limits.get("CODEX_TG_UPLOAD_RETENTION_DAYS", upload_retention_days),
+        "CODEX_TG_HEALTH_PORT": claim.get("health_port", limits.get("CODEX_TG_HEALTH_PORT", DEFAULT_PORT)),
+    }))
 
     codex = _claim_endpoint(claim, "codex", preview=True) or {}
     claude = _claim_endpoint(claim, "claude", preview=True) or {}
@@ -377,8 +387,7 @@ def build_env_file_content(
         "CODEX_TG_DATABASE=" + _quote_env_value(paths.database_path),
         "CODEX_TG_UPLOAD_DIR=" + _quote_env_value(paths.uploads_dir),
         "CODEX_TG_LOG_DIR=" + _quote_env_value(paths.logs_dir),
-        f"CODEX_TG_UPLOAD_RETENTION_DAYS={upload_retention_days}",
-        f"CODEX_TG_HEALTH_PORT={health_port}",
+        *(f"{key}={value}" for key, value in limits.items()),
         "CODEX_TG_VERSION=" + _quote_env_value(claim["gateway_version"]),
     ]
     if _unconfigured(claim, "claude"):
@@ -429,31 +438,56 @@ def _template_updates(claim: Mapping[str, Any], state_root: Path) -> dict[Path, 
     return updates
 
 
+def _retain_codex_limits(rendered: str, previous: Mapping[str, Any], *, legacy: bool) -> str:
+    """Apply local restrictions after rendering, without changing the new template base."""
+    if not legacy and not codex_read_only(previous):
+        return rendered
+    doc = tomlkit.loads(rendered).unwrap()
+    if codex_read_only(previous):
+        doc["sandbox_mode"] = "read-only"
+    if legacy:
+        portable = portable_codex(previous)
+        for name, value in portable.get("agents", {}).items():
+            agents = doc.setdefault("agents", {})
+            agents[name] = False if name == "enabled" else min(value, agents.get(name, value))
+        if "features" in portable:
+            doc.setdefault("features", {}).update(portable["features"])
+        for name in ("model_reasoning_summary", "model_verbosity"):
+            if name in portable:
+                doc[name] = portable[name]
+    if validate_codex_config(doc):
+        raise ValueError("Invalid retained Codex configuration")
+    return render_toml(rendered, doc)
+
+
 def _render_configurations(
-    claim: Mapping[str, Any], paths: UpdaterPaths, endpoints: Mapping[str, dict[str, str] | None],
+    claim: Mapping[str, Any], paths: UpdaterPaths, endpoints: Mapping[str, dict[str, str] | None], *, legacy: bool,
 ) -> tuple[str, str]:
     """Validate both previous policies, including when a claim does not configure an engine."""
     codex_text = read_config_text(paths.codex_home / "config.toml")
     claude_text = read_config_text(paths.claude_settings_path)
     if (codex_text is None or endpoints["codex"] or _unconfigured(claim, "codex")
             or str(claim.get("codex_config_template") or "").strip()):
-        codex = render_and_merge_codex_config(claim)
-        if codex_read_only(parse_legacy_config("codex", codex_text)):
-            doc = tomlkit.loads(codex)
-            doc["sandbox_mode"] = "read-only"
-            codex = tomlkit.dumps(doc)
+        codex = _retain_codex_limits(
+            render_and_merge_codex_config(claim), parse_legacy_config("codex", codex_text), legacy=legacy,
+        )
     else:
-        codex, _ = upgrade_codex_config_text(codex_text, credentials_path=paths.credentials_path, old_env={})
+        codex, _ = upgrade_codex_config_text(codex_text, credentials_path=paths.credentials_path, old_env={}, legacy=legacy)
 
     if claude_text is None or endpoints["claude"] or str(claim.get("claude_config_template") or "").strip():
         previous = parse_legacy_config("claude", claude_text)
         settings = json.loads(render_and_merge_claude_settings(claim))
+        if legacy:
+            portable = portable_claude(previous)
+            for name in ("language", *CLAUDE_BOOL_KEYS):
+                if name in portable:
+                    settings[name] = portable[name]
         rules = settings["permissions"]
         for name, items in claude_restrictions(previous.get("permissions", {})).items():
             rules[name] = list(dict.fromkeys([*items, *rules.get(name, [])]))
         claude = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
     else:
-        claude, _ = upgrade_claude_settings_text(claude_text, old_env={})
+        claude, _ = upgrade_claude_settings_text(claude_text, old_env={}, legacy=legacy)
     return codex, claude
 
 
@@ -464,10 +498,14 @@ def initialize_configurations(
     target_env: Path | None = None,
     write_state: bool = True,
     env: Mapping[str, str] | None = None,
+    legacy: bool | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically write all Gateway/Codex/Claude configs and initial DB state."""
     previous = parse_env_file(paths.env_file) if paths.env_file.is_file() else {}
     validate_bot_identity(claim, previous, paths)
+    if legacy is None:
+        # Standalone callers may have only the retained env, not a deployment receipt.
+        legacy = re.fullmatch(r"[23]\.[0-9]+\.[0-9]+", previous.get("CODEX_TG_VERSION", "")) is not None
     paths.codex_home.mkdir(parents=True, exist_ok=True)
     paths.data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -503,11 +541,8 @@ def initialize_configurations(
     if (codex and claude and codex["api_key"] == claude["api_key"]
             and codex["base_url"] != claude["base_url"]):
         raise ValueError("Use a different key for each endpoint")
-    codex_rendered, claude_rendered = _render_configurations(claim, paths, endpoints)
-    # Startup cleanup runs immediately. Only the retained host may shorten its
-    # window, and an unreadable value must not silently become seven days.
-    retention = max(1, int(previous.get("CODEX_TG_UPLOAD_RETENTION_DAYS", "7")))
-    env_content = build_env_file_content(claim, paths=paths, env=env, upload_retention_days=retention)
+    codex_rendered, claude_rendered = _render_configurations(claim, paths, endpoints, legacy=legacy)
+    env_content = build_env_file_content(claim, paths=paths, env=env, previous=previous)
     template_updates = _template_updates(claim, paths.config_state_dir) if write_state else {}
 
     # 2. Atomically write validated configuration files.

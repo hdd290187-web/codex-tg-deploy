@@ -24,8 +24,10 @@ from .. import config_defaults as cd
 from .._config_normalize import claude_restrictions, codex_read_only, legacy_full_access
 from ..config_files import backup_original, backup_replaced_config
 from ..credentials import Credentials, atomic_json, unique_json_object, validate_url
+from .host import DEFAULT_PORT
 from .io_ops import atomic_write_bytes, sanitize_detail
-from .models import UpdaterPaths
+from .legacy_preferences import codex_sources, portable_claude, portable_codex, validated_host_limits
+from .models import UpdaterPaths, parse_semver
 
 _ENV_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BARE_ENV_VAL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_./:-]+$")
@@ -89,14 +91,7 @@ def read_config_text(path: Path, *, staged: bool = False) -> str | None:
 
 def _legacy_read_only(doc: Mapping[str, Any]) -> bool:
     """Honor explicit restrictions at both the top level and in a selected CLI profile."""
-    sources = [doc]
-    if "profile" in doc:
-        profile = doc["profile"]
-        profiles = doc.get("profiles")
-        if (not isinstance(profile, str) or not isinstance(profiles, Mapping)
-                or not isinstance(profiles.get(profile), Mapping)):
-            raise ValueError("Cannot determine the selected Codex profile")
-        sources.append(profiles[profile])
+    sources = codex_sources(doc)
     for source in sources:
         if "sandbox_mode" in source and source["sandbox_mode"] not in cd.CODEX_SANDBOX_MODES:
             raise ValueError("Unsupported legacy Codex sandbox mode")
@@ -144,23 +139,8 @@ def stage_legacy_restrictions(*, paths: UpdaterPaths, root_codex: Path) -> None:
     root_doc = parse_legacy_config("codex", read_config_text(root_codex, staged=True))
     local = parse_legacy_config("codex", read_config_text(codex, staged=True))
     settings = parse_legacy_config("claude", read_config_text(claude, staged=True))
-    read_only = codex_read_only(root_doc) or codex_read_only(local)
-    # Keep only gateway-owned preferences. The following initializer or upgrader
-    # will populate the remaining fields from the claim or the paired credentials.
-    sandbox = "read-only" if read_only else "workspace-write"
-    staged_codex = {"approval_policy": "never", "sandbox_mode": sandbox}
-    if cd.is_valid_model_name(local.get("model")):
-        staged_codex["model"] = local["model"]
-    for name in ("model_reasoning_effort", "plan_mode_reasoning_effort"):
-        if local.get(name) in cd.CODEX_REASONING_EFFORTS:
-            staged_codex[name] = local[name]
-    staged_claude: dict[str, Any] = {
-        "permissions": {"defaultMode": "dontAsk", **claude_restrictions(settings.get("permissions", {}))},
-    }
-    if cd.is_valid_model_name(settings.get("model")):
-        staged_claude["model"] = settings["model"]
-    if settings.get("effortLevel") in cd.CLAUDE_EFFORT_LEVELS:
-        staged_claude["effortLevel"] = settings["effortLevel"]
+    staged_codex = portable_codex(local, root_doc)
+    staged_claude = portable_claude(settings)
     atomic_write_bytes(codex, tomlkit.dumps(staged_codex).encode(), mode=0o600)
     atomic_json(claude, staged_claude)
 
@@ -193,6 +173,23 @@ def _unbound_flags(env: Mapping[str, str]) -> set[str]:
     }
 
 
+def _service_account_migration(old_env: Mapping[str, str], target_version: str) -> bool:
+    # The standalone helper also supports same-account upgrades. Older installs
+    # can lack a version, so require evidence before treating them as modern.
+    source = parse_semver(old_env.get("CODEX_TG_VERSION", ""))
+    target = parse_semver(target_version)
+    return target is not None and target[0] >= 4 and (source is None or source[0] < 4)
+
+
+def _nonportable_env_keys(old_env: Mapping[str, str]) -> set[str]:
+    # A model is scoped to its old endpoint. A URL alone is not a binding.
+    omitted = {"CODEX_TG_MODEL", "CLAUDE_CODE_MODEL"}
+    for flag, url, keys in _BINDINGS.values():
+        if old_env.get(flag) or not any(old_env.get(key, "").strip() for key in keys):
+            omitted.add(url)
+    return omitted
+
+
 def upgrade_env_content(
     old_env: Mapping[str, str],
     *,
@@ -206,16 +203,19 @@ def upgrade_env_content(
     if not (cleaned_version := target_version.strip()):
         raise ValueError("target_version must be non-empty")
 
+    omitted = _nonportable_env_keys(old_env) if _service_account_migration(old_env, cleaned_version) else set()
     stripped_keys: list[str] = []
     values: dict[str, str] = {}
     for key, val in old_env.items():
         if not _ENV_KEY_RE.fullmatch(key):
             continue
-        if key not in _PREFERRED_ENV_ORDER:
+        if key not in _PREFERRED_ENV_ORDER or key in omitted:
             if key not in stripped_keys:
                 stripped_keys.append(key)
         else:
             values[key] = str(val)
+
+    values.update(validated_host_limits(old_env))
 
     # Old credentials need an explicit binding even if an old environment selected
     # API-key auth. Only a nonsecret reconfiguration flag may enter the staging env.
@@ -360,18 +360,25 @@ def _extract_codex_agents_opts(old_doc: Mapping[str, Any], stripped: list[str]) 
     return opts
 
 
-def upgrade_codex_config_text(old_text: str | None, *, credentials_path: Path, old_env: Mapping[str, str]) -> tuple[str, dict[str, Any]]:
+def upgrade_codex_config_text(
+    old_text: str | None, *, credentials_path: Path, old_env: Mapping[str, str], legacy: bool = False,
+) -> tuple[str, dict[str, Any]]:
     """Upgrade legacy Codex ``config.toml`` using the current gateway defaults."""
     raw_old_doc = parse_legacy_config("codex", old_text)
-    old_doc, stripped = cd.normalize_config_with_report("codex", raw_old_doc)
+    old_doc, stripped = cd.normalize_config_with_report("codex", portable_codex(raw_old_doc) if legacy else raw_old_doc)
     old_provider = _extract_old_provider(old_doc)
     if isinstance(old_provider.get("base_url"), str) and is_loopback_url(old_provider["base_url"]):
         stripped.append("model_providers.base_url(loopback)")
     if old_provider.get("supports_websockets") is False:
         stripped.append("supports_websockets=false")
 
+    if legacy:
+        omitted = _nonportable_env_keys(old_env)
+        old_env = {key: value for key, value in old_env.items() if key not in omitted}
     base_url, base_url_source = _resolve_codex_base_url_with_source(old_doc or None, credentials_path, old_env)
-    model = _clean_model(old_doc.get("model"), _clean_model(old_env.get("CODEX_TG_MODEL"), cd.DEFAULT_CODEX_MODEL))
+    model = cd.DEFAULT_CODEX_MODEL if legacy else _clean_model(
+        old_doc.get("model"), _clean_model(old_env.get("CODEX_TG_MODEL"), cd.DEFAULT_CODEX_MODEL),
+    )
     effort = _clean_enum(old_doc.get("model_reasoning_effort"), cd.CODEX_REASONING_EFFORTS, _clean_enum(old_env.get("CODEX_TG_REASONING_EFFORT"), cd.CODEX_REASONING_EFFORTS, cd.DEFAULT_CODEX_EFFORT))
     plan_effort = _clean_enum(old_doc.get("plan_mode_reasoning_effort"), cd.CODEX_REASONING_EFFORTS, _clean_enum(old_env.get("CODEX_TG_PLAN_REASONING_EFFORT"), cd.CODEX_REASONING_EFFORTS, effort))
     ctx_window, auto_compact = _extract_context_limits(old_doc, stripped)
@@ -409,19 +416,21 @@ def upgrade_codex_config_text(old_text: str | None, *, credentials_path: Path, o
     rendered = tomlkit.dumps(doc)
     return (rendered if rendered.endswith("\n") else rendered + "\n"), {
         "model": model, "effort": effort, "plan_effort": plan_effort, "has_base_url": base_url is not None,
-        "requires_full_access_confirmation": legacy_full_access("codex", old_doc),
+        "requires_full_access_confirmation": legacy_full_access("codex", raw_old_doc),
         "base_url_source": base_url_source, "stripped": stripped, "preserved_agent_roles": [],
         "preserved_mcp_servers": [], "legacy_parse_error": False,
     }
 
 
 def upgrade_claude_settings_text(
-    old_text: str | None, *, old_env: Mapping[str, str]
+    old_text: str | None, *, old_env: Mapping[str, str], legacy: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Upgrade legacy Claude Code ``settings.json`` using the current gateway defaults."""
     raw_old_doc = parse_legacy_config("claude", old_text)
-    old_doc, stripped = cd.normalize_config_with_report("claude", raw_old_doc)
-    model = _clean_model(old_doc.get("model"), _clean_model(old_env.get("CLAUDE_CODE_MODEL"), cd.DEFAULT_CLAUDE_MODEL))
+    old_doc, stripped = cd.normalize_config_with_report("claude", portable_claude(raw_old_doc) if legacy else raw_old_doc)
+    model = cd.DEFAULT_CLAUDE_MODEL if legacy else _clean_model(
+        old_doc.get("model"), _clean_model(old_env.get("CLAUDE_CODE_MODEL"), cd.DEFAULT_CLAUDE_MODEL),
+    )
     effort = _clean_enum(
         old_doc.get("effortLevel"),
         cd.CLAUDE_EFFORT_LEVELS,
@@ -446,15 +455,16 @@ def upgrade_claude_settings_text(
     stripped.extend(name for name in ("mcpServers", "hooks", "env", "apiKeyHelper") if name in old_doc)
     document = cd.build_claude_settings(cd.ClaudeTemplateOptions(
         model=model, effort=effort, language=language, default_permission_mode="dontAsk",
-        auto_compact_enabled=True, auto_memory_enabled=True, file_checkpointing_enabled=True,
-        show_thinking_summaries=True, model_settings=cleaned_ms or None,
+        model_settings=cleaned_ms or None,
     ))
+    if legacy:
+        document.update({key: False for key in cd.CLAUDE_BOOL_KEYS if old_doc.get(key) is False})
     document["permissions"].update(claude_restrictions(old_doc.get("permissions", {})))
 
     if errors := cd.validate_claude_settings(document):
         raise ValueError("Claude 配置升级校验失败：" + "；".join(errors))
     return json.dumps(document, ensure_ascii=False, indent=2) + "\n", {
-        "requires_full_access_confirmation": legacy_full_access("claude", old_doc),
+        "requires_full_access_confirmation": legacy_full_access("claude", raw_old_doc),
         "model": model, "effort": effort, "language": language, "stripped": stripped,
         "preserved_mcp_servers": [], "legacy_parse_error": False,
     }
@@ -482,8 +492,11 @@ def migrate_configurations(
     old_codex = read_config_text(codex_cfg_path)
     old_claude = read_config_text(claude_cfg_path)
 
-    codex_text, codex_summary = upgrade_codex_config_text(old_codex, credentials_path=credentials_path, old_env=old_env)
-    claude_text, claude_summary = upgrade_claude_settings_text(old_claude, old_env=old_env)
+    legacy = _service_account_migration(old_env, target_version)
+    codex_text, codex_summary = upgrade_codex_config_text(
+        old_codex, credentials_path=credentials_path, old_env=old_env, legacy=legacy,
+    )
+    claude_text, claude_summary = upgrade_claude_settings_text(old_claude, old_env=old_env, legacy=legacy)
 
     # Only repair an obsolete adapter URL when both sources identify the same
     # credential. A different revision's key remains bound to its own URL.
@@ -538,7 +551,7 @@ def _read_non_sensitive_meta(env_file: Path) -> dict[str, str]:
         "release_base_url": env.get("CODEX_TG_RELEASE_BASE_URL", "").strip().rstrip("/"),
         "release_public_key": env.get("CODEX_TG_RELEASE_PUBLIC_KEY", "").strip() or "/etc/codex-tg-release.pub",
         "config_public_key": env.get("CODEX_TG_CONFIG_PUBLIC_KEY", "").strip() or "/etc/codex-tg-config.pub",
-        "health_port": env.get("CODEX_TG_HEALTH_PORT", "").strip() or "17654",
+        "health_port": validated_host_limits(env).get("CODEX_TG_HEALTH_PORT", str(DEFAULT_PORT)),
         "database": env.get("CODEX_TG_DATABASE", "").strip() or "/opt/codex-tg/data/gateway.db",
         "version": env.get("CODEX_TG_VERSION", "").strip(),
         "telegram_api_base": env.get("CODEX_TG_TELEGRAM_API_BASE", "").strip().rstrip("/"),

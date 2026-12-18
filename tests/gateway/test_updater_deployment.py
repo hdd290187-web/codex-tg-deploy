@@ -317,6 +317,10 @@ def test_check_after_restart_allows_slow_readiness_without_claiming_model_access
     deployment.write_env(paths.env_file, {"CODEX_TG_AUTH": "login", "CODEX_TG_ENABLE_CLAUDE": "0"})
     monkeypatch.setenv("CODEX_TG_LANGUAGE", locale)
     monkeypatch.setattr(deployment, "current_version", lambda _: "4.0.0")
+    credentials = Credentials(paths.credentials_path)
+    credentials.save("codex", "", "", "login")
+    charge_warning = "Model requests may cost money" if locale == "en" else "模型请求可能产生费用"
+    detail = "Login required"
     elapsed = 0.0
 
     def wait(seconds: float) -> None:
@@ -327,7 +331,7 @@ def test_check_after_restart_allows_slow_readiness_without_claiming_model_access
         if elapsed < 3:
             raise ConnectionRefusedError
         return json.dumps({"version": "4.0.0", "db": True, "gateway": "ok",
-                           "engines": {"codex": {"healthy": True, "detail": "Login required"}}})
+                           "engines": {"codex": {"healthy": True, "detail": detail}}})
 
     def health(version: str, **kw: Any) -> dict[str, Any]:
         return probe.wait_healthy(version, check_service_active=lambda: True, fetch_health=fetch, sleeper=wait, **kw)
@@ -339,10 +343,22 @@ def test_check_after_restart_allows_slow_readiness_without_claiming_model_access
     assert "4.0.0" in output and "/status" in output and "/diagnose" in output
     assert "login status" in output and "summary of the workspace" not in output and "概述工作区" not in output
     assert "CODEX_TG_SELFTEST_OK" not in output
-    deployment.write_env(paths.env_file, {"CODEX_TG_AUTH": "api_key", "CODEX_TG_ENABLE_CLAUDE": "0"})
+    assert charge_warning in output
+
+    detail = "Signed in"
+    deployment.perform(argparse.Namespace(action="check"), paths)
+    signed_in = capsys.readouterr().out
+    assert "login status" in signed_in and charge_warning in signed_in
+    assert "CODEX_TG_SELFTEST_OK" not in signed_in and detail not in signed_in
+
+    # A local rebind leaves the bootstrap environment in login mode.
+    credentials.save("codex", "https://provider.invalid/v1", SECRET)
+    detail = "Ready"
     deployment.perform(argparse.Namespace(action="check"), paths)
     api_output = capsys.readouterr().out
     assert "login status" not in api_output and "/status" in api_output
+    assert "API" in api_output and charge_warning in api_output
+    assert SECRET not in api_output and "provider.invalid" not in api_output
 
 
 def test_mode_fails_closed_on_enable_and_revocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

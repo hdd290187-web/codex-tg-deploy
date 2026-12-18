@@ -116,7 +116,7 @@
   "runtime.vault_checksum": "The saved output failed its integrity check. Delivery stopped.",
   "runtime.vault_path": "The saved output path is invalid.",
   "runtime.waiting": "⏳ Waiting for the model…",
-  "runtime.webhook_active": "This bot has an active webhook. Confirm the takeover in the deployment center or use a different bot.",
+  "runtime.webhook_active": "This bot has an active webhook. The Gateway stopped without removing it. For a standalone Gateway, verify the bot from the matching source directory.\nsudo python3 -I installer/self_host.py verify-bot\nOnly take over a bot you control. Stop the previous receiver first. Replace BOT_USERNAME with the exact verified username without @. This disconnects the webhook and requests that pending updates be kept.\nsudo python3 -I installer/self_host.py takeover --confirm-bot BOT_USERNAME\nAfter takeover, repeat the original install command with the same options if the first installation was incomplete. For an installed Gateway, restart and check the service.\nsudo systemctl restart codex-tg.service\nsudo python3 -I installer/self_host.py check\nIf you use the Deployment Center, you can review and confirm takeover there instead.",
   "runtime.wrong_topic": "This action belongs to another workspace. Return to the original chat or topic.",
   "runtime.zip_corrupt": "The archive is damaged and cannot be inspected safely.",
   "runtime.zip_expanded": "The expanded archive exceeds the size limit. Split the output.",

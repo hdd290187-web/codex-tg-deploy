@@ -397,6 +397,8 @@ api = os.getenv('CODEX_TG_TELEGRAM_API_BASE') or values.get('CODEX_TG_TELEGRAM_A
 allow = os.getenv('CODEX_TG_ALLOW_INSECURE_TEST_URLS') or values.get('CODEX_TG_ALLOW_INSECURE_TEST_URLS','0')
 if values.get('CODEX_TG_DATABASE','/opt/codex-tg/data/gateway.db') != '/opt/codex-tg/data/gateway.db':
     raise SystemExit('CUSTOM_DATABASE_REQUIRES_MANUAL_MIGRATION')
+if values.get('CODEX_TG_UPLOAD_DIR','/opt/codex-tg/data/uploads') != '/opt/codex-tg/data/uploads':
+    raise SystemExit('CUSTOM_UPLOAD_DIR_REQUIRES_MANUAL_MIGRATION: Check the upload directory and retained attachments before migrating. / 迁移前请核对自定义上传目录和现有附件。')
 print('RELEASE_BASE_URL='+shlex.quote(base.rstrip('/')))
 print('TELEGRAM_API_BASE='+shlex.quote(api.rstrip('/')))
 print('export CODEX_TG_ALLOW_INSECURE_TEST_URLS='+shlex.quote(allow))

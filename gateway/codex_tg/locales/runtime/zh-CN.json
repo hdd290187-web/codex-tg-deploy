@@ -116,7 +116,7 @@
   "runtime.vault_checksum": "成品副本校验失败，停止发送",
   "runtime.vault_path": "成品副本路径异常",
   "runtime.waiting": "⏳ 等待模型响应…",
-  "runtime.webhook_active": "此 Bot 已有 webhook。请在部署中心确认接管，或改用另一个 Bot。",
+  "runtime.webhook_active": "此 Bot 已有 webhook。网关已停止，原 webhook 保持不变。单机部署请在对应版本的源码根目录核实 Bot 身份。\nsudo python3 -I installer/self_host.py verify-bot\n仅在有权接管时继续。先停止原接收端，再将 BOT_USERNAME 替换为核实过的准确用户名，不带 @。接管会断开 webhook，并请求保留待处理更新。\nsudo python3 -I installer/self_host.py takeover --confirm-bot BOT_USERNAME\n接管成功后，若首次安装尚未完成，请按原选项重新执行 install 命令。若网关已安装，请重启并检查服务。\nsudo systemctl restart codex-tg.service\nsudo python3 -I installer/self_host.py check\n使用部署中心时，也可在部署中心核对并确认接管。",
   "runtime.wrong_topic": "此操作不属于当前工作区。请返回原会话或话题。",
   "runtime.zip_corrupt": "压缩包格式损坏，无法安全检查",
   "runtime.zip_expanded": "压缩包解压内容超过安全限制，请拆分成品",

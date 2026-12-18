@@ -7,13 +7,14 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..credentials import official_base_url, unique_json_object, validate_key, validate_url
+from ..credentials import Credentials, endpoint_ready, official_base_url, unique_json_object, validate_key, validate_url
 from . import host, io_ops, mode_guard, recovery, update_request
 from .config_init import initialize_configurations, validate_bot_identity
 from .crypto import load_ed25519_public_key, verify_sha256_and_size
@@ -201,6 +202,14 @@ def verify_legacy_config(snapshot: Path, home: Path) -> None:
         raise RuntimeError("LEGACY_CONFIG_CHANGED")
 
 
+def validate_data_paths(values: Mapping[str, str], paths: UpdaterPaths) -> None:
+    """Never reset an external data path or strand absolute attachment references."""
+    if values.get("CODEX_TG_DATABASE", str(paths.database_path)) != str(paths.database_path):
+        raise RuntimeError("CUSTOM_DATABASE_REQUIRES_MANUAL_MIGRATION")
+    if values.get("CODEX_TG_UPLOAD_DIR", str(paths.uploads_dir)) != str(paths.uploads_dir):
+        raise RuntimeError("CUSTOM_UPLOAD_DIR_REQUIRES_MANUAL_MIGRATION")
+
+
 def prepare_config(args: argparse.Namespace, paths: UpdaterPaths, snapshot: Path, stage: Path,
                    version: str, *, legacy: bool, claude: bool) -> dict[str, str]:
     recovery.validate_snapshot(paths, snapshot)
@@ -208,6 +217,7 @@ def prepare_config(args: argparse.Namespace, paths: UpdaterPaths, snapshot: Path
     # and credential choices. Only the candidate env is writable here.
     work = UpdaterPaths(root=stage, codex_home=stage / "home", env_file=snapshot / "environment")
     previous = parse_env_file(work.env_file) if work.env_file.is_file() else {}
+    validate_data_paths(previous, paths)
     recovery.copy_state(snapshot / "data", work.data_dir)
     work.data_dir.mkdir(mode=0o700, exist_ok=True)
     if sys.platform == "linux" and os.geteuid() == 0:
@@ -250,9 +260,9 @@ def prepare_config(args: argparse.Namespace, paths: UpdaterPaths, snapshot: Path
             if key:
                 claim[prefix + "base_url"] = validate_url(base or official_base_url("claude" if prefix else "codex"))
                 claim[prefix + "api_key"] = validate_key(key)
-        initialize_configurations(claim, paths=work, target_env=args.env_file)
+        initialize_configurations(claim, paths=work, target_env=args.env_file, legacy=legacy)
     elif legacy:
-        migrate_configurations(root=stage, codex_home=work.codex_home, env_file=paths.env_file,
+        migrate_configurations(root=stage, codex_home=work.codex_home, env_file=work.env_file,
                                env_output=args.env_file, target_version=version, config_public_key=paths.config_public_key,
                                release_base_url=args.release_base, release_public_key=paths.release_public_key,
                                extra_env={key: os.environ[key] for key in (
@@ -283,6 +293,42 @@ def run_selftest(release: Path, config: Mapping[str, str]) -> None:
     subprocess.run(cmd, env=env, cwd=host.HOME / "workspaces", timeout=240, check=True, **host.service_identity())
 
 
+def _codex_auth_hint(paths: UpdaterPaths) -> str:
+    """Use only the active vault revision. Host rebinding leaves the bootstrap env unchanged."""
+    unknown = "source.auth_unknown"
+    path = paths.credentials_path
+    try:
+        # The service can replace this file while the administrator runs check.
+        # Bound the read and validate the open descriptor, as in io_ops.sanitize_detail.
+        if path.parent.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+            return unknown
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            limit = 8 * 1024 * 1024
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+                return unknown
+            if not (info.st_mode & stat.S_IRUSR):
+                return unknown
+            if paths.root == host.ROOT and info.st_uid != host.service_identity()["user"]:
+                return unknown
+            raw = handle.read(limit + 1)
+            if len(raw) != info.st_size:
+                return unknown
+        vault = Credentials._decode(raw)
+        ref = vault["active"].get("codex")
+        entry = vault["versions"].get(ref) if ref else None
+        if not entry or entry.get("engine") != "codex":
+            return unknown
+        if entry.get("auth") == "unconfigured" and not entry.get("base_url") and not entry.get("api_key"):
+            return "source.auth_unconfigured"
+        if not endpoint_ready(entry):
+            return unknown
+        return "source.login_status" if entry.get("auth") == "login" else "source.api_status"
+    except (OSError, ValueError, TypeError, RecursionError):
+        return unknown
+
+
 def check(paths: UpdaterPaths, *, version: str | None = None, attempts: int = 45) -> None:
     values = parse_env_file(paths.env_file)
     port = int(values.get("CODEX_TG_HEALTH_PORT", host.DEFAULT_PORT))
@@ -298,8 +344,7 @@ def check(paths: UpdaterPaths, *, version: str | None = None, attempts: int = 45
         ):
             print(text("source.request_unavailable"), file=sys.stderr)
     print(text("source.ok", version=expected, port=port))
-    if values.get("CODEX_TG_AUTH") == "login":
-        print(text("source.login_status"))
+    print(text(_codex_auth_hint(paths)))
     print(text("source.mode", mode=values.get("CODEX_TG_EXECUTION_MODE", "workspace"), workspace=host.HOME / "workspaces"))
 
 
@@ -658,8 +703,7 @@ def perform(args: argparse.Namespace, paths: UpdaterPaths) -> None:
     old_settings: dict[str, str] = {}
     if paths.env_file.is_file():
         old_settings = parse_env_file(paths.env_file)
-        if old_settings.get("CODEX_TG_DATABASE", str(paths.database_path)) != str(paths.database_path):
-            raise RuntimeError("CUSTOM_DATABASE_REQUIRES_MANUAL_MIGRATION")
+        validate_data_paths(old_settings, paths)
     if args.action == "rollback":
         target = rollback_target(args, paths, receipt, interrupted=False)
     elif args.action == "resume":
@@ -743,6 +787,10 @@ def perform(args: argparse.Namespace, paths: UpdaterPaths) -> None:
             activate(args, paths, snapshot, release, version, legacy=legacy)
         complete_transaction(paths, empty=False)
     except BaseException:
+        # Removing the marker admits new inbox writes. A later directory fsync
+        # error must be reported without rolling back an already live database.
+        if not pending.exists():
+            raise
         try:
             recover(paths, snapshot)
             complete_transaction(paths, empty=previous == "none")
@@ -797,6 +845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "PENDING_GATEWAY_WORK": "source.pending_work",
             "QUEUE_CHECK_FAILED": "source.queue_failed",
             "BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION": "source.bot_conflict",
+            "CUSTOM_UPLOAD_DIR_REQUIRES_MANUAL_MIGRATION": "source.custom_uploads",
             "CREDENTIAL_CHOICE_REQUIRED": "source.choose_credentials",
         }.get(reason)
         if guidance:

@@ -17,8 +17,8 @@
   "source.pending": "This Bot has pending updates or an unknown queue state. Use a fresh Bot or omit owner_id and complete private binding. Messages through the binding command will not run.",
   "source.owner": "Send {command} to @{bot} in a private chat within 120 seconds. Never forward it.",
   "source.bot": "Verified @{bot}. Existing webhook: {webhook}. No changes made.",
-  "source.hook": "This Bot already forwards messages to another service. To disconnect it and keep pending updates, run takeover --confirm-bot {bot} locally, then rerun install.",
-  "source.taken": "Webhook disconnected for @{bot}. Pending updates were retained.",
+  "source.hook": "This bot already forwards messages to another service. Verify its identity from the source directory.\nsudo python3 -I installer/self_host.py verify-bot\nOnly proceed if you control @{bot} and intend to disconnect its webhook. Stop the old receiver first. The following command requests that pending updates be kept.\nsudo python3 -I installer/self_host.py takeover --confirm-bot {bot}",
+  "source.taken": "Webhook disconnected for @{bot}. Telegram was asked to keep pending updates. For a first installation, repeat your original install command with the same options. For an installed Gateway, restart it and check its health.\nsudo systemctl restart codex-tg.service\nsudo python3 -I installer/self_host.py check",
   "source.login": "Log in as the service account with sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login --device-auth and restart codex-tg.service. Never copy root's login.",
   "source.ok": "Gateway {version} is healthy on 127.0.0.1:{port}. Send /status and /diagnose in the owner’s private chat. Verify credentials before submitting a task. Model requests may cost money.",
   "source.mode": "Execution mode: {mode}. User: codex-tg. Workspace: {workspace}.",
@@ -126,7 +126,11 @@
   "source.busy": "Wait for active tasks, transfers and maintenance to finish, then retry. Revoking full access is always allowed.",
   "source.pending_work": "Keep workspace mode. Finish or cancel outstanding tasks, uploads and active goals, then check the inbox before granting full access.",
   "source.queue_failed": "The service user could not verify the local queue. Check the database and its permissions before granting full access.",
-  "source.bot_conflict": "The Bot ID changed. Use a separate installation for a new Bot. A rotated token must belong to the same Bot.",
+  "source.custom_uploads": "This installation uses a custom upload directory. Keep the existing installation and back up the directory. Review pending batches and saved attachment paths before migrating.",
+  "source.bot_conflict": "The previous and new Bot IDs differ or cannot be verified. Ask the administrator to check the backup of the previous environment file on the host. A rotated token must belong to the same Bot. Never put tokens or keys in logs or chat. Use a separate installation for a new Bot.",
   "source.choose_credentials": "Cannot safely infer which credentials to keep. Choose the provider explicitly or rebind it locally.",
+  "source.api_status": "Codex is configured to use an API key. Verify the provider and billing account before submitting a task.",
+  "source.auth_unconfigured": "Codex access is not configured. Set up credentials on the host before submitting a task.",
+  "source.auth_unknown": "The active Codex authentication method is unknown. Check the credential store on the host and confirm the binding in /status before submitting a task.",
   "source.login_status": "Check CLI sign-in with sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login status. If signed out, complete device sign-in as codex-tg and restart codex-tg.service."
 }

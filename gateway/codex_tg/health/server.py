@@ -36,6 +36,7 @@ class HealthServer:
         self._active_tasks_provider = active_tasks_provider
         self.sanitizer = sanitizer if sanitizer is not None else Sanitizer()
         self._server: asyncio.Server | None = None
+        self.activation_pending = False
 
     @property
     def bound_port(self) -> int:
@@ -104,6 +105,7 @@ class HealthServer:
 
         return {
             "gateway": gateway_status,
+            "activation_pending": self.activation_pending,
             "db": db_ok,
             "engines": engines_payload,
             "active_tasks": active_tasks,

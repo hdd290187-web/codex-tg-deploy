@@ -45,6 +45,7 @@ from .crypto import (
     verify_sha256_and_size,
 )
 from .io_ops import (
+    _fsync_dir,
     acquire_activity,
     acquire_updater_lock,
     atomic_copy,
@@ -345,6 +346,8 @@ class UpdaterService:
             atomic_write_bytes(paths.root / "installation.json", json.dumps(receipt).encode())
             pending.unlink()
         except BaseException as exc:
+            if not pending.exists():
+                raise
             try:
                 if was_active:
                     self._systemctl_checked("stop", host.SERVICE)
@@ -356,11 +359,15 @@ class UpdaterService:
                     sync_request_socket(paths, enabled=None)
                 self._resume_service(was_active, old_version)
                 pending.unlink(missing_ok=True)
+                _fsync_dir(paths.root)
             except BaseException as rollback_exc:
                 if not was_active:
                     raise RuntimeError(text("source.recover_failed", self.locale, path=snapshot)) from rollback_exc
                 raise RuntimeError(self._t("rollback_error", engine="Gateway", reason=exc, error=rollback_exc)) from exc
             raise RuntimeError(self._t("gateway_rollback", reason=exc, old=old_version)) from exc
+        # Workers may already have confirmed new updates once pending.json
+        # vanishes. Report durability failures outside the rollback boundary.
+        _fsync_dir(paths.root)
 
     def _keep_newer(self, mode: str, exc: DowngradeRefused, notify: bool) -> UpdateOutcome:
         detail = str(exc)

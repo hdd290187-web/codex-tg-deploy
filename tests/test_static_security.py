@@ -161,7 +161,7 @@ def test_installer_preserves_codex_pre_instructions_file() -> None:
     manager = (ROOT / "gateway/codex_tg/updater/deployment.py").read_text("utf-8")
     assert "codex-pre-instructions.txt" in manager
     assert "from .config_init import initialize_configurations" in manager
-    assert "initialize_configurations(claim, paths=work, target_env=args.env_file)" in manager
+    assert "initialize_configurations(claim, paths=work, target_env=args.env_file, legacy=legacy)" in manager
     assert "CODEX_TG_CODEX_PROMPT_ENABLED" in config_init
     assert "codex_pre_instructions" in config_init
     # Staged env file must live under private 0700 TMP_DIR, never written to /etc/codex-tg.env.new.

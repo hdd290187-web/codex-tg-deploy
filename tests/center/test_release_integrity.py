@@ -141,6 +141,46 @@ def test_invalid_or_sensitive_content_is_blocked_without_echo(checkout: Path, na
     assert payload.decode() not in str(error.value) and not (checkout / "out").exists()
 
 
+@pytest.mark.parametrize(
+    ("english", "chinese"),
+    [
+        ("{name}", "{name} {name}"),
+        ("{n:.1f} {n:.2f} {n:.2f}", "{n:.1f} {n:.1f} {n:.2f}"),
+        ("{name!s} {name!r} {name!s}", "{name!s} {name!r} {name!r}"),
+        ("{}", "{}"),
+        ("{0}", "{0}"),
+        ("{user.name}", "{user.name}"),
+        ("{name!q}", "{name!q}"),
+    ],
+)
+def test_catalog_fields_checked_before_signing_and_during_runtime_verification(
+    checkout: Path, key_material: KeyMaterial, english: str, chinese: str,
+) -> None:
+    files = gateway_archive.gateway_files(checkout, "4.0.0")
+    for locale, message in (("en", english), ("zh-CN", chinese)):
+        name = f"codex_tg/locales/runtime/{locale}.json"
+        catalog = json.loads(files[name])
+        catalog["runtime.example"] = message
+        files[name] = json.dumps(catalog, ensure_ascii=False).encode()
+        (checkout / "gateway" / name).write_bytes(files[name])
+    with pytest.raises(ToolError) as error:
+        release.publish("4.0.0", project_root=checkout, keys_dir=key_material.release_private.parent)
+    assert error.value.key == "file.invalid" and not (checkout / "releases").exists()
+    template = gateway_archive.public_key(key_material.config_public)
+    files.update({"VERSION": b"4.0.0\n", "config-template-public.pem": gateway_archive.pem(template)})
+    archive = gateway_archive.pack(files, release.MAX_ARCHIVE_BYTES)
+    with pytest.raises(ToolError) as error:
+        gateway_archive.verify_runtime(archive, "4.0.0", template)
+    assert error.value.key == "file.invalid"
+
+
+def test_catalog_fields_allow_reordering_repetition_and_escaped_braces() -> None:
+    gateway_archive.validate_locales({
+        "locales/en.json": b'{"label":"{{example}} {n:,.2f} {name!s} {n:,.2f}"}',
+        "locales/zh-CN.json": b'{"label":"{name!s} {n:,.2f} {n:,.2f} {{example}}"}',
+    })
+
+
 @pytest.mark.parametrize("prefix", [b"/bot", b"/BOT"], ids=["bot-url", "uppercase-bot-url"])
 def test_telegram_url_is_rejected_without_echo(checkout: Path, prefix: bytes) -> None:
     token = b"0" * 9 + b":" + b"x" * 35

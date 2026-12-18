@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -553,6 +554,7 @@ def test_managed_wrapper_runs_version_as_service_in_private_home(
     monkeypatch.setattr(_workflow_helpers.os, "chown", lambda *args: ownership.append(args), raising=False)
     run = subprocess.run
     homes: list[Path] = []
+    observed: list[tuple[int, str, str]] = []
 
     def run_fixture(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         assert command == [str(wrapper), "--version"]
@@ -567,15 +569,26 @@ def test_managed_wrapper_runs_version_as_service_in_private_home(
         # Check the POSIX launch arguments, then run only the portable fixture on this host.
         for key, value in host.service_identity().items():
             assert kwargs.pop(key) == value
-        return run([sys.executable, "-IB", *command], **kwargs)
+        # CPython 3.10 on Windows needs SYSTEMROOT even for an isolated script.
+        if os.name == "nt":
+            kwargs["env"] = {**env, "SYSTEMROOT": os.environ["SYSTEMROOT"]}
+        try:
+            result = run([sys.executable, "-IB", *command], **kwargs)
+        except subprocess.CalledProcessError as exc:
+            observed.append((exc.returncode, exc.stdout, exc.stderr))
+            raise
+        observed.append((result.returncode, result.stdout, result.stderr))
+        return result
 
     monkeypatch.setattr(subprocess, "run", run_fixture)
     env = dict.fromkeys(("HOME", "CODEX_HOME", "PATH", "OPENAI_API_KEY", "TELEGRAM_BOT_TOKEN", "PYTHONPATH"), "unmanaged")
     if code == 0 and output in {"0.173.0", "codex-cli 0.173.0"}:
         _workflow_helpers.default_verify_cli_wrapper(wrapper, env, tmp_path / "credentials.json")
     else:
-        with pytest.raises(RuntimeError, match="^CODEX_CLI_VERSION_"):
+        error = "CODEX_CLI_VERSION_UNKNOWN" if code else "CODEX_CLI_VERSION_MISMATCH"
+        with pytest.raises(RuntimeError, match=f"^{error}$"):
             _workflow_helpers.default_verify_cli_wrapper(wrapper, env, tmp_path / "credentials.json")
+    assert observed == [(code, output + "\n", "")]
     assert len(homes) == 1 and not homes[0].exists()
 
 

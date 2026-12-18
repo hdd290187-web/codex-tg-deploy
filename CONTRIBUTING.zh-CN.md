@@ -14,7 +14,7 @@
 
 ## 先跑一组小测试
 
-使用干净的检出和可丢弃的隔离环境，不带入个人 CLI 登录状态、服务商密钥或服务配置。从仓库根目录执行。下方 Bash 示例使用 Python 3.12。Windows 下可用 `py -3.12 -m venv .venv` 建环境，再用 `.venv\Scripts\python.exe` 运行 Python 步骤。Linux 专用检查请在隔离的 Linux 环境中执行。
+使用干净的检出和可丢弃的隔离环境，不带入个人 CLI 登录状态、服务商密钥或服务配置。从仓库根目录执行。先确认 `git --version` 可用，首测会在临时仓库中应用示例补丁。下方 Bash 示例使用 Python 3.12。Windows 下可用 `py -3.12 -m venv .venv` 建环境，再用 `.venv\Scripts\python.exe` 运行 Python 步骤。Linux 专用检查请在隔离的 Linux 环境中执行。
 
 ```bash
 python3.12 -m venv .venv
@@ -36,7 +36,8 @@ python3.12 -m venv .venv
 
 ```bash
 .venv/bin/python -m pytest tests/test_command_reference.py tests/gateway/test_commands_callbacks.py \
-  tests/gateway/test_telegram_workspaces.py tests/gateway/test_telegram_i18n.py \
+  tests/gateway/test_telegram_command_safety.py tests/gateway/test_telegram_workspaces.py \
+  tests/gateway/test_telegram_i18n.py \
   tests/gateway/test_commander_flow.py tests/gateway/test_router_callbacks_and_ops.py
 ```
 
@@ -64,7 +65,7 @@ python3.12 -m venv .venv
 
 ### 静态检查与仓库检查
 
-使用 Python 3.12、Bash 和 ShellCheck。mypy 在 Linux 上做静态检查，目标分别是 Linux 3.12、Linux 3.10 和 Windows 3.12。
+使用 Python 3.12、Bash 和 ShellCheck。mypy 在 Linux 上执行四组静态检查，分别以 Linux 和 Windows 的 Python 3.10、3.12 为目标。如在 Windows 上实际运行测试，请单独记录结果。
 
 ```bash
 .venv/bin/ruff check .
@@ -102,6 +103,17 @@ site_pkgs=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("pur
 .venv/bin/python -m pytest --ignore=tests/e2e_web --cov --cov-report=term-missing --cov-fail-under=80
 ```
 
+两套 Python 的覆盖率测试通过后，CI 还会分别执行一次[离线 CLI 验证](docs/offline-flow.zh-CN.md)。此步骤启动锁定版本的真实 CLI，Telegram 和模型响应都来自回环夹具。请在可丢弃的 Linux 测试环境中以普通用户运行，需有 Git、`ip`、`unshare`、`runuser` 和非交互式 `sudo` 权限。下面的命令只在新网络命名空间中启用回环接口，随后切回原用户执行测试。
+
+```bash
+sudo -n unshare --net -- /bin/bash -ec '
+  ip link set dev lo up
+  exec /usr/sbin/runuser -u "$1" -- "$2" -IB tests/offline_flow/run.py
+' bash "$(id -un)" "$PWD/.venv/bin/python"
+```
+
+退出码为 0 且打印 `PASS OFFLINE_FLOW` 才算通过。缺少权限或无法隔离网络时，单独记录为受阻，保留隔离限制。普通 pytest 结果不能替代这一步。
+
 浏览器作业在 Python 3.12 环境中额外安装 Playwright、Chromium 和系统依赖。`--with-deps` 可能安装系统软件包，请使用可丢弃的 Linux 环境。检查浏览器用例是否确实执行。
 
 ```bash
@@ -129,6 +141,8 @@ CI 按发行版拆分这 **24 个组合**。A 验证全新安装，B 验证遗�
 ## 在本地演练网关发布
 
 发布准备由维护者单独进行。核对 `VERSION`、`pyproject.toml`、两个包的 `__version__`、安装器的版本假设和变更日志。候选版仍放在 **Unreleased** 下。运行时文件变化时，同步维护[网关](release-tools/gateway-files.txt)和[部署中心](release-tools/center-files.txt)文件清单。检查解包后能否载入两套语言资源。遇到缺失、多余或含敏感信息的文件，先查明原因。
+
+在[变更日志](CHANGELOG.md)当前版本标题下方维护 `gateway-notes` 注释。按 `[en]` 和 `[zh-CN]` 的顺序各写一行纯文本，标签后留一个空格。两行连同标签和换行合计不超过 800 个字符。说明升级前的备份和回退要求，完整变更记录留在注释外。用 `tests/center/test_release_tools.py` 和 `tests/center/test_release_integrity.py` 验证签名清单、双语预览及旧版单语说明。
 
 完成以上质量检查后，在装好浏览器依赖的干净、可丢弃的检出中演练。下面的 Bash 示例把两对临时 Ed25519 测试密钥、输出和版本文件都放在仓库外。任何一步失败就停止。禁止使用真实密钥、上传演练产物或让客户端信任测试密钥。
 

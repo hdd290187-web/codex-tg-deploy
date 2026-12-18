@@ -42,9 +42,10 @@ The [Gateway](gateway/requirements.lock), [Deployment Center](requirements-cente
 
 | License / 许可 | Packages / 包名 |
 | --- | --- |
-| MIT | `annotated-types`, `anyio`, `argon2-cffi`, `exceptiongroup`, `fastapi`, `h11`, `mypy`, `pydantic`, `pydantic-core`, `pytest`, `pytest-cov`, `ruff`, `tomli`, `tomlkit`, `typing-inspection` |
+| MIT | `annotated-types`, `anyio`, `argon2-cffi`, `fastapi`, `h11`, `mypy`, `pydantic`, `pydantic-core`, `pytest`, `pytest-cov`, `ruff`, `tomli`, `tomlkit`, `typing-inspection` |
+| MIT and PSF License v2 for the included CPython code / 所含 CPython 代码另有 PSF v2 声明 | `exceptiongroup` |
 | MIT-0 | `cffi` |
-| BSD-3-Clause | `httpcore`, `httpx`, `idna`, `Jinja2`, `pycparser`, `uvicorn` |
+| BSD-3-Clause | `httpcore`, `httpx`, `httpx2`, `idna`, `Jinja2`, `pycparser`, `uvicorn` |
 | Apache-2.0 | `openai-codex`, `openai-codex-cli-bin`, `opentelemetry-api`, `pytest-asyncio`, `python-multipart` |
 | Apache-2.0 OR BSD-3-Clause | `cryptography` |
 | Apache-2.0 OR BSD-2-Clause | `packaging` |

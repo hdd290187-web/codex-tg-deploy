@@ -9,6 +9,7 @@ import re
 import stat
 import string
 import tarfile
+from collections import Counter
 from pathlib import Path, PurePosixPath
 
 from cryptography.hazmat.primitives import serialization
@@ -79,14 +80,23 @@ def _walk(root: Path, folder: Path, files: dict[str, bytes]) -> None:
             files[name] = source_bytes(child)
 
 
-def _fields(pairs: list[tuple[str, object]]) -> dict[str, set[tuple[str, str | None, str | None]]]:
-    result: dict[str, set[tuple[str, str | None, str | None]]] = {}
+Fields = Counter[tuple[str, str, str | None]]
+
+
+def _fields(pairs: list[tuple[str, object]]) -> dict[str, Fields]:
+    # Mirror the offline project check without depending on development scripts in a staged Center.
+    result: dict[str, Fields] = {}
     for key, value in pairs:
         if key in result or not key.strip() or not isinstance(value, str) or not value.strip():
             raise ValueError
-        result[key] = {
-            (field, spec, conv) for _, field, spec, conv in string.Formatter().parse(value) if field is not None
-        }
+        fields: Fields = Counter()
+        for _, field, spec, conversion in string.Formatter().parse(value):
+            if field is None:
+                continue
+            if not field.isidentifier() or conversion not in (None, "s", "r", "a"):
+                raise ValueError
+            fields[field, spec or "", conversion] += 1
+        result[key] = fields
     return result
 
 

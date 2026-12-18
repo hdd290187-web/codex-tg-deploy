@@ -94,7 +94,11 @@ chmod 755 "$WORK_DIR"
 mkdir -p "$WORK_DIR/matrix" "$WORK_DIR/pip-cache" "$WORK_DIR/logs"
 
 prepare_host_python() {
-    if python3 -c 'import cryptography, httpx, tomlkit' >/dev/null 2>&1; then
+    if python3 -c 'import cryptography, httpx, sys, tomlkit
+if sys.version_info < (3, 11):
+    import tomli
+else:
+    import tomllib' >/dev/null 2>&1; then
         printf 'python3'
         return 0
     fi

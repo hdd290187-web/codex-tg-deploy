@@ -14,7 +14,7 @@ English and Chinese are both welcome. A small, reproducible bug report, a tested
 
 ## Run a first check
 
-Use a clean checkout and a disposable environment without personal CLI logins, provider keys or service configuration. Work from the repository root. These Bash examples use Python 3.12. On Windows use `py -3.12 -m venv .venv` and `.venv\Scripts\python.exe` for the Python steps. Run the Linux checks in an isolated Linux environment.
+Use a clean checkout and a disposable environment without personal CLI logins, provider keys or service configuration. Work from the repository root. Check `git --version` first. The first test suite applies a sample patch in a temporary repository. These Bash examples use Python 3.12. On Windows use `py -3.12 -m venv .venv` and `.venv\Scripts\python.exe` for the Python steps. Run the Linux checks in an isolated Linux environment.
 
 ```bash
 python3.12 -m venv .venv
@@ -36,7 +36,8 @@ Check [the registry](gateway/codex_tg/router/context.py), [routing](gateway/code
 
 ```bash
 .venv/bin/python -m pytest tests/test_command_reference.py tests/gateway/test_commands_callbacks.py \
-  tests/gateway/test_telegram_workspaces.py tests/gateway/test_telegram_i18n.py \
+  tests/gateway/test_telegram_command_safety.py tests/gateway/test_telegram_workspaces.py \
+  tests/gateway/test_telegram_i18n.py \
   tests/gateway/test_commander_flow.py tests/gateway/test_router_callbacks_and_ops.py
 ```
 
@@ -64,7 +65,7 @@ Update only relevant pins in [Gateway](gateway/requirements.lock), [center](requ
 
 ### Static checks and repository checks
 
-Use Python 3.12, Bash and ShellCheck. The mypy targets are Linux 3.12, Linux 3.10 and Windows 3.12. These are static checks run on Linux.
+Use Python 3.12, Bash and ShellCheck. Run all four static mypy checks on Linux, targeting Python 3.10 and 3.12 on both Linux and Windows. Report any Windows runtime tests separately.
 
 ```bash
 .venv/bin/ruff check .
@@ -102,6 +103,17 @@ Repeat setup and `pip check` with Python **3.10 and 3.12** in separate clean che
 .venv/bin/python -m pytest --ignore=tests/e2e_web --cov --cov-report=term-missing --cov-fail-under=80
 ```
 
+After the coverage gate, CI also runs one [offline CLI check](docs/offline-flow.md) on each Python version. It starts the real pinned CLI with loopback fixtures for Telegram and model responses. Run as an ordinary user on a disposable Linux runner with Git, `ip`, `unshare`, `runuser` and non-interactive `sudo`. This command brings up only loopback in a new network namespace and returns to the original user before running the test.
+
+```bash
+sudo -n unshare --net -- /bin/bash -ec '
+  ip link set dev lo up
+  exec /usr/sbin/runuser -u "$1" -- "$2" -IB tests/offline_flow/run.py
+' bash "$(id -un)" "$PWD/.venv/bin/python"
+```
+
+Require exit code 0 and `PASS OFFLINE_FLOW`. If privileges or network isolation are unavailable, report this step separately as blocked. Keep isolation enabled even when pytest passes.
+
 For browser tests, CI adds Playwright on Python 3.12 and installs Chromium with OS dependencies. Use a disposable Linux runner because `--with-deps` can install system packages. Check that the browser cases actually ran.
 
 ```bash
@@ -129,6 +141,8 @@ CI splits those **24 cases** by distribution. A covers fresh installation, B leg
 ## Rehearse a Gateway release locally
 
 Release preparation is a separate maintainer task. Reconcile `VERSION`, `pyproject.toml`, both package `__version__` values, installer assumptions and the changelog. Keep the candidate under **Unreleased**. Update [Gateway](release-tools/gateway-files.txt) and [center](release-tools/center-files.txt) file lists when runtime files change. Check that extracted artifacts load both catalogs. A missing, unexpected or sensitive file warrants investigation.
+
+Maintain the `gateway-notes` comment immediately below the current release heading in the [changelog](CHANGELOG.md). Write one plain-text line per language, starting with `[en]` then `[zh-CN]`, each followed by a space. Keep both lines together within 800 characters, including labels and the newline. Cover backup and rollback requirements and keep the full changelog outside the comment. Run `tests/center/test_release_tools.py` and `tests/center/test_release_integrity.py` to verify signed manifests, both previews and older single-language notes.
 
 After the full checks above, use a clean disposable checkout with browser dependencies installed. This Bash example keeps two disposable Ed25519 key pairs, output and version metadata outside the checkout. Stop on error. Never use live keys, upload rehearsal artifacts or make clients trust these keys.
 

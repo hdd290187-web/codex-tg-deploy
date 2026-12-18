@@ -9,6 +9,7 @@ import os
 import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import bootstrap_center
 import bootstrap_keys
@@ -22,6 +23,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 
 from codex_deploy.db import Database
 from codex_deploy.services.component_sync import ComponentSyncEngine
+from codex_tg.i18n import locale_scope, t
+from codex_tg.router import update_panel
+from codex_tg.ui.formatters import Sanitizer
 from codex_tg.updater.crypto import parse_gateway_manifest
 
 from .conftest import (
@@ -143,6 +147,9 @@ def test_release_tool_builds_lightweight_signed_gateway_archive_under_500kb(
         assert parsed.version == version
         assert 0 < len(parsed.notes) <= 800 and "## [" not in parsed.notes
         assert parsed.notes == manifest["notes"]
+        english, chinese = parsed.notes.splitlines()
+        assert english.startswith("[en] ") and "backup" in english and "rollback" in english
+        assert chinese.startswith("[zh-CN] ") and "备份" in chinese and "回退" in chinese
 
     # Re-publishing the same version fails safely.
     with pytest.raises(RuntimeError, match="already exists"):
@@ -152,6 +159,86 @@ def test_release_tool_builds_lightweight_signed_gateway_archive_under_500kb(
             release_dir=releases_dir,
             keys_dir=keys_dir,
         )
+
+
+async def test_signed_update_preview_selects_language_and_keeps_legacy_notes(
+    tmp_path: Path, key_material: KeyMaterial, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = tmp_path / "releases"
+    version = (ROOT / "VERSION").read_text("ascii").strip()
+    manifest = release_tool.publish(
+        version, project_root=ROOT, keys_dir=key_material.release_private.parent, release_dir=directory,
+    )
+    files = {name: (directory / name).read_bytes() for name in ("latest.json", "latest.json.sig")}
+
+    def download(url: str, path: Path, **kwargs: object) -> int:
+        name = url.rsplit("/", 1)[-1]
+        if name == "components.json":
+            raise FileNotFoundError(name)
+        return path.write_bytes(files[name])
+
+    async def health() -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr(update_panel, "download_file", download)
+    context = SimpleNamespace(
+        config=SimpleNamespace(
+            version="3.1.0", release_base_url="https://example.invalid/releases",
+            release_public_key_path=key_material.release_public,
+        ),
+        registry=SimpleNamespace(health_check_all=health),
+        sanitizer=Sanitizer(include_env_secrets=False),
+    )
+    for locale in ("en", "zh-CN"):
+        with locale_scope(locale):
+            panel = await update_panel.update_preview(context)
+            assert t("update.notes") in panel and version in panel and len(panel) <= 800
+            assert "[en]" not in panel and "[zh-CN]" not in panel
+            if locale == "en":
+                assert "backup" in panel and "rollback" in panel and "回退" not in panel
+            else:
+                assert "备份" in panel and "回退" in panel and "rollback" not in panel
+
+    # Exercise the same verification path with an older single-string manifest.
+    private, _ = release_tool.load_signing_keys(key_material.release_private.parent)
+    for old in ("Earlier release notes.", "旧版更新记录。", "[en] a single historic line", "", None):
+        historic = {**manifest, "version": "3.2.0", "archive": "codex-tg-3.2.0.tar.gz", "notes": old}
+        if old is None:
+            del historic["notes"]
+        raw = json.dumps(historic).encode()
+        files.update({"latest.json": raw, "latest.json.sig": private.sign(raw)})
+        for locale in ("en", "zh-CN"):
+            with locale_scope(locale):
+                panel = await update_panel.update_preview(context)
+                assert "3.2.0" in panel and (t("update.notes") in panel) == bool(old)
+                if old:
+                    assert old in panel
+    files["latest.json"] = json.dumps(manifest).encode()
+    with locale_scope("en"):
+        panel = await update_panel.update_preview(context)
+        assert t("update.notes") not in panel and version not in panel
+
+
+def test_bilingual_notes_limit_and_explicit_version_precedence(tmp_path: Path) -> None:
+    (tmp_path / "VERSION").write_text("4.0.0\n", encoding="ascii")
+    changelog = tmp_path / "CHANGELOG.md"
+    notes = "[en] " + "A" * (800 - len("[en] \n[zh-CN] 更新")) + "\n[zh-CN] 更新"
+    assert len(notes) == 800
+
+    def write_summary(summary: str) -> None:
+        changelog.write_text(
+            f"## [Unreleased] — 4.0.0 candidate\n\n<!-- gateway-notes\n{summary}\n-->\n"
+            + "Full details. " * 200 + "\n## [3.2.0]\nPrior version.\n", encoding="utf-8",
+        )
+
+    write_summary(notes)
+    assert release_tool._manifest("4.0.0", b"test", "sdk", tmp_path)["notes"] == notes
+    assert release_tool._manifest("3.2.0", b"test", "sdk", tmp_path)["notes"] == "Prior version."
+    assert "notes" not in release_tool._manifest("4.0.1", b"test", "sdk", tmp_path)
+    for invalid in (notes + "字", "[en] Only one language", "[en] A\n[zh-CN] ", "[en] A\n[en] B"):
+        write_summary(invalid)
+        with pytest.raises(release_tool.ToolError, match="CHANGELOG.md"):
+            release_tool._manifest("4.0.0", b"test", "sdk", tmp_path)
 
 
 def test_component_sync_cli_bootstrap_verify_sync_and_rollback(

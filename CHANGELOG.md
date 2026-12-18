@@ -4,6 +4,11 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased] — 4.0.0 candidate
 
+<!-- gateway-notes
+[en] The Gateway now runs as codex-tg in a restricted workspace. Before upgrading, stop active tasks, make a protected backup and review paths and permissions. For rollback, restore the previous release with its matching data snapshot.
+[zh-CN] 网关改用 codex-tg 账户，默认限制工作区。升级前请停止正在运行的任务，妥善备份并复核路径和权限。回退时请同时恢复旧版本及其配套的数据快照。
+-->
+
 **Breaking change.** The Gateway now runs as `codex-tg` with a restricted workspace. Before upgrading, stop active tasks, take a protected backup and review existing paths, credentials, privileges and custom templates. Keep the previous release and matching data snapshot together for rollback.
 
 - Try a local Telegram maintenance task without a bot or model account. A simulated engine runs real Python tests before and after a sample fix and generates a downloadable report.

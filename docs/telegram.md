@@ -79,7 +79,7 @@ For either engine, try `/goal Review the parser and summarize edge cases --max-t
 **Set spending limits with your provider.** The progress card shows reported usage, which can lag behind actual charges.
 
 - **Codex** rejects `--max-budget-usd` before queuing a goal. Older queued goals and retries with this option are blocked before execution as well. Review any previous work and your spending limits before starting a new `/goal` without this option.
-- **Claude only** accepts `--max-budget-usd 1.50` or `--max-budget-usd=1.50`. Use a positive finite USD amount. Claude checks reported costs between turns. A turn can take the total above the requested budget.
+- **Claude only.** With Claude selected, try `/goal Review the parser and summarize edge cases --max-turns 3 --max-budget-usd 1.50`. The equivalent option `--max-budget-usd=1.50` also works. Use a positive finite USD amount. Claude checks reported costs between turns. A turn can take the total above the requested budget.
 
 Ordinary messages usually queue behind running work. Separate Topics can run concurrently within host limits. Use **Details** on the active card for progress. Review pending decisions in the originating chat. If a card stops updating or the connection times out, check `/tasks` before submitting again. Retrying work can incur new charges.
 

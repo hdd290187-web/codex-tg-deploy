@@ -117,6 +117,22 @@ def run_quality_checks(project_root: Path | None = None) -> None:
         raise ToolError("release.test") from None
 
 
+def _release_notes(body: str) -> str:
+    """Keep one signed plain-text field readable by older Gateways in both languages."""
+    body = body.strip()
+    marker = "<!-- gateway-notes"
+    if marker not in body:
+        return body[:800]
+    head, end, _ = body.partition("\n-->")
+    notes = head.removeprefix(marker + "\n")
+    if (
+        not end or body.count(marker) != 1 or len(notes) > 800
+        or not re.fullmatch(r"\[en\] \S[^\r\n]*\n\[zh-CN\] \S[^\r\n]*", notes)
+    ):
+        raise ToolError("file.invalid", path="CHANGELOG.md (gateway-notes)")
+    return notes
+
+
 def _manifest(version: str, archive: bytes, sdk: str, root: Path) -> dict[str, Any]:
     epoch = os.getenv("SOURCE_DATE_EPOCH")
     stamp = datetime.fromtimestamp(int(epoch), timezone.utc) if epoch else datetime.now(timezone.utc)
@@ -135,17 +151,17 @@ def _manifest(version: str, archive: bytes, sdk: str, root: Path) -> dict[str, A
         for section in sections:
             heading, _, body = section.partition("\n")
             if re.match(rf"^\[?{re.escape(version)}(?:\]|\s|$)", heading):
-                manifest["notes"] = body.strip()[:800]
+                manifest["notes"] = _release_notes(body)
                 break
             if re.match(r"^\[?Unreleased(?:\]|\s|$)", heading, re.IGNORECASE):
-                fallback = body.strip()[:800]
+                fallback = body.strip()
         if (
             "notes" not in manifest
             and fallback
             and check_path(root / "VERSION")
             and read_file(root / "VERSION", 256).decode("ascii").strip() == version
         ):
-            manifest["notes"] = fallback
+            manifest["notes"] = _release_notes(fallback)
     return manifest
 
 

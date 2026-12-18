@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import tempfile
 from pathlib import Path
 
 import httpx
 
 from ..config import Config
-from ..i18n import t
+from ..i18n import current_locale, t
 from ..updater._workflow_helpers import fetch_signed_components_manifest, fetch_signed_gateway_manifest
 from ..updater.io_ops import download_file
 from ..updater.models import parse_semver
@@ -85,6 +86,10 @@ async def update_preview(ctx: RouterContext) -> str:
     if len(available) < 3:
         lines.append(t("update.unavailable"))
     if notes:
+        # Only split the exact bilingual format. Earlier signed releases used free text.
+        pair = re.fullmatch(r"\[en\] (\S[^\r\n]*)\n\[zh-CN\] (\S[^\r\n]*)", notes)
+        if pair:
+            notes = pair[2] if current_locale() == "zh-CN" else pair[1]
         lines.extend(["", t("update.notes"), notes])
     lines.extend(["", t("update.help")])
     return ctx.sanitizer.sanitize("\n".join(lines))

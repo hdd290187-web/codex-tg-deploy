@@ -6,7 +6,9 @@
 
 ## 准备同一份可复验的源码
 
-选定经过审查的 Git 提交。**只在无个人数据、无共享目录、无密钥和代理转发的一次性 Linux 虚拟机里运行验收。** 目标为 Ubuntu 22.04、Ubuntu 24.04 或 Debian 12，使用系统 Python 3.10、3.12 或 3.11。预装 systemd、cgroup v2、`ca-certificates git openssl python3 python3-venv passwd util-linux iproute2 tar hostname diffutils`。验收前断开外部网卡，使用虚拟机控制台。服务安装会新建账户并写入系统目录，禁止在工作机、容器或现有服务上执行。
+**请在依赖准备机上使用完整 Git 检出。** 准备介质前，先对照可信记录，确认 `HEAD` 的完整提交号与已审查的版本一致。若手头只有 `*-source.tar.gz`，请先取得对应的 Git 检出。解压目录没有 `.git`，归档还包含带版本号的顶层目录。请勿运行 `git init`、编造提交号或用下载包替代下文的 `source.tar`。只想体验[本地演示](demo.zh-CN.md)时可直接使用解压后的源码。
+
+**只在无个人数据、无共享目录、无密钥和代理转发的一次性 Linux 虚拟机里运行验收。** 目标为 Ubuntu 22.04、Ubuntu 24.04 或 Debian 12，使用系统 Python 3.10、3.12 或 3.11。预装 systemd、cgroup v2、`ca-certificates git openssl python3 python3-venv passwd util-linux iproute2 tar hostname diffutils`。验收前断开外部网卡，使用虚拟机控制台。服务安装会新建账户并写入系统目录，禁止在工作机、容器或现有服务上执行。
 
 ### 准备离线介质
 
@@ -14,6 +16,10 @@
 
 ```sh
 set -eu
+if [ ! -e .git ] || [ ! -f gateway/requirements.lock ]; then
+  printf '%s\n' '请在已经核实的 Git 检出根目录运行。仅凭解压的源码包无法准备这份介质。' >&2
+  exit 1
+fi
 rev=$(git rev-parse --verify 'HEAD^{commit}')
 out=$(mktemp -d)
 git archive --format=tar --output="$out/source.tar" "$rev"

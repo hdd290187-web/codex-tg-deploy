@@ -5,11 +5,13 @@ All notable changes to this project are documented in this file.
 ## [Unreleased] — 4.0.0 candidate
 
 <!-- gateway-notes
-[en] The Gateway now runs as codex-tg in a restricted workspace. Before upgrading, stop active tasks, make a protected backup and review paths and permissions. For rollback, restore the previous release with its matching data snapshot.
-[zh-CN] 网关改用 codex-tg 账户，默认限制工作区。升级前请停止正在运行的任务，妥善备份并复核路径和权限。回退时请同时恢复旧版本及其配套的数据快照。
+[en] On 2.4.x or 3.2.0, do not use /update for 4.0. Stop tasks, check paths and permissions, and make a protected backup. Owners must review migrate-v3.sh rendered by the trusted center and run it on the host. Use /update only on managed 4.x, running as non-root codex-tg in a restricted workspace. For rollback, restore the old release and its data snapshot.
+[zh-CN] 2.4.x 或 3.2.0 首次迁移到 4.0 非 root 账户 codex-tg 时，切勿使用旧版 /update。请先停止任务，妥善备份并复核路径和权限。由机主审阅已信任的部署中心渲染的 migrate-v3.sh，在原主机执行同一份文件。受管 4.x 生效后才可用 /update。新服务默认限制工作区。回退时同时恢复旧版本及其配套数据快照。
 -->
 
 **Breaking change.** The Gateway now runs as `codex-tg` with a restricted workspace. Before upgrading, stop active tasks, take a protected backup and review existing paths, credentials, privileges and custom templates. Keep the previous release and matching data snapshot together for rollback.
+
+**Migrating from 2.4.x or 3.2.0.** The old `/update` cannot perform the first migration to the non-root 4.0 service. Use the deployment center already trusted by the host. Publish Gateway 4.0 and matching components signed with the original key. Verify the original release source and the release public key pinned on the host. The owner must download and review the center-rendered `migrate-v3.sh`, save that same file on the original host and run `sudo bash /root/migrate-v3.sh` during a maintenance window. Custom database and upload paths need manual migration. The script activates the target release. Check `/status` and use `/update` only for later upgrades once managed 4.x is running.
 
 - Try a local Telegram maintenance task without a bot or model account. A simulated engine runs real Python tests before and after a sample fix and generates a downloadable report.
 - Install from reviewed source on one Linux host. Codex can use its own CLI login, an official API key or a custom endpoint. Claude Code is optional. Existing webhooks require separate confirmation.
@@ -18,15 +20,18 @@ All notable changes to this project are documented in this file.
 - Start polling after the private binding challenge. Reject commands addressed to a different Bot. Enforce per-Topic directory checks and avoid silently repeating work after a restart.
 - Decline Codex goals carrying an unenforceable USD budget, including previously queued goals. Claude checks reported costs between turns. Use provider limits to cap spend.
 - Check recovery files and database integrity before rolling back. Separate a signed release publisher from the Web service and from unprivileged upstream compatibility probes.
-- Preserve existing engine bindings on reinstall when credentials are omitted. Explicit deactivation requires a separate choice. Retain upload policies, template merge bases and group batches from older versions.
+- Preserve existing engine bindings on reinstall when credentials are omitted. Explicit deactivation requires a separate choice. Keep upload limits and existing group batches. Managed configuration backups now include template merge bases. During the first migration, old root-owned template caches stay in the protected snapshot.
 - Require confirmation when a file might already have been delivered. Reconcile interrupted component switches and validate the active signed pair and SQLite WAL before restoring the center.
 - Check the local queue before a full-access grant. Review [workspace sandbox prerequisites](docs/offline-flow.md) on Ubuntu 24.04 before relying on command execution.
+- Defer Telegram polling, task dispatch and file delivery until the host commits a Gateway switch. An automatic rollback can then start the restored service without first confirming new messages.
 
 ### 中文摘要
 
-4.0.0 为未发布候选。Gateway 改用独立服务账号，默认限制工作区。升级前请停止任务，备份配置、数据库与旧版本，复核历史路径、凭据、权限和自定义模板。原有高权限不再默认为已授权。增加本地演示、单机源码安装、中英文切换与独立的 webhook 接管确认。Codex 可单独使用，Claude Code 可选。
+4.0.0 为未发布候选。Gateway 改用独立服务账号，默认限制工作区。新服务在主机确认版本切换后才开始轮询、分发任务和投递文件。升级前请停止任务，备份配置、数据库与旧版本，复核历史路径、凭据、权限和自定义模板。原有高权限不再默认为已授权。增加本地演示、单机源码安装、中英文切换与独立的 webhook 接管确认。Codex 可单独使用，Claude Code 可选。
 
-覆盖安装时，留空凭据会保留现有引擎绑定，停用需单独选择。迁移时保留上传期限、模板合并基线和旧群组批次。文件回执不确定时须确认后再发。部署中心恢复前会核对 SQLite 预写日志和已签名的组件清单，重启后会检查未完成的切换。开启全权前增加本地队列检查。Ubuntu 24.04 请先核对[工作区沙箱前提](docs/offline-flow.zh-CN.md)。
+**从 2.4.x 或 3.2.0 迁移。** 旧版 `/update` 无法完成首次 4.0 非 root 迁移。请先在主机已信任的部署中心沿用原签名密钥，发布 4.0 网关和配套组件。核对原发布源和主机上固定的发布公钥。机主需下载并审阅中心渲染的 `migrate-v3.sh`，将同一份文件保存到原主机，在维护窗口内执行 `sudo bash /root/migrate-v3.sh`。自定义数据库路径和上传目录需要手动迁移。脚本成功后即切换到目标版本，请用 `/status` 核对。受管 4.x 生效后才可用 `/update` 进行后续升级。
+
+覆盖安装时，留空凭据会保留现有引擎绑定，停用需单独选择。迁移时保留上传限制和旧群组批次。受管配置备份会保存模板合并基线。首次迁移时，原 root 账户的模板缓存留在受保护的快照中。文件回执不确定时须确认后再发。部署中心恢复前会核对 SQLite 预写日志和已签名的组件清单，重启后会检查未完成的切换。开启全权前增加本地队列检查。Ubuntu 24.04 请先核对[工作区沙箱前提](docs/offline-flow.zh-CN.md)。
 
 [English migration and recovery](docs/operations.md) · [中文迁移与恢复](docs/operations.zh-CN.md) · [Installation test matrix](tests/installer_matrix/README.md)
 

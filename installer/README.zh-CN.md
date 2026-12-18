@@ -90,11 +90,23 @@ systemd 会把 Bot 令牌及所配置的凭据传给网关。服务账户、文�
 
 `CODEX_TG_EXECUTION_MODE=workspace` 把项目选择范围限定在 `CODEX_TG_WORKSPACE_ROOT=/var/lib/codex-tg/workspaces`。将审阅过的项目放到该目录，交由服务用户管理。旧版范围外的工作目录保留在历史中，恢复任务前请先选择允许的目录。模板和 Telegram 命令均不能开启全权。
 
-只有本机管理员能开启 `full`。这会解除引擎工作区限制，可能暴露服务凭据和 `codex-tg` 能访问的其他文件。服务仍以非 root 身份运行，不具备 Linux capabilities，仍受 systemd 文件系统限制。先检查当前模式，确有需要时再开启，使用后及时撤销。
+只有本机管理员能开启 `full`。这会解除引擎工作区限制，可能暴露服务凭据和 `codex-tg` 能访问的其他文件。服务仍以非 root 身份运行，不具备 Linux capabilities，仍受 systemd 文件系统限制。迁移和核实历史不需要开启全权。
+
+查看当前模式：
 
 ```sh
 sudo python3 -I installer/self_host.py mode
+```
+
+仅在确有需要时开启全权：
+
+```sh
 sudo python3 -I installer/self_host.py mode full --accept-full-access
+```
+
+撤销全权并回到工作区模式：
+
+```sh
 sudo python3 -I installer/self_host.py mode workspace
 ```
 
@@ -111,7 +123,7 @@ sudo python3 -I installer/self_host.py check
 
 多机部署使用自己信任的部署中心。以私有权限保存生成的一次性安装脚本，核对内容、摘要和内嵌公钥后执行 `sudo bash /root/install.sh`。脚本默认沿用领取的认证方式。显式 `--auth login` 或 `--auth api` 必须与凭据一致。`--with-claude` 和 `--codex-only` 选择引擎。领取凭据只能使用一次，已经领取后安装失败需要重新生成。切勿公开脚本、令牌或链接。仓库中的原始 Shell 文件含有尚未替换的占位符。
 
-对于已固定发布公钥的 2.4.x 或 3.2.0 安装，请检查部署中心渲染的迁移脚本，然后执行 `sudo bash /root/migrate-v3.sh`。为兼容已有入口保留旧名称。新服务以工作区模式运行，保留明确的 Codex 只读和 Claude 拒绝规则，覆盖安装也遵守这些限制。旧配置无法读取或限制不明确时会停止迁移。原 root 家目录保留在原位。需要时以 `codex-tg` 重新登录。无法确定服务商归属的旧密钥保留在受保护的备份中，等待本机核实。自定义数据库路径需手工迁移。之后在本机运行 `sudo systemctl start codex-tg-update@normal.service` 升级网关。`@codex`、`@claude` 和 `@all` 选择组件更新。签名脚本与独立更新器在激活前检查发布及组件清单签名和文件摘要。
+对于已固定发布公钥的 2.4.x 或 3.2.0 安装，请检查部署中心渲染的迁移脚本，然后执行 `sudo bash /root/migrate-v3.sh`。为兼容已有入口保留旧名称。新服务以工作区模式运行，保留明确的 Codex 只读和 Claude 拒绝规则，覆盖安装也遵守这些限制。旧配置无法读取或限制不明确时会停止迁移。原 root 家目录保留在原位。需要时以 `codex-tg` 重新登录。无法确定服务商归属的旧密钥保留在受保护的备份中，等待本机核实。自定义数据库路径和上传目录需手工迁移。请先核对未提交的批次、附件绝对路径和外部挂载卷。之后在本机运行 `sudo systemctl start codex-tg-update@normal.service` 升级网关。`@codex`、`@claude` 和 `@all` 选择组件更新。签名脚本与独立更新器在激活前检查发布及组件清单签名和文件摘要。
 
 ### 更新请求和权限边界
 
@@ -143,7 +155,7 @@ sudo python3 -I installer/self_host.py rollback --accept-rollback
 
 回退前会先核对恢复清单及 SQLite 完整性，再停止服务。恢复中断后请保留原 `pending.json`、它指定的管理器和快照，修复问题后再次执行同一条回退命令。目标文件和必要的服务健康检查通过后才会清除恢复指针。
 
-回退将恢复上一版本、环境、systemd 文件和配套的数据快照。**操作会替换当前数据库，并可能恢复旧版 root 服务。** 请先核对快照与旧权限。回退到受管理的 4.x 版本时，快照之后已撤销的全权不会重新开启。快照之后的新任务记录另存于新的恢复快照中。不要让旧代码直接打开新架构数据库，也不要盲目重放任务。项目文件、外部副作用、已经安装的系统软件和个人 CLI 登录不在回退范围。回退至 2.x 或 3.x 后请使用旧版健康检查。
+回退将恢复上一版本、环境、systemd 文件和配套的数据快照。**操作会替换当前数据库，并可能恢复旧版 root 服务。** 请先核对快照与旧权限。回退到受管理的 4.x 版本时，快照之后已撤销的全权不会重新开启。正常手工回退会先将回退前的状态另存到新快照。如果中断的是手工回退本身，再次恢复可能回到 4.x。请核对实际版本、运行账户和服务状态，再决定是否还需要另一次回退。不要让旧代码直接打开新架构数据库，也不要盲目重放任务。项目文件、外部副作用、已经安装的系统软件和个人 CLI 登录不在回退范围。回退至 2.x 或 3.x 后请使用旧版健康检查。
 
 ```sh
 sudo python3 -I installer/self_host.py uninstall

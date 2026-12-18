@@ -165,8 +165,11 @@
           <div id="panel-legacy-migrate" class="stack hidden">
             <p class="hint">{{ t('home.migrateNote') }}</p>
             <a class="button-link button-secondary" id="download-migration" download="migrate-v3.sh" href="{{ prefix }}/migrate-v3.sh">{{ t('home.downloadMigration') }}</a>
-            <code id="migrate-command" class="command-box">curl -fsSL {{ public_base_url }}/migrate-v3.sh | bash</code>
-            <button id="copy-migrate-command" type="button" class="button-secondary">{{ t('home.copyMigration') }}</button>
+            <p id="migration-review" class="hint">{{ t('home.migrationReview') }}</p>
+            <p id="migration-run" class="hint">{{ t('home.migrationRun') }}</p>
+            <code id="migrate-command" class="command-box">{{ migration_command }}</code>
+            <button id="copy-migrate-command" type="button" class="button-secondary" aria-describedby="migration-review migration-run migrate-command">{{ t('home.copyMigration') }}</button>
+            <p class="hint">{{ t('home.migrationResult') }}</p>
           </div>
         </section>
       </section>

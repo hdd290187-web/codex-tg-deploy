@@ -115,7 +115,7 @@ Use the owner’s private chat for all four commands.
 
 - **No reply.** Check the owner and private chat IDs, group binding and topic. Verify that only one poller uses the Bot. An existing webhook needs an explicit takeover decision on the host. Do not remove it just to test connectivity.
 - **Messages go to the wrong place.** A pending settings prompt takes priority. While editing instructions, even a slash command can become global instruction text. Use `/cancel` to exit before sending a task. If a batch is open, submit or discard it separately.
-- **Wrong directory or missing session.** Use `/cd` to select a permitted copy after migration. Check `/settings` and `/sessions`. For a missing retry attachment, review the original task and upload a fresh copy only if a new task is safe.
+- **Wrong directory or missing session.** Use `/cd` to select a permitted copy after migration. Check `/settings` and `/sessions`. A previous `/retry` requires the original directory and engine. If that directory is now outside the workspace, review earlier changes first. Start a new task in the permitted copy and reattach needed files only if this is safe. Keep the workspace restriction enabled.
 - **Authentication, limits or a stale model list.** For 401/403 check the host login or the endpoint’s key and model access. For 429 wait for the indicated interval. Refresh `/models` after changing engine or endpoint. Use `/diagnose` before considering a billable test.
 
 ## Older commands

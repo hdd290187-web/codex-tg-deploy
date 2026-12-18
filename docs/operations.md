@@ -45,12 +45,18 @@ New encrypted Gateway backups also preserve the template versions used for three
 
 ## Upgrade from an older version
 
-1. Record the working version, service identity, configured providers and enabled engines. Check `/tasks`, `/files` and `/syncconfig status`. Finish active tasks and pending deliveries. Secure an independent, restorable host backup. Allow space for another release and at least two copies of the data.
-2. **Existing 2.4.x or 3.2.0 Gateway with a trusted Center**. Follow the [rendered migration procedure](../installer/README.md) using that Center's trusted key and reviewed `migrate-v3.sh`. The historical filename is retained. Raw repository scripts contain placeholders. Resolve custom database locations, unrecognized policy settings and conflicting files before proceeding. Avoid a second poller during cutover.
+1. Record the working version, service identity, configured providers and enabled engines. Check `/tasks`, `/files` and `/syncconfig status`. Arrange a quiet window for the private chat and all Topics. Finish active tasks and pending deliveries. Review open batches and retain any files you still need. Secure an independent, restorable host backup. Allow space for another release and at least two copies of the data.
+2. **Existing 2.4.x or 3.2.0 Gateway with a trusted Center**. Follow the [rendered migration procedure](../installer/README.md) using that Center's trusted key and reviewed `migrate-v3.sh`. The historical filename is retained. Raw repository scripts contain placeholders. Resolve custom database and upload paths, unrecognized policy settings and conflicting files before proceeding. The old `/update` command cannot perform the first 4.x migration. Avoid a second poller during cutover.
 3. **Existing standalone 4.x Gateway**. Use a signed bundle as described below. Repeating `install` checks or reactivates the retained installation. It does not replace the running version.
 4. After the switch, verify `codex-tg` as the service account, `workspace` mode, both private and Topic history, the requested engines and `/status`. Existing workspaces without saved preferences keep Simplified Chinese and `Asia/Shanghai`. Use `/language en` and `/timezone UTC` to change just the current workspace.
 
 Older installations could run as root with unattended full access. The new account starts restricted. Review previous read-only and deny rules. Unknown or unbound credentials need fresh confirmation on the host. Personal root logins stay separate. Sign in as the service user if needed. Copy reviewed projects into `/var/lib/codex-tg/workspaces` with narrowly scoped permissions. A group Topic uses `topics/<chat_id>/<topic_id>` under that root. Use `/cd` to select the copy. Historical paths outside the boundary cannot run. Restoring an older configuration keeps the relocated workspace and its current permitted directory mappings. [Review full-access risks and revocation](../installer/README.md) before considering an exception.
+
+### Check retained files and settings
+
+- A nonstandard `CODEX_TG_DATABASE` or `CODEX_TG_UPLOAD_DIR` stops automatic migration. Back up the configured locations separately, including external volumes. Old tasks and batches can point to absolute filenames. Inventory those references and test a consistent migration on an isolated copy before changing the live installation. Editing the environment variable alone can strand attachments.
+- The first move from a root service preserves the originals in a protected snapshot. It imports selected data and restrictions, including tighter Codex concurrency limits and recognized Claude language preferences. Personal commands, credentials of uncertain origin and the old template cache stay outside the new service home. Recheck `/models`, `/settings` and `/syncconfig status`. Resolve any initial template differences against your saved settings before authorizing a sync. Later managed configuration backups include the merge base.
+- When a backup refers to a project outside the allowed root, restoration keeps the live directory, active engine and current session mappings. Model and effort settings are restored for their respective engines when present. Review the current project before submitting work.
 
 ## Apply a signed release
 
@@ -79,6 +85,10 @@ sudo python3 -I installer/self_host.py rollback --accept-rollback
 ```
 
 **Rollback replaces live data with the matching snapshot and may reactivate a legacy root service.** Review the impact first. A missing or changed snapshot file or inconsistent SQLite backup must stop recovery. Correct the underlying problem, retain the original receipt and retry. If initial setup failed with only `failed-install.json`, correct the cause and rerun `install`. Use the restored version's own health check. A managed 4.x rollback preserves a later revocation of full access. Never start an old binary against a newer schema. Rollback cannot undo project edits, external operations, billing or personal logins.
+
+During a managed switch the new Gateway may pass its local probe with `activation_pending` set to `true`. It waits for the host to remove `pending.json` before it polls Telegram, runs queued work or delivers files. Never remove this marker manually. Resume normal use only after the operation finishes, the expected version and account are active, `activation_pending` is `false` on 4.x and `/status` responds.
+
+If a manual rollback itself was interrupted, recovery first restores the state **before that rollback**. You may still be on 4.x. Check the version and whether the service is enabled and running. A snapshot of a stopped service can restore a stopped service. Decide whether another rollback is appropriate only after these checks.
 
 ## Troubleshoot common symptoms
 

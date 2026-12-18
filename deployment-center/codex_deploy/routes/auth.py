@@ -50,6 +50,7 @@ async def home(request: Request) -> Response:
         insecure=not settings.secure_cookie,
         public_base_url=settings.public_base_url,
         latest_version=latest_version,
+        migration_command="sudo bash /root/migrate-v3.sh",
         efforts=MODEL_EFFORTS,
         plan_efforts=PLAN_EFFORTS,
         claude_efforts=CLAUDE_EFFORTS,

@@ -90,11 +90,23 @@ systemd supplies the Bot token and configured credentials to the Gateway. Treat 
 
 `CODEX_TG_EXECUTION_MODE=workspace` restricts project selection to `CODEX_TG_WORKSPACE_ROOT=/var/lib/codex-tg/workspaces`. Place reviewed projects there under the service account. A legacy working directory outside this tree remains in history. Select a permitted directory before resuming work. Templates and Telegram commands cannot grant full access.
 
-Only a local administrator can enable `full`. This removes engine workspace restrictions and can expose service credentials and other files reachable by `codex-tg`. The service still runs without root or capabilities under the systemd filesystem restrictions. Inspect the current mode, enable it only if needed and revoke it locally.
+Only a local administrator can enable `full`. This removes engine workspace restrictions and can expose service credentials and other files reachable by `codex-tg`. The service still runs without root or capabilities under the systemd filesystem restrictions. Migration and checking history do not require full access.
+
+Inspect the current mode:
 
 ```sh
 sudo python3 -I installer/self_host.py mode
+```
+
+Enable full access only when explicitly needed:
+
+```sh
 sudo python3 -I installer/self_host.py mode full --accept-full-access
+```
+
+Revoke full access and return to workspace mode:
+
+```sh
 sudo python3 -I installer/self_host.py mode workspace
 ```
 
@@ -111,7 +123,7 @@ sudo python3 -I installer/self_host.py check
 
 For multiple machines, use your trusted Deployment Center. Save its generated one-time installer locally with private permissions. Review its contents, digest and embedded key before running `sudo bash /root/install.sh`. The script honors the claimed authentication mode. Explicit `--auth login` or `--auth api` must agree with the credentials. `--with-claude` and `--codex-only` select engines. A claim is single-use. Request a new one after a failed claim. Never post the script, token or URL. The raw repository shell files contain placeholders.
 
-For an existing 2.4.x or 3.2.0 installation with a pinned release key, review your Center's rendered migration script and run `sudo bash /root/migrate-v3.sh`. The route name is retained for compatibility. The new account starts in workspace mode. The installer honors explicit Codex read-only and Claude deny rules, including during an overwrite. Unreadable or ambiguous policies stop migration. The old root home remains in place. Sign in again as `codex-tg` if needed. A key with no reliable provider binding stays in the protected backup for manual review. A custom database path requires manual migration. After migration, use `sudo systemctl start codex-tg-update@normal.service` for signed Gateway updates. `@codex`, `@claude` and `@all` select component updates. The shell and independent updater verify signed release and component manifests plus artifact digests before activation.
+For an existing 2.4.x or 3.2.0 installation with a pinned release key, review your Center's rendered migration script and run `sudo bash /root/migrate-v3.sh`. The route name is retained for compatibility. The new account starts in workspace mode. The installer honors explicit Codex read-only and Claude deny rules, including during an overwrite. Unreadable or ambiguous policies stop migration. The old root home remains in place. Sign in again as `codex-tg` if needed. A key with no reliable provider binding stays in the protected backup for manual review. Custom database and upload paths require manual migration. Review open batches, absolute attachment paths and external volumes before proceeding. After migration, use `sudo systemctl start codex-tg-update@normal.service` for signed Gateway updates. `@codex`, `@claude` and `@all` select component updates. The shell and independent updater verify signed release and component manifests plus artifact digests before activation.
 
 ### Update requests and trust boundaries
 
@@ -143,7 +155,7 @@ If an initial installation stopped before a transaction was recorded, repeat `in
 
 Rollback verifies the recovery inventory and SQLite integrity before stopping the service. If recovery is interrupted, retain the original `pending.json`, its manager and its snapshot. Correct the error and use the same rollback command again. The pointer is removed only after the target files and required service health checks succeed.
 
-Rollback restores the previous release, environment, systemd files and matching data snapshot. **This replaces the live database and can restore a legacy root service.** Review the snapshot and its previous privileges first. Rolling back to a managed 4.x release preserves a subsequent revocation of full access. Later task records are retained in the new recovery snapshot. Do not point old code at a newer schema or replay actions blindly. Project files, external effects, installed OS packages and personal CLI logins are outside the rollback. Use the old version's health check after a rollback to 2.x or 3.x.
+Rollback restores the previous release, environment, systemd files and matching data snapshot. **This replaces the live database and can restore a legacy root service.** Review the snapshot and its previous privileges first. Rolling back to a managed 4.x release preserves a subsequent revocation of full access. A normal manual rollback saves the pre-rollback state in a new recovery snapshot. If that rollback itself is interrupted, recovery can put you back on 4.x. Check the actual version, identity and service state before deciding whether to roll back again. Do not point old code at a newer schema or replay actions blindly. Project files, external effects, installed OS packages and personal CLI logins are outside the rollback. Use the old version's health check after a rollback to 2.x or 3.x.
 
 ```sh
 sudo python3 -I installer/self_host.py uninstall

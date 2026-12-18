@@ -6,7 +6,9 @@
 
 ## Prepare a reproducible source snapshot
 
-Choose a reviewed Git commit. **Use disposable Linux VMs without personal data, shared folders, credentials or forwarded agents.** Target Ubuntu 22.04, Ubuntu 24.04 or Debian 12 with the system Python 3.10, 3.12 or 3.11 respectively. Provision systemd, cgroup v2 and `ca-certificates git openssl python3 python3-venv passwd util-linux iproute2 tar hostname diffutils`. Disconnect external network adapters before acceptance and use the VM console. The service test creates an account and installs system files. Never run it on a workstation, in a container or on an existing server.
+**The dependency builder needs a full Git checkout of the reviewed commit.** Confirm the full `HEAD` commit ID against a trusted record before preparing the media. If you have only `*-source.tar.gz`, obtain the matching checkout first. The archive has a versioned top-level directory and contains no `.git` metadata. Do not run `git init`, invent a commit ID or substitute the download for `source.tar`. The [local demo](demo.md) works directly from the extracted source.
+
+**Use disposable Linux VMs without personal data, shared folders, credentials or forwarded agents.** Target Ubuntu 22.04, Ubuntu 24.04 or Debian 12 with the system Python 3.10, 3.12 or 3.11 respectively. Provision systemd, cgroup v2 and `ca-certificates git openssl python3 python3-venv passwd util-linux iproute2 tar hostname diffutils`. Disconnect external network adapters before acceptance and use the VM console. The service test creates an account and installs system files. Never run it on a workstation, in a container or on an existing server.
 
 ### Prepare offline media
 
@@ -14,6 +16,10 @@ Use a separate dependency builder with `pip` and the same OS, architecture and P
 
 ```sh
 set -eu
+if [ ! -e .git ] || [ ! -f gateway/requirements.lock ]; then
+  printf '%s\n' 'Start in the root of the verified Git checkout. An extracted source archive cannot prepare this media.' >&2
+  exit 1
+fi
 rev=$(git rev-parse --verify 'HEAD^{commit}')
 out=$(mktemp -d)
 git archive --format=tar --output="$out/source.tar" "$rev"

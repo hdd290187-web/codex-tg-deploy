@@ -491,9 +491,65 @@ def _isolate_browser(context: Any, live: LiveCenterHarness) -> list[str]:
     context.route("**/*", local_only)
     # Keep even synthetic commands out of the system clipboard.
     context.add_init_script("""Object.defineProperty(navigator, 'clipboard', {value: {
-      writeText: async text => { window.lastCopyLength = text.length; }
+      writeText: async text => {
+        window.lastCopyLength = text.length;
+        window.copiedDisplayedMigration = text === document.getElementById('migrate-command')?.textContent;
+      }
     }});""")
     return external
+
+
+def _check_migration_entry(page: sync_api.Page, live: LiveCenterHarness, locale: str) -> None:
+    expect = sync_api.expect
+    toggle = page.locator("#toggle-legacy-migrate")
+    panel = page.locator("#panel-legacy-migrate")
+    expect(panel).to_be_hidden()
+    for version in ("2.4.x", "3.2.0", "4.0"):
+        expect(toggle).to_contain_text(version)
+    toggle.click()
+    expect(panel).to_be_visible()
+    assert page.locator("#migrate-command").text_content() == "sudo bash /root/migrate-v3.sh"
+    for width, height in VIEWPORTS:
+        _assert_responsive_csp_and_clean(page, {"width": width, "height": height}, f"home-migration-{locale}-{width}")
+
+    script_url = live.base_url + "/migrate-v3.sh"
+    downloads: list[str] = []
+
+    def record_script(event: sync_api.Download | sync_api.Request) -> None:
+        if "/migrate-v3.sh" in event.url:
+            downloads.append(event.url)
+
+    # Chromium can report a download without a corresponding page request event.
+    page.on("download", record_script)
+    with page.expect_download() as download:
+        page.click("#download-migration")
+    assert download.value.suggested_filename == "migrate-v3.sh"
+    assert download.value.url == script_url
+    script = download.value.path().read_text("utf-8")
+    assert f"PUBLIC_BASE_URL='{live.base_url}'" in script
+    assert "__CONFIG_PUBLIC_KEY_B64__" not in script and "PRIVATE KEY" not in script
+    assert E2E_PASSWORD not in script and "/i/" not in script
+
+    page.on("request", record_script)
+    copy = page.locator("#copy-migrate-command")
+    copy.click()
+    expect(page.locator("#confirm-body")).to_contain_text("backup" if locale == "en" else "备份")
+    expect(page.locator("#confirm-body")).to_contain_text("/root/migrate-v3.sh")
+    assert page.evaluate("!window.lastCopyLength")
+    page.click("#confirm-cancel")
+    expect(page.locator("#confirm-dialog")).to_be_hidden()
+    assert page.evaluate("!window.lastCopyLength")
+    copy.click()
+    page.click("#confirm-accept")
+    expect(copy).to_contain_text("Copied" if locale == "en" else "已复制", timeout=3000)
+    assert page.evaluate("window.copiedDisplayedMigration")
+    page.remove_listener("request", record_script)
+    page.remove_listener("download", record_script)
+    assert downloads == [script_url]
+    expect(page.locator("#generate")).to_be_disabled()
+    expect(page.locator("#deployment")).to_be_hidden()
+    toggle.click()
+    expect(panel).to_be_hidden()
 
 
 def _capture(page: Any, locale: str, name: str) -> None:
@@ -563,6 +619,7 @@ def test_bilingual_responsive_pages(live_center: LiveCenterHarness, locale: str)
                     _capture(page, locale, "providers")
                     for step in [2, 3, 4]:
                         page.click(f"#toggle-step-{step}")
+                    _check_migration_entry(page, live_center, locale)
                 if screen != "login":
                     page.click("#preferences")
                     page.select_option("#theme", "dark")
@@ -671,8 +728,8 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             # Verify no raw English status words anywhere on Home page.
             _assert_responsive_csp_and_clean(tab1, {"width": 1440, "height": 900}, "home-initial-desktop")
 
-            # Expand collapsible legacy v2.x migration card: verify command, copy interaction & zero overflow on desktop + mobile.
-            expected_migrate_cmd = f"curl -fsSL {live_center.base_url}/migrate-v3.sh | bash"
+            # Both legacy versions must run the same reviewed file on the original host.
+            expected_migrate_cmd = "sudo bash /root/migrate-v3.sh"
             tab1.click("#toggle-legacy-migrate")
             assert tab1.locator("#toggle-legacy-migrate").get_attribute("aria-expanded") == "true"
             sync_api.expect(tab1.locator("#panel-legacy-migrate")).to_be_visible()
@@ -681,6 +738,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#confirm-body")).to_contain_text("备份")
             tab1.click("#confirm-accept")
             sync_api.expect(tab1.locator("#copy-migrate-command")).to_contain_text("已复制", timeout=3000)
+            assert tab1.evaluate("window.copiedDisplayedMigration")
             _assert_responsive_csp_and_clean(tab1, {"width": 1440, "height": 900}, "home-migrate-expanded-desktop")
             _assert_responsive_csp_and_clean(tab1, {"width": 390, "height": 844}, "home-migrate-expanded-mobile")
             tab1.set_viewport_size({"width": 1440, "height": 900})

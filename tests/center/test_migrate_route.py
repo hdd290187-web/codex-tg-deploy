@@ -190,20 +190,49 @@ def test_migrate_route_renders_real_repo_migrate_template(center_settings: Setti
         assert decoded_pub == settings.config_public_key_path.read_text(encoding="ascii")
 
 
+@pytest.mark.parametrize(("locale", "upgrade_rule", "prerequisites"), [
+    pytest.param("en", "The old /update command cannot", (
+        "trusted deployment center", "matching components", "original release source", "pinned",
+        "host owner", "review", "same file", "protected backup", "No second update",
+    ), id="en"),
+    pytest.param("zh-CN", "旧版 /update 无法", (
+        "已信任的部署中心", "配套组件", "原发布源", "固定的发布公钥",
+        "机主", "审阅", "同一份文件", "备份", "无需再次升级",
+    ), id="zh-CN"),
+])
 def test_home_page_renders_collapsible_legacy_migrate_card(
     center_client: TestClient,
     center_settings: Settings,
+    locale: str,
+    upgrade_rule: str,
+    prerequisites: tuple[str, ...],
 ) -> None:
     login_and_get_csrf(center_client)
-    page = center_client.get("/codex-deploy/")
+    page = center_client.get("/codex-deploy/", headers={"Accept-Language": locale})
     assert page.status_code == 200
+    assert page.headers["content-language"] == locale
     html = page.text
 
-    expected_cmd = f"curl -fsSL {center_settings.public_base_url}/migrate-v3.sh | bash"
-    assert 'id="legacy-migrate-card"' in html
-    assert 'id="toggle-legacy-migrate"' in html
-    assert 'aria-expanded="false"' in html
-    assert 'id="panel-legacy-migrate"' in html
-    assert 'id="migrate-command"' in html
-    assert 'id="copy-migrate-command"' in html
-    assert expected_cmd in html
+    # The migration target must not override the center's actual published version.
+    release = center_client.get("/codex-deploy/health").json()["release"]
+    assert release and f'id="gateway-version">v{release}</dd>' in html
+
+    # Check the displayed guidance separately from the hidden panel and the JS catalog.
+    maintenance = html.split('<section id="maintenance"', 1)[1]
+    guidance, marker, rest = maintenance.partition('<section id="legacy-migrate-card"')
+    assert marker
+    for text in ("2.4.x", "3.2.0", "4.0", "codex-tg", upgrade_rule, "4.x", "Telegram"):
+        assert text in guidance
+    assert "/update" in guidance.rsplit("4.x", 1)[1]
+    card = rest.split("</section>", 1)[0]
+    assert 'id="toggle-legacy-migrate"' in card
+    assert 'aria-expanded="false"' in card
+    assert 'id="panel-legacy-migrate"' in card
+    assert 'id="download-migration"' in card
+    assert 'download="migrate-v3.sh"' in card and 'href="/codex-deploy/migrate-v3.sh"' in card
+    for text in (*prerequisites, "/status"):
+        assert text in card
+    assert re.search(r'<code id="migrate-command"[^>]*>sudo bash /root/migrate-v3\.sh</code>', card)
+    assert 'id="copy-migrate-command"' in card
+    assert center_settings.public_base_url not in card
+    assert "curl" not in card and "| bash" not in card and "/i/" not in card

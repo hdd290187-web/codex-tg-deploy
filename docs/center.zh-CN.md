@@ -8,7 +8,7 @@
 
 ## 1. 准备主机
 
-准备一台全新的 x86-64 或 arm64 主机，使用 systemd 和 Python 3.10 或更新版本，提前配置自己的 DNS 和 TLS 证书。以下命令面向 Ubuntu 22.04、24.04 和 Debian 12。请在已审阅的本地源码根目录执行。使用 `sudo` 就是授予这份源码管理员权限，先审阅两份文件清单，并在独立开发环境中完成[质量检查](../CONTRIBUTING.zh-CN.md)。
+准备一台全新的 x86-64 或 arm64 主机，使用 systemd 和 Python 3.10 或更新版本，提前配置自己的 DNS 和 TLS 证书。以下命令面向 Ubuntu 22.04、24.04 和 Debian 12。请在已审阅的本地源码根目录执行。使用 `sudo` 就是授予这份源码管理员权限，请先审阅两份文件清单和定时器指定的[定时检查服务](../deployment-center/systemd/codex-deploy-component-scheduled.service)。该服务文件纳入暂存源码摘要。在独立开发环境中完成[质量检查](../CONTRIBUTING.zh-CN.md)。
 
 ```bash
 sudo apt-get update
@@ -32,7 +32,7 @@ curl -fsS http://127.0.0.1:8787/codex-deploy/health
 | `codex-deploy` | 通过专用组读取模板签名私钥，运行 Web 并写入 `data/`。无法读取发布私钥或写入 `releases/`。 |
 | `codex-deploy-sync` | 通过独立组读取发布私钥并写入 `releases/`。服务无法访问 Web 环境文件和模板私钥。 |
 | 临时探测账户 | 在私有临时目录执行兼容性检查。只有签名账户可连接其套接字。 |
-| `codex-deploy-data` | 两个 systemd 服务的附加组，用于共享 SQLite 数据库、WAL 和队列触发文件。不要加入日常登录账户。 |
+| `codex-deploy-data` | Web 服务和三个组件服务的附加组，用于共享 SQLite 数据库、WAL 和队列触发文件。不要加入日常登录账户。 |
 | Nginx | 通过静态下载路径读取公开制品，其余请求反代到 `127.0.0.1:8787`。 |
 
 将环境文件、两对密钥、数据库与签名制品一起保存在加密且访问受限的备份中。主密钥用于保护已有凭据，已安装客户端依靠公钥建立信任。常规升级不能重新生成这些密钥。
@@ -64,13 +64,25 @@ sudo systemctl start codex-deploy-component-bootstrap.service
 sudo /usr/bin/python3 -I -B "$TOOLS/center_host.py" check
 ```
 
-预期返回 `present=true`、`signature_valid=true` 和非空的组件版本 ID。`check` 还会核对数据库和网关签名包。首次检查失败或被阻止时，**不要开放安装**。查看 `sudo journalctl -u codex-deploy-component-bootstrap.service -n 60 --no-pager`，修复网络、磁盘空间或兼容性问题后再重试。禁止用未签名清单替代校验。需要在 Web 上触发组件检查和回退时启用 `.path`，每日定时检查可单独选择。
+预期返回 `present=true`、`signature_valid=true` 和非空的组件版本 ID。`check` 还会核对数据库和网关签名包。首次检查失败或被阻止时，**不要开放安装**。查看 `sudo journalctl -u codex-deploy-component-bootstrap.service -n 60 --no-pager`，修复网络、磁盘空间或兼容性问题后再重试。禁止用未签名清单替代校验。
+
+### 处理 Web 请求
+
+新装时两个触发器都默认关闭。需要处理 Web 已提交的组件检查和回退时，启用路径单元。它通过 `codex-deploy-component-sync.service` 执行 `component_sync_cli.py sync --no-empty-check`。手动执行 `component_sync_cli.py sync` 默认也只消费队列。两者都会核对中断的任务，队列为空时即使遇到重复通知或数据库提交失败留下的触发文件，也不会检查上游。需要以服务账户和相同的隔离配置手动消费一次时，可启动 `codex-deploy-component-sync.service`。
 
 ```bash
 sudo systemctl enable --now codex-deploy-component-sync.path
-# Optional daily upstream checks, 04:15 UTC with up to 15 minutes of jitter
+```
+
+### 可选的每日检查
+
+只有希望自动检查上游并在验证通过后发布时，才单独启用定时器。它每天在 UTC 04:15 后随机延迟最多 15 分钟运行，启动时可能补跑错过的轮次。仅该定时器触发 `codex-deploy-component-scheduled.service`（`component_sync_cli.py scheduled`）。服务要求定时器已启用且处于活动状态。已有发布者时跳过本轮，有排队任务时先消费并结束本轮，仅在队列起初为空时主动检查一次上游。需要立即检查时，使用 Web 检查按钮或显式执行 `check`。
+
+```bash
 sudo systemctl enable --now codex-deploy-component-sync.timer
 ```
+
+分别用 `systemctl is-enabled` 和 `systemctl is-active` 核对每个触发器的开机启用状态和当前运行状态。要保留路径监听并停用自动检查，执行 `sudo systemctl disable --now codex-deploy-component-sync.timer`，等待已启动的任务结束。
 
 ## 3. 配置 HTTPS，验证公开路径
 
@@ -107,7 +119,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$BASE/releases/release-private.pem"  
 
 ## 4. 升级与恢复
 
-整个维护窗口内关闭公开访问，等现有安装与组件任务结束。操作前备份密钥、环境、签名制品和数据。在已审阅的新源码目录运行命令。源码摘要变化时，脚本会建立新版本目录，暂停已启用的触发器，遇到正在运行的签名进程会拒绝切换。随后停止 Web，将离线数据库及 WAL 存入 `backups/`，安装匹配的单元，切换 `current` 并等待本地健康检查。新服务启动失败时会尝试恢复原代码和原数据库。切换或恢复成功后会重新启动先前处于活动状态的触发器。
+整个维护窗口内关闭公开访问，等现有安装与组件任务结束。操作前备份密钥、环境、签名制品和数据。在已审阅的新源码目录运行命令。源码摘要变化时，脚本会建立新版本目录，暂停当前正在运行的触发器。队列、定时检查或初始化服务仍在工作时会拒绝切换。随后停止 Web，将离线快照存入 `backups/`，安装单元，切换 `current` 并等待本地健康检查。新服务启动失败时会尝试恢复原代码、数据库和生效的组件清单及签名。切换或恢复成功后仅重启先前运行的触发器，开机启用状态不变。已启用但已停止的定时器仍保持停止。恢复失败时保持全部写入进程离线。
 
 ```bash
 sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight
@@ -118,7 +130,7 @@ sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 
 `preflight` 和 `upgrade` 会按 `X.Y.Z` 的三个数字逐项比较已安装版本和候选源码的 `VERSION`。若版本较旧或无法识别，脚本会在创建新环境或停服前拒绝操作。同版本的源码摘要有变化时可以更新。恢复较早版本必须用 `rollback` 指定匹配的代码和数据库快照，并显式传入 `--accept-data-loss`。
 
-完整的 `backups/SNAPSHOT_ID/` 包含 `snapshot.json`、`version`、`deploy.db`，以及捕获时存在的 `deploy.db-wal` 和 `deploy.db-journal`。格式版本 1 的清单将快照 ID 与保留的代码目录、已验证的源码摘要绑定，记录各文件的大小和 SHA-256，用 `null` 明确标注缺失项。临时索引 `deploy.db-shm` 不封存，由 SQLite 重建。请保留原目录名及全部文件，由 root 私有保管。校验和可以发现文件变化，清单可信度取决于目录保护措施。
+完整的 `backups/SNAPSHOT_ID/` 包含 `snapshot.json`、`version`、`deploy.db`，以及捕获时存在的 `deploy.db-wal` 和 `deploy.db-journal`。数据库有 `ACTIVE` 组件记录时，快照顶层还必须有 `components.json` 和 `components.json.sig`。没有 `ACTIVE` 记录时，两份文件都应缺省。格式版本 1 的清单将快照 ID 与保留的代码目录、已验证的源码摘要绑定，记录各文件的大小和 SHA-256，用 `null` 明确标注缺失项。临时索引 `deploy.db-shm` 不封存，由 SQLite 重建。请保留原目录名及全部文件，由 root 私有保管。校验和可以发现文件变化，清单可信度取决于目录保护措施。
 
 `rollback` 会在**停服前**核对清单、保留的代码和 SQLite 数据。替换现有数据前再次检查，自动恢复也走相同的校验流程。SQLite 只打开带有原日志的临时副本，校验完整性、核心表和迁移版本。请为暂存和检查副本预留空间。即使主库完整性检查通过，部分已提交记录仍可能只在 WAL 中。旧快照没有清单、文件缺失或多出、摘要不符时，工具会拒绝恢复。请找回完整原件或使用另行验证的备份。切勿补造清单、丢弃日志或混用不同快照的文件。
 
@@ -131,7 +143,9 @@ sudo nginx -t && sudo systemctl reload nginx
 sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 ```
 
-还原数据库会丢失其后的写入，可能恢复已领取的令牌或旧会话。保持站点离线。如果已经接收过新请求，必须先核对这些记录。内置快照不包含密钥、环境、Nginx 和 `releases/`，务必另做加密备份。不要让旧代码直接打开已迁移的新数据库。
+若恢复到由路径和定时器共用一个 `sync` 服务的旧版本，本版维护工具会继续分离两个入口。安装的队列服务带 `sync --no-empty-check`，只有受定时器状态约束的服务使用旧版的裸 `sync`。保留的旧源码不变。后续维护仍使用已审阅的新版 `center_host.py`，手动消费时启动队列服务。旧版 CLI 直接运行 `sync` 仍可能检查上游。
+
+还原数据库会丢失其后的写入，可能恢复已领取的令牌或旧会话。保持站点离线。如果已经接收过新请求，必须先核对这些记录。密钥、环境、Nginx 和完整的 `releases/` 目录应另做加密备份。升级快照从该目录中仅复制生效的组件清单和签名。不要让旧代码直接打开已迁移的新数据库。
 
 `verify --require-runtime` 和 `activate --require-runtime` 会检查当前白名单、文件权限、Python 语法、双语资源、依赖版本和模板公钥。历史版本的白名单如有差异，可用普通 `verify` 核对签名和哈希。请为回退保留与之匹配的部署中心代码。
 
@@ -147,11 +161,12 @@ sudo -u codex-deploy-sync "$PY" -I -B "$TOOLS/release.py" activate --require-run
 
 ## 迁移 v3 部署中心
 
-请使用**另一台新主机**，保持原有 HTTPS 地址。将原虚拟机作为回退点，不要在旧的非受管目录上覆盖安装。关闭入口，等待已有安装和组件任务结束，记下原来启用的触发器，停止旧进程。导出一致的 SQLite 备份、原环境文件、四个 PEM 文件和签名制品。请在旧主机上使用已审阅的新源码和 Python 3.10+ 运行导出工具。以下示例使用原有标准路径，每次使用新的私有目录。确认同步进程和引导任务均已结束，导出完成前持续暂停发布及全部写入。
+请使用**另一台新主机**，保持原有 HTTPS 地址。将原虚拟机作为回退点，不要在旧的非受管目录上覆盖安装。关闭入口，等待已有安装和组件任务结束，记下原来启用的触发器，停止旧进程。导出一致的 SQLite 备份、原环境文件、四个 PEM 文件和签名制品。请在旧主机上使用已审阅的新源码和 Python 3.10+ 运行导出工具。以下示例使用原有标准路径，每次使用新的私有目录。确认队列、定时检查和初始化服务均已结束。旧主机可能没有独立定时检查服务，继续前请确认每个已安装的服务均已停止。导出完成前持续暂停发布及全部写入。
 
 ```bash
 sudo systemctl stop codex-deploy-component-sync.timer codex-deploy-component-sync.path
-sudo systemctl is-active codex-deploy-component-sync.service  # wait until inactive
+sudo systemctl is-active codex-deploy-component-sync.service \
+  codex-deploy-component-scheduled.service codex-deploy-component-bootstrap.service
 sudo systemctl stop codex-deploy.service
 B=/root/center-export
 sudo mkdir -m 0700 "$B"
@@ -172,11 +187,11 @@ sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight --public-base
 sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-url "$BASE" --from-backup /root/center-export
 ```
 
-`preflight` 和 `install` 在暂存源码或创建账户前核对封存清单与 SQLite 副本，导入时还会复查暂存数据。旧导出没有清单，或导出目录意外出现 WAL、SHM 或回滚日志时，请从完好的原主机重新导出。导入程序要求旧版双引号格式的环境文件、匹配的密钥对、独立完整的数据库及已签名的网关和组件清单。保留原密码哈希、主密钥、令牌保护密钥、数据库、可信密钥与验证通过的发布历史。服务路径按新布局重建，额外环境变量不会被带入，请独立审阅并重新应用自定义配置。首次 Web 启动时，正常数据库迁移只作用于新副本。生成新安装命令前，务必先发布匹配的 4.x 网关，重复上述校验，并检查一份旧模板与一个已有客户端。迁移失败时隔离新主机，恢复旧机的服务、原触发器和流量。不能让两套数据库同时对外服务。
+`preflight` 和 `install` 在暂存源码或创建账户前核对封存清单与 SQLite 副本，导入时还会复查暂存数据。旧导出没有清单，或导出目录意外出现 WAL、SHM 或回滚日志时，请从完好的原主机重新导出。导入程序要求旧版双引号格式的环境文件、匹配的密钥对、独立完整的数据库及已签名的网关制品。必须包含 `releases/latest.json`、`releases/latest.json.sig` 及对应版本的清单、签名和压缩包。仅在数据库有 `ACTIVE` 组件记录时，才必须同时提供 `releases/components.json` 和 `releases/components.json.sig`，且内容须与该记录匹配。无生效记录时两份文件都应缺省，在开放安装前完成组件初始化。保留原密码哈希、主密钥、令牌保护密钥、数据库、可信密钥与验证通过的发布历史。服务路径按新布局重建，额外环境变量不会被带入，请独立审阅并重新应用自定义配置。首次 Web 启动时，正常数据库迁移只作用于新副本。生成新安装命令前，务必先发布匹配的 4.x 网关，重复上述校验，并检查一份旧模板与一个已有客户端。迁移失败时隔离新主机，恢复旧机的服务、原触发器和流量。不能让两套数据库同时对外服务。
 
 ### 快照的恢复范围
 
-升级快照包含当前生效的组件清单和签名。回滚时会同时恢复它们和对应的 SQLite 记录。若当前版本归档已被清理，可以通过已验证的清单和签名补回。若归档内容冲突，恢复会中止。数据库存在活跃组件时，缺失签名组件对的旧快照不能直接恢复。尚未发布任何组件的部署中心仍可迁移。回滚不会改变已部署主机上的网关软件或个人工作区。
+回滚会恢复 SQLite 记录对应的组件状态。回到未发布状态时移除线上组件清单和签名。有生效版本时同时恢复已验证的清单和签名，若该版本的归档已被清理，还可用这两份文件补回。若归档内容冲突，恢复会中止。数据库存在活跃组件时，缺失签名组件对的旧快照不能直接恢复。尚未发布任何组件的部署中心仍可迁移。回滚不会改变已部署主机上的网关软件或个人工作区。
 
 导出或升级前，先等签名进程核对并完成未结束的切换，再停止新请求和所有写入进程。若签名进程在切换前中断，下次运行会将遗留任务标为 `COMPONENT_SYNC_INTERRUPTED`。重新提交前请先核对当前版本和任务历史。网页写入触发文件失败时会撤销本次入队。若无法确认结果，请刷新任务历史后再决定是否重试。
 
@@ -188,7 +203,7 @@ sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-u
 - 登录失败时核对 HTTPS 域名和路径、Cookie 与反向代理头。出现 502 时检查 `sudo journalctl -u codex-deploy.service -n 60 --no-pager` 和回环健康接口。不要分享未经脱敏的日志。
 - 权限报错时用 `stat` 核对私钥和 SQLite 数据库，检查 `systemctl cat codex-deploy.service`。不要授权 Web 读取发布私钥或改成 root 运行。
 - 用 `--locale zh-CN --help` 或 `--locale en --help` 查看帮助。`CODEX_TG_LANGUAGE` 优先于系统语言，未知语言回退英文。`--json` 保留原有字段名和状态码。
-- 停用时先撤下 Nginx 的两个 `include`，验证并重新加载，禁用活动触发器，等签名进程结束，再执行 `sudo systemctl disable --now codex-deploy.service`。仅移除 `/etc/systemd/system/` 下已确认属于部署中心的服务单元，再运行 `sudo systemctl daemon-reload`。在确认备份和保留策略之前，保留 `/opt/codex-deploy`、`/etc/codex-deploy.env` 和禁止登录的服务账户。已安装的网关可以继续运行，但无法通过该中心下载版本或同步模板。
+- 停用时先撤下 Nginx 的两个 `include`，验证并重新加载，禁用并停止两个触发器，等三个组件服务全部结束，再执行 `sudo systemctl disable --now codex-deploy.service`。仅移除 `/etc/systemd/system/` 下已确认属于部署中心的服务单元，再运行 `sudo systemctl daemon-reload`。在确认备份和保留策略之前，保留 `/opt/codex-deploy`、`/etc/codex-deploy.env` 和禁止登录的服务账户。已安装的网关可以继续运行，但无法通过该中心下载版本或同步模板。
 
 ## 官方参考
 

@@ -174,6 +174,8 @@ def test_grant_check_refuses_invalid_storage_and_root(tmp_path: Path, monkeypatc
     assert mode_guard.main([str(database)]) == 2
     (tmp_path / "extra-link").hardlink_to(database)
     assert mode_guard.main([str(database)]) == 2
+    monkeypatch.setattr(mode_guard, "pending", lambda _: True)
+    assert mode_guard.main([str(database)]) == mode_guard.BUSY_EXIT != 1
     monkeypatch.setattr(mode_guard, "pending", lambda _: False)
     assert mode_guard.main([str(database)]) == 0
     monkeypatch.setattr(mode_guard.os, "geteuid", lambda: 0)

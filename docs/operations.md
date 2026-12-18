@@ -12,7 +12,7 @@ sudo python3 -I installer/self_host.py mode
 sudo systemctl status codex-tg.service --no-pager
 ```
 
-Check for `CODEX_TG_SELFTEST_OK`, the expected version, the correct engines and a healthy database. The default health listener is `127.0.0.1:17654`. Keep it private. In the owner's private chat, run `/status` and `/tasks`. These checks do not verify model access or credit. A task sent to an engine can use paid inference. Use the [maintenance sample](../examples/maintenance/README.md) for a small, verifiable first task.
+`CODEX_TG_SELFTEST_OK` appears during installation. For everyday checks, look for a zero exit status, the expected version and execution mode. The check waits up to 90 seconds after a restart and verifies service identity, the database and the enabled engines. The default health listener is `127.0.0.1:17654`. Keep it private. In the owner's private chat, run `/status` and `/tasks`. These checks do not verify model access or credit. A task sent to an engine can use paid inference. Use the [maintenance sample](../examples/maintenance/README.md) for a small, verifiable first task.
 
 ## Change credentials on the host
 

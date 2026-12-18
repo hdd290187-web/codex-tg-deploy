@@ -274,7 +274,12 @@ print("GATEWAY_VERSION=" + shlex.quote(data["gateway_version"]))
 print("RELEASE_MANIFEST_URL=" + shlex.quote(release_manifest_url))
 print("RELEASE_BASE_URL=" + shlex.quote(release_base))
 print("COMPONENTS_MANIFEST_URL=" + shlex.quote(components_url))
-print("CLAUDE_CONFIGURED=" + ("yes" if data.get("claude_api_key") else "no"))
+# A blank field from an older client must neither turn off the retained
+# runtime nor cause a fresh host to download an optional engine.
+choice = "yes" if data.get("claude_api_key") else "inherit"
+if data.get("claude_auth_mode") == "unconfigured":
+    choice = "no"
+print("CLAUDE_CONFIGURED=" + choice)
 PY
     )
     eval "$parsed_exports"

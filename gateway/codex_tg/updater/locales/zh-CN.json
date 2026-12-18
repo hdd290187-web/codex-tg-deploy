@@ -20,7 +20,7 @@
   "source.hook": "该 Bot 正在向其他服务转发消息。如需断开并保留待处理更新，请在本机执行 takeover --confirm-bot {bot}，再重新安装。",
   "source.taken": "已断开 @{bot} 的 webhook，保留了待处理更新。",
   "source.login": "请用 sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login --device-auth 以服务账户登录，然后重启 codex-tg.service。切勿复制 root 的登录凭据。",
-  "source.ok": "网关 {version} 已通过 127.0.0.1:{port} 健康检查。请先发送 /status，再让引擎概述工作区。模型请求可能产生费用。",
+  "source.ok": "网关 {version} 已通过 127.0.0.1:{port} 健康检查。请用所有者账号私聊发送 /status 和 /diagnose。提交任务前请核对凭据，模型请求可能产生费用。",
   "source.mode": "执行模式：{mode}。运行账户：codex-tg。工作区：{workspace}。",
   "source.revoked": "仍使用工作区模式，旧快照中的全权授权未恢复。",
   "source.request_unavailable": "Telegram 更新请求暂不可用。请在本机运行 sudo systemctl start codex-tg-update@normal.service 执行签名更新。",
@@ -127,5 +127,6 @@
   "source.pending_work": "请保持工作区模式。完成或取消待处理的任务、上传批次和运行中的目标，再核对收件箱后开启全权。",
   "source.queue_failed": "服务账户无法核验本机队列。开启全权前请先核对数据库及其权限。",
   "source.bot_conflict": "Bot ID 已变更。新 Bot 请单独安装。更换令牌时必须使用原 Bot 的新令牌。",
-  "source.choose_credentials": "无法安全判断应保留哪些凭据。请明确指定服务商，或在主机上重新绑定。"
+  "source.choose_credentials": "无法安全判断应保留哪些凭据。请明确指定服务商，或在主机上重新绑定。",
+  "source.login_status": "请用 sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login status 检查登录状态。如未登录，请用 codex-tg 账户完成设备登录并重启 codex-tg.service。"
 }

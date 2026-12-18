@@ -12,7 +12,7 @@ sudo python3 -I installer/self_host.py mode
 sudo systemctl status codex-tg.service --no-pager
 ```
 
-确认出现 `CODEX_TG_SELFTEST_OK`，版本、启用的引擎和数据库状态均符合预期。默认健康检查仅监听 `127.0.0.1:17654`，请勿对外开放。再用所有者账号私聊 Bot，发送 `/status` 和 `/tasks`。自检不会验证模型权限和剩余额度。真正提交任务可能产生费用。首次使用可按[维护样例](../examples/maintenance/README.zh-CN.md)核对结果。
+`CODEX_TG_SELFTEST_OK` 在安装自检时显示。日常检查以退出码 0、版本正确和执行模式符合预期为准。重启后检查会等待服务就绪，最长约 90 秒，并核验服务身份、数据库和已启用引擎。默认健康检查仅监听 `127.0.0.1:17654`，请勿对外开放。再用所有者账号私聊 Bot，发送 `/status` 和 `/tasks`。自检不会验证模型权限和剩余额度。真正提交任务可能产生费用。首次使用可按[维护样例](../examples/maintenance/README.zh-CN.md)核对结果。
 
 ## 在主机上换绑凭据
 

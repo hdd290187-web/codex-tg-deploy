@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from ..credentials import official_base_url, unique_json_object, validate_key, validate_url
-from . import host, io_ops, recovery, update_request
+from . import host, io_ops, mode_guard, recovery, update_request
 from .config_init import initialize_configurations, validate_bot_identity
 from .crypto import load_ed25519_public_key, verify_sha256_and_size
 from .io_ops import _fsync_dir, atomic_copy, atomic_write_bytes, switch_symlink
@@ -298,6 +298,8 @@ def check(paths: UpdaterPaths, *, version: str | None = None, attempts: int = 45
         ):
             print(text("source.request_unavailable"), file=sys.stderr)
     print(text("source.ok", version=expected, port=port))
+    if values.get("CODEX_TG_AUTH") == "login":
+        print(text("source.login_status"))
     print(text("source.mode", mode=values.get("CODEX_TG_EXECUTION_MODE", "workspace"), workspace=host.HOME / "workspaces"))
 
 
@@ -507,12 +509,19 @@ def retained_release(paths: UpdaterPaths, version: str, settings: Mapping[str, s
 
 def require_idle_for_grant(paths: UpdaterPaths) -> None:
     # Never open a service-controlled SQLite database as the root maintenance user.
-    result = subprocess.run(
-        [sys.executable, "-IBS", str(Path(__file__).with_name("mode_guard.py")), str(paths.database_path)],
-        env={"PATH": host.SYSTEM_PATH, "LANG": "C.UTF-8"}, cwd=paths.data_dir,
-        stdin=subprocess.DEVNULL, capture_output=True, timeout=15, **host.service_identity(),
-    )
-    if result.returncode == 1:
+    env = {"PATH": host.SYSTEM_PATH, "LANG": "C.UTF-8"}
+    if sys.platform == "win32" and "SYSTEMROOT" in os.environ:
+        # CPython 3.10 on Windows needs SystemRoot to initialize its random source.
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+    try:
+        result = subprocess.run(
+            [sys.executable, "-IBS", str(Path(__file__).with_name("mode_guard.py")), str(paths.database_path)],
+            env=env, cwd=paths.data_dir, stdin=subprocess.DEVNULL, capture_output=True,
+            timeout=15, **host.service_identity(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("QUEUE_CHECK_FAILED") from None
+    if result.returncode == mode_guard.BUSY_EXIT:
         raise RuntimeError("PENDING_GATEWAY_WORK")
     if result.returncode:
         raise RuntimeError("QUEUE_CHECK_FAILED")
@@ -626,7 +635,7 @@ def perform(args: argparse.Namespace, paths: UpdaterPaths) -> None:
     if removed and args.action not in {"resume", "uninstall", "rollback"}:
         raise RuntimeError("RESUME_INSTALLATION_FIRST")
     if args.action == "check":
-        check(paths, attempts=2)
+        check(paths)
         return
     if args.action == "mode":
         change_mode(paths, args)
@@ -672,6 +681,12 @@ def perform(args: argparse.Namespace, paths: UpdaterPaths) -> None:
             # Refuse an identity change under the maintenance lock, before installing code or stopping the Gateway.
             claim = json.loads(args.claim.read_bytes(), object_pairs_hook=unique_json_object)
             validate_bot_identity(claim, old_settings, paths)
+            # A retained binary can outlive a deliberate Codex-only installation.
+            # Keep that choice on an update that omits Claude credentials.
+            if (args.action == "deploy" and not args.claude_bin
+                    and (claim.get("claude_auth_mode") == "unconfigured"
+                         or (not claim.get("claude_api_key") and old_settings.get("CODEX_TG_ENABLE_CLAUDE") == "0"))):
+                args.codex_only = True
         if old and (old[0] >= 3 or args.action == "upgrade" or (paths.current / ".venv").exists()):
             host.require_codex_upgrade(paths.current, host.installed_codex_version(args.stage))
         if args.public_key and paths.release_public_key.exists() and (

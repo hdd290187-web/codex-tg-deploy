@@ -7,7 +7,7 @@
 ## 首次安装
 
 1. 审阅本地源码及锁定版本的 `gateway/requirements.lock`。下文命令均在仓库根目录执行。请确保服务账户和其他不受信任的用户无法修改源码、Python 解释器及其上级目录。安装器会以 root 执行本地代码，通过 TLS 从 PyPI 安装指定版本的二进制 wheel 包。源码检出本身不带发布签名。
-2. 支持 Ubuntu 22.04、24.04 或 Debian 12、13，x86_64 或 arm64，Python 3.10 及以上。需要时通过系统包管理器安装 `ca-certificates git openssl python3 python3-venv passwd util-linux`。预检会检查平台、依赖、systemd、目录归属、账户冲突和回环端口，无需联网或修改系统。
+2. 支持 Ubuntu 22.04、24.04 或 Debian 12、13，x86_64 或 arm64，Python 3.10 及以上。下文使用 `sudo` 管理系统并切换到 `codex-tg` 账户登录。请先确认已安装 `sudo`。需要时通过系统包管理器安装 `ca-certificates git openssl python3 python3-venv passwd util-linux`。预检会检查平台、依赖、systemd、目录归属、账户冲突和回环端口，无需联网或修改系统。
 
 ```sh
 python3 -I installer/self_host.py preflight
@@ -27,6 +27,7 @@ sudo python3 -I installer/self_host.py install
 
 ```sh
 sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login --device-auth
+sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login status
 sudo systemctl restart codex-tg.service
 sudo python3 -I installer/self_host.py check
 ```
@@ -59,8 +60,16 @@ sudo python3 -I installer/self_host.py takeover --confirm-bot your_bot
 }
 ```
 
+请根据配置文件的内容选择一条命令。使用 API 密钥时执行
+
 ```sh
 sudo python3 -I installer/self_host.py install --auth api --config /root/gateway.json
+```
+
+如使用 CLI 登录，先从文件中移除 Codex 密钥和端点，再执行
+
+```sh
+sudo python3 -I installer/self_host.py install --auth login --config /root/gateway.json
 ```
 
 如需 Claude，在安装命令后追加 `--claude-bin /root/claude --claude-sha256 <独立核对过的64位十六进制摘要>`。私密 JSON 可设置 `claude_api_key` 和可选 `claude_base_url`，默认地址为 `https://api.anthropic.com`。需要兼容的 CLI。引擎不可用时不会自动切换为全权。安装成功后安全清理临时凭据文件。

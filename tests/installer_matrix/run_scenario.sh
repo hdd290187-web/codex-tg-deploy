@@ -499,6 +499,22 @@ for method in ("getMe", "getWebhookInfo", "setMyCommands", "sendMessage"):
 PY
     log "Mock Telegram API interactions verified (getMe/getWebhookInfo/setMyCommands/sendMessage)"
     assert_no_secrets_leaked "$LAST_DEPLOY_ID" "$LAST_CLAIM_TOKEN" /tmp/scenario-a-install.log
+    # A second one-time installer omits both modes and keys. It must preserve
+    # the installed runtime and login without fetching Claude a second time.
+    local old_claude
+    old_claude=$(readlink -f /opt/codex-tg/claude/current)
+    create_deployment "$CANDIDATE"
+    curl -fsSL --noproxy '*' "$LAST_INSTALL_URL" -o /tmp/a-reinstall.sh
+    if ! bash /tmp/a-reinstall.sh >/tmp/scenario-a-reinstall.log 2>&1; then
+        diagnostic_tail /tmp/scenario-a-reinstall.log >&2
+        fail 'A could not reinstall without explicit authentication fields'
+    fi
+    assert_no_secrets_leaked "$LAST_DEPLOY_ID" "$LAST_CLAIM_TOKEN" /tmp/scenario-a-reinstall.log
+    grep -qx 'CODEX_TG_AUTH="login"' /etc/codex-tg.env || fail 'A lost the retained login'
+    grep -qx 'CODEX_TG_ENABLE_CLAUDE="1"' /etc/codex-tg.env || fail 'A disabled the retained engine'
+    [ "$(readlink -f /opt/codex-tg/claude/current)" = "$old_claude" ] || fail 'A replaced the retained Claude CLI'
+    assert_health "$CANDIDATE"
+    log 'A preserved both engines and the CLI login during an unattended reinstall'
     real_check request
     snapshot_hashes /tmp/a-retained.json /etc/codex-tg.env /opt/codex-tg/data/credentials.json \
         /var/lib/codex-tg/.codex/config.toml /etc/codex-tg-release.pub

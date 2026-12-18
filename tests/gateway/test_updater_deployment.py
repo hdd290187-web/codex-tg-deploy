@@ -306,6 +306,45 @@ def test_policy_separates_terminal_locale_from_bot_and_blocks_template_escalatio
     assert "CODEX_TG_UNBOUND_API_KEY" not in deployment.apply_policy({"CODEX_TG_UNBOUND_API_KEY": SECRET}, previous={}, **kw)
 
 
+@pytest.mark.parametrize("locale", ["en", "zh-CN"])
+def test_check_after_restart_allows_slow_readiness_without_claiming_model_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], locale: str,
+) -> None:
+    from codex_tg.updater import probe
+
+    paths = isolated_paths(tmp_path)
+    (paths.root / "installation.json").write_bytes(b"{}")
+    deployment.write_env(paths.env_file, {"CODEX_TG_AUTH": "login", "CODEX_TG_ENABLE_CLAUDE": "0"})
+    monkeypatch.setenv("CODEX_TG_LANGUAGE", locale)
+    monkeypatch.setattr(deployment, "current_version", lambda _: "4.0.0")
+    elapsed = 0.0
+
+    def wait(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    def fetch(_url: str) -> str:
+        if elapsed < 3:
+            raise ConnectionRefusedError
+        return json.dumps({"version": "4.0.0", "db": True, "gateway": "ok",
+                           "engines": {"codex": {"healthy": True, "detail": "Login required"}}})
+
+    def health(version: str, **kw: Any) -> dict[str, Any]:
+        return probe.wait_healthy(version, check_service_active=lambda: True, fetch_health=fetch, sleeper=wait, **kw)
+
+    monkeypatch.setattr(deployment, "wait_healthy", health)
+    deployment.perform(argparse.Namespace(action="check"), paths)
+    output = capsys.readouterr().out
+    assert 3 <= elapsed <= 10
+    assert "4.0.0" in output and "/status" in output and "/diagnose" in output
+    assert "login status" in output and "summary of the workspace" not in output and "概述工作区" not in output
+    assert "CODEX_TG_SELFTEST_OK" not in output
+    deployment.write_env(paths.env_file, {"CODEX_TG_AUTH": "api_key", "CODEX_TG_ENABLE_CLAUDE": "0"})
+    deployment.perform(argparse.Namespace(action="check"), paths)
+    api_output = capsys.readouterr().out
+    assert "login status" not in api_output and "/status" in api_output
+
+
 def test_mode_fails_closed_on_enable_and_revocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _, pub = _gen_keypair(tmp_path)
     paths = _build_paths(tmp_path, pub)
@@ -358,6 +397,25 @@ def test_live_gateway_blocks_grant_and_uninstall_before_mutation(
         deployment.perform(args, paths)
         assert parse_env_file(paths.env_file)["CODEX_TG_EXECUTION_MODE"] == "workspace"
         assert events == ["restart", "health"]
+
+
+@pytest.mark.parametrize("code", [1, 2, -1, 64])
+def test_grant_inspector_process_failures_are_not_reported_as_a_busy_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int,
+) -> None:
+    import subprocess
+
+    paths = isolated_paths(tmp_path)
+    monkeypatch.setattr(host, "service_identity", lambda: {})
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-no-inheritance")
+
+    def failed(cmd: list[str], *, env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        assert "OPENAI_API_KEY" not in env and "-IBS" in cmd
+        return subprocess.CompletedProcess(cmd, code, b"", b"synthetic launch failure")
+
+    monkeypatch.setattr(deployment.subprocess, "run", failed)
+    with pytest.raises(RuntimeError, match="^QUEUE_CHECK_FAILED$"):
+        deployment.require_idle_for_grant(paths)
 
 
 def test_full_access_aborts_if_work_is_queued_when_gateway_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1092,6 +1150,32 @@ def test_fresh_deploy_without_credentials_requires_explicit_login(
     else:
         assert not vault.current_ref("codex")
         assert not vault.get("codex").get("api_key")
+
+
+@pytest.mark.parametrize(("enabled", "disconnect", "expected"), [("0", False, "0"), ("1", False, "1"), ("1", True, "0")])
+def test_deploy_with_no_claude_key_preserves_intent_even_with_a_retained_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: str, disconnect: bool, expected: str,
+) -> None:
+    fake_host(monkeypatch)
+    paths = isolated_paths(tmp_path)
+    args = signed_unconfigured(tmp_path, paths)
+    versions = paths.claude_dir / "versions"
+    versions.mkdir(parents=True, exist_ok=True)
+    executable = versions / "2.1.332"
+    executable.write_bytes(b"synthetic executable")
+    executable.chmod(0o755)
+    deployment.switch_symlink(paths.claude_dir / "current", executable)
+    values = parse_env_file(paths.env_file)
+    values["CODEX_TG_ENABLE_CLAUDE"] = enabled
+    deployment.write_env(paths.env_file, values)
+    claim = json.loads(args.claim.read_bytes())
+    if disconnect:
+        claim["claude_auth_mode"] = "unconfigured"
+    args.claim.write_text(json.dumps(claim), encoding="utf-8")
+    make_stage(args.stage, "4.0.0")
+    deployment.perform(args, paths)
+    assert parse_env_file(paths.env_file)["CODEX_TG_ENABLE_CLAUDE"] == expected
+    assert (paths.claude_dir / "current").read_bytes() == b"synthetic executable"
 
 
 def test_redeploy_choice_distinguishes_omission_from_unconfigured_and_can_roll_back(

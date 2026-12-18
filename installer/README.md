@@ -7,7 +7,7 @@ Use a dedicated Linux machine with systemd and an administrator you trust. The 4
 ## First installation
 
 1. Review the checkout and its pinned `gateway/requirements.lock`. Run the commands from the repository root. Keep the checkout, Python interpreter and their parent directories out of reach of the service account and other untrusted users. The installer executes this local code as root. It installs exact package versions from PyPI over TLS, using binary wheels only. A source checkout has no release signature.
-2. Use Ubuntu 22.04 or 24.04, Debian 12 or 13, x86_64 or arm64, and Python 3.10 or newer. If packages are missing, install `ca-certificates git openssl python3 python3-venv passwd util-linux` with the host package manager. The preflight checks the platform, dependencies, systemd, directory ownership, account conflicts and loopback port. It makes no network requests or system changes.
+2. Use Ubuntu 22.04 or 24.04, Debian 12 or 13, x86_64 or arm64, and Python 3.10 or newer. The commands below use `sudo` for administration and to run the login helper as `codex-tg`. Install `sudo` first if needed. If packages are missing, install `ca-certificates git openssl python3 python3-venv passwd util-linux` with the host package manager. The preflight checks the platform, dependencies, systemd, directory ownership, account conflicts and loopback port. It makes no network requests or system changes.
 
 ```sh
 python3 -I installer/self_host.py preflight
@@ -27,6 +27,7 @@ sudo python3 -I installer/self_host.py install
 
 ```sh
 sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login --device-auth
+sudo -u codex-tg -H /usr/local/bin/codex-tg-codex login status
 sudo systemctl restart codex-tg.service
 sudo python3 -I installer/self_host.py check
 ```
@@ -59,8 +60,16 @@ For unattended setup, prepare an absolute, root-owned, private regular JSON file
 }
 ```
 
+Use **one** command matching your file. For an API key, use
+
 ```sh
 sudo python3 -I installer/self_host.py install --auth api --config /root/gateway.json
+```
+
+For CLI login, omit the Codex key and URL from the file, then use
+
+```sh
+sudo python3 -I installer/self_host.py install --auth login --config /root/gateway.json
 ```
 
 To include Claude, add `--claude-bin /root/claude --claude-sha256 <trusted-64-hex-digest>` to the install command. Verify the digest independently. Set `claude_api_key` and optionally `claude_base_url` in the private JSON. Its default is `https://api.anthropic.com`. A compatible CLI is required. An unavailable engine never causes an automatic switch to full permissions. Remove temporary secret files securely after a successful installation.

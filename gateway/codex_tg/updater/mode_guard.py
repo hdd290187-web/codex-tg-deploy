@@ -8,6 +8,9 @@ import stat
 import sys
 from pathlib import Path
 
+# Exit 1 may also mean the interpreter could not initialize.
+BUSY_EXIT = 23
+
 _PENDING = (
     "SELECT 1 FROM tasks WHERE status IN ('RECEIVING','QUEUED','RUNNING','STOPPING') LIMIT 1",
     "SELECT 1 FROM inbound_updates WHERE state IN ('RECEIVED','PROCESSING') LIMIT 1",
@@ -30,7 +33,7 @@ def main(argv: list[str]) -> int:
     if len(argv) != 1 or (hasattr(os, "geteuid") and os.geteuid() == 0):
         return 2
     try:
-        return int(pending(Path(argv[0])))
+        return BUSY_EXIT if pending(Path(argv[0])) else 0
     except (OSError, ValueError, sqlite3.Error):
         return 2
 

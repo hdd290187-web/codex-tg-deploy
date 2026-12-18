@@ -28,7 +28,7 @@ from codex_tg.updater.probe import current_version  # noqa: E402
 
 # The old version gets its own interpreter, module search path, synthetic environment and HOME.
 OLD_STATE = r'''
-import sys
+import os, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root / 'legacy/gateway'))
@@ -48,6 +48,17 @@ claim = dict(telegram_bot_token=f'{123456789}:SYNTHETIC_OFFLINE_FIXTURE_12345678
              claude_base_url='https://claude.example.invalid', claude_api_key='synthetic-claude-credential',
              codex_pre_instructions='Keep this instruction.', codex_pre_instructions_enabled=True)
 initialize_configurations(claim, paths=paths, env={})
+if os.name == 'nt':
+    # Historical v3.2.0 targeted Linux and wrote unquoted paths; escape Windows backslashes for POSIX env parsing.
+    quoted = []
+    for line in paths.env_file.read_text(encoding='utf-8').splitlines():
+        key, sep, value = line.partition('=')
+        if sep and '\\' in value and not value.startswith(('"', "'")):
+            escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+            quoted.append(f'{key}="{escaped}"')
+        else:
+            quoted.append(line)
+    paths.env_file.write_text('\n'.join(quoted) + '\n', encoding='utf-8')
 (paths.codex_home / 'auth.json').write_bytes(b'{"personal":"never-transfer"}')
 paths.uploads_dir.mkdir(parents=True, exist_ok=True)
 (paths.uploads_dir / 'saved.txt').write_bytes(b'original upload')

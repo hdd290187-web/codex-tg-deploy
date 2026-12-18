@@ -18,10 +18,15 @@ All notable changes to this project are documented in this file.
 - Start polling after the private binding challenge. Reject commands addressed to a different Bot. Enforce per-Topic directory checks and avoid silently repeating work after a restart.
 - Decline Codex goals carrying an unenforceable USD budget, including previously queued goals. Claude checks reported costs between turns. Use provider limits to cap spend.
 - Check recovery files and database integrity before rolling back. Separate a signed release publisher from the Web service and from unprivileged upstream compatibility probes.
+- Preserve existing engine bindings on reinstall when credentials are omitted. Explicit deactivation requires a separate choice. Retain upload policies, template merge bases and group batches from older versions.
+- Require confirmation when a file might already have been delivered. Reconcile interrupted component switches and validate the active signed pair and SQLite WAL before restoring the center.
+- Check the local queue before a full-access grant. Review [workspace sandbox prerequisites](docs/offline-flow.md) on Ubuntu 24.04 before relying on command execution.
 
 ### 中文摘要
 
 4.0.0 为未发布候选。Gateway 改用独立服务账号，默认限制工作区。升级前请停止任务，备份配置、数据库与旧版本，复核历史路径、凭据、权限和自定义模板。原有高权限不再默认为已授权。增加本地演示、单机源码安装、中英文切换与独立的 webhook 接管确认。Codex 可单独使用，Claude Code 可选。
+
+覆盖安装时，留空凭据会保留现有引擎绑定，停用需单独选择。迁移时保留上传期限、模板合并基线和旧群组批次。文件回执不确定时须确认后再发。部署中心恢复前会核对 SQLite 预写日志和已签名的组件清单，重启后会检查未完成的切换。开启全权前增加本地队列检查。Ubuntu 24.04 请先核对[工作区沙箱前提](docs/offline-flow.zh-CN.md)。
 
 [English migration and recovery](docs/operations.md) · [中文迁移与恢复](docs/operations.zh-CN.md) · [Installation test matrix](tests/installer_matrix/README.md)
 

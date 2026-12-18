@@ -241,6 +241,11 @@ def test_secret_scan_png_with_real_crc_and_compressed_pixels() -> None:
     end = chunk(b"IDAT", pixels) + chunk(b"IEND")
     name = "docs/assets/demo.png"
     assert not inspect_bytes(name, header + end)
+    versioned = "codex-tg-deploy-4.0.0/" + name
+    assert not inspect_bytes(versioned, header + end, archive=True)
+    assert "binary file" in inspect_bytes(versioned, header + end)
+    assert "binary file" in inspect_bytes("untrusted/" + name, header + end, archive=True)
+    assert "binary file" in inspect_bytes("codex-tg-deploy-4.0.0/other/" + name, header + end, archive=True)
     for malformed in (
         header + chunk(b"tEXt", b"Author\0private") + end,
         header + chunk(b"iTXt", b"Note\0\0\0\0\0hidden") + end,
@@ -249,6 +254,7 @@ def test_secret_scan_png_with_real_crc_and_compressed_pixels() -> None:
         header + end[:-1] + b"\0",
     ):
         assert any("PNG" in error for error in inspect_bytes(name, malformed))
+        assert any("PNG" in error for error in inspect_bytes(versioned, malformed, archive=True))
 
 
 def scan_archive(

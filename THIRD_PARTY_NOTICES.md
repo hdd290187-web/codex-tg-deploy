@@ -43,14 +43,18 @@ The [Gateway](gateway/requirements.lock), [Deployment Center](requirements-cente
 | License / 许可 | Packages / 包名 |
 | --- | --- |
 | MIT | `annotated-types`, `anyio`, `argon2-cffi`, `fastapi`, `h11`, `mypy`, `pydantic`, `pydantic-core`, `pytest`, `pytest-cov`, `ruff`, `tomli`, `tomlkit`, `typing-inspection` |
-| MIT and PSF License v2 for the included CPython code / 所含 CPython 代码另有 PSF v2 声明 | `exceptiongroup` |
+| MIT AND PSF-2.0 | `exceptiongroup` |
 | MIT-0 | `cffi` |
 | BSD-3-Clause | `httpcore`, `httpx`, `httpx2`, `idna`, `Jinja2`, `pycparser`, `uvicorn` |
-| Apache-2.0 | `openai-codex`, `openai-codex-cli-bin`, `opentelemetry-api`, `pytest-asyncio`, `python-multipart` |
+| Apache-2.0 | `coverage`, `openai-codex`, `openai-codex-cli-bin`, `opentelemetry-api`, `pytest-asyncio`, `python-multipart` |
 | Apache-2.0 OR BSD-3-Clause | `cryptography` |
 | Apache-2.0 OR BSD-2-Clause | `packaging` |
 | MPL-2.0 | `certifi` |
 | PSF-2.0 | `typing-extensions` |
+
+The `exceptiongroup` license file includes the MIT license and a Python Software Foundation License v2 notice for adapted CPython code. Keep both notices when redistributing that code.
+
+`exceptiongroup` 的许可文件包含 MIT 许可及适用于所改编 CPython 代码的 Python 软件基金会 v2 许可声明。再分发相关代码时请同时保留两项声明。
 
 ## Distribution boundaries · 分发边界
 

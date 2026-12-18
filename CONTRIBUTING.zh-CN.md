@@ -99,6 +99,8 @@ site_pkgs=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("pur
 
 分别使用 **Python 3.10 和 3.12**，在独立检出或作业中重复环境初始化及 `pip check`。测试 3.10 时将建环境的命令换成 `python3.10 -m venv .venv`。两套环境都要实际运行下方命令。网关和部署中心合计的覆盖率门槛为 80%，计入分支覆盖。保留既有门槛和有效断言。
 
+测试会在工作区沙箱中调用锁定版本的 Codex CLI，无需登录服务商。Ubuntu 24.04 可能拒绝设置回环接口并报 `RTM_NEWADDR`。请参照[一次性虚拟机验证步骤](docs/offline-flow.zh-CN.md)，保留系统限制。托管 CI 会在检出代码前按需加载 Ubuntu 发行版自带的 `bwrap-userns-restrict` 配置。两个 Python 版本都执行同样的用例和断言。
+
 ```bash
 .venv/bin/python -m pytest --ignore=tests/e2e_web --cov --cov-report=term-missing --cov-fail-under=80
 ```

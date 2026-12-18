@@ -99,6 +99,8 @@ site_pkgs=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("pur
 
 Repeat setup and `pip check` with Python **3.10 and 3.12** in separate clean checkouts or jobs. Use `python3.10 -m venv .venv` for the 3.10 job. Run this command in each. The 80% coverage gate includes branches across the Gateway and Deployment Center. Keep the threshold and existing assertions intact.
 
+The suite invokes the pinned Codex CLI in its workspace sandbox without a provider login. Ubuntu 24.04 may block loopback setup with `RTM_NEWADDR`. Check the [disposable VM procedure](docs/offline-flow.md) and keep the system restriction enabled. The hosted CI job loads Ubuntu’s packaged `bwrap-userns-restrict` profile when required. It does so before checkout. The same tests and assertions run on both Python versions.
+
 ```bash
 .venv/bin/python -m pytest --ignore=tests/e2e_web --cov --cov-report=term-missing --cov-fail-under=80
 ```

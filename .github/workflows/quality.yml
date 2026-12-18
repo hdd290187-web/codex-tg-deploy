@@ -70,7 +70,7 @@ jobs:
         run: .venv/bin/python scripts/check_project.py
 
   unit-and-coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -79,6 +79,21 @@ jobs:
       matrix:
         python-version: ["3.10", "3.12"]
     steps:
+      - name: Prepare the packaged workspace sandbox on this disposable hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          policy=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -r "$policy" && $(cat "$policy") == 1 ]]; then
+            # Use Ubuntu's stock confined bwrap policy. Leave global restrictions on.
+            test "${{ runner.environment }}" = github-hosted
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y --no-install-recommends bubblewrap apparmor-profiles
+            sudo -n apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+            sudo -n grep -Fxq 'bwrap (enforce)' /sys/kernel/security/apparmor/profiles
+            sudo -n grep -Fxq 'unpriv_bwrap (enforce)' /sys/kernel/security/apparmor/profiles
+            test "$(cat "$policy")" = 1
+          fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:

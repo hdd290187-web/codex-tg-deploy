@@ -75,11 +75,16 @@ def inspect_bytes(name: str, raw: bytes, *, archive: bool = False) -> list[str]:
         rb'-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=]{60}\n-----END PUBLIC KEY-----\n?', raw,
     )
     errors: list[str] = []
+    # A Git source archive has one versioned root directory. Apply the full
+    # screenshot content checks there, just as we do in a checkout.
+    document = path
+    if archive and path.parts and re.fullmatch(r"codex-tg-deploy-[0-9]+[.][0-9]+[.][0-9]+", path.parts[0]):
+        document = PurePosixPath(*path.parts[1:])
     if bad_name or (blocked and not public):
         errors.append('prohibited path')
     if len(raw) > LIMIT:
         errors.append('oversized file')
-    elif path.suffix == '.png' and path.parts[:2] == ('docs', 'assets'):
+    elif document.suffix == '.png' and document.parts[:2] == ('docs', 'assets'):
         if not clean_png(raw):
             errors.append('unexpected PNG metadata, structure or size')
     elif b'\0' in raw:

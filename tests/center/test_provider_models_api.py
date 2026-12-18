@@ -66,7 +66,7 @@ def test_provider_models_requires_auth_and_csrf(center_client: TestClient) -> No
     )
 
 
-def test_codex_bearer_probe_dedup_sort_filter_and_path_fallback(center_client: TestClient) -> None:
+def test_codex_bearer_probe_dedup_sort_filter_and_explicit_path(center_client: TestClient) -> None:
     csrf = login_and_get_csrf(center_client)
     headers = {"X-CSRF-Token": csrf}
     seen_requests: list[tuple[str, str]] = []
@@ -99,7 +99,7 @@ def test_codex_bearer_probe_dedup_sort_filter_and_path_fallback(center_client: T
         "/codex-deploy/api/provider/models",
         json={
             "engine": "codex",
-            "base_url": "https://relay.example.com/",
+            "base_url": "https://relay.example.com/v1/",
             "api_key": "sk-codex-probe-secret-999",
         },
         headers=headers,
@@ -117,7 +117,6 @@ def test_codex_bearer_probe_dedup_sort_filter_and_path_fallback(center_client: T
     assert items_by_id["gpt-6.2-sol"]["supported_endpoint_types"] == ["responses"]
     assert items_by_id["opus[1m]"]["display_name"] == "Opus 1M"
     assert seen_requests == [
-        ("https://relay.example.com/models", "Bearer sk-codex-probe-secret-999"),
         ("https://relay.example.com/v1/models", "Bearer sk-codex-probe-secret-999"),
     ]
 
@@ -155,14 +154,14 @@ def test_catalog_capabilities_do_not_infer_support_from_model_name(center_client
 
 
 def test_invalid_model_ids_are_distinct_from_empty_or_protocol_filtered_lists() -> None:
-    with pytest.raises(ValueError, match="没有有效的模型 ID"):
+    with pytest.raises(ValueError, match="provider.invalid_model_id"):
         _extract_model_page({"models": ["bad id", {"id": "../bad"}, None]}, "codex")
     assert _extract_model_page({"models": []}, "codex") == ([], False, None)
     incompatible = {"id": "other-model", "supported_endpoint_types": ["messages"]}
     assert _extract_model_page({"models": [incompatible]}, "codex") == ([], False, None)
 
 
-def test_claude_x_api_key_fallback_to_bearer_path_fallback_and_pagination(center_client: TestClient) -> None:
+def test_claude_x_api_key_single_path_no_credential_fallback_and_pagination(center_client: TestClient) -> None:
     csrf = login_and_get_csrf(center_client)
     headers = {"X-CSRF-Token": csrf}
 
@@ -224,7 +223,7 @@ def test_claude_x_api_key_fallback_to_bearer_path_fallback_and_pagination(center
     assert calls[0][3] == "2023-06-01"
     assert "after_id=cursor-page-1" in calls[1][0]
 
-    # 2. /v1/models 404 -> fallback to /models, and x-api-key 401 -> fallback to Bearer.
+    # A 404 must not move credentials to another path or authentication scheme.
     fallback_calls: list[tuple[str, bool, bool]] = []
 
     def fallback_handler(request: httpx.Request) -> httpx.Response:
@@ -251,14 +250,9 @@ def test_claude_x_api_key_fallback_to_bearer_path_fallback_and_pagination(center
     )
     assert r2.status_code == 200
     d2 = r2.json()
-    assert d2["ok"] is True
-    assert d2["models"] == ["opus[1m]", "sonnet"]
-    assert d2["endpoint"] == "https://relay-claude.example.com/models"
-    assert fallback_calls == [
-        ("/v1/models", True, False),
-        ("/models", True, False),
-        ("/models", False, True),
-    ]
+    assert d2["ok"] is False and d2["code"] == "provider.not_found"
+    assert d2["params"] == {"status": 404}
+    assert fallback_calls == [("/v1/models", True, False)]
 
 
 @pytest.mark.parametrize(
@@ -372,7 +366,7 @@ def test_provider_models_blocks_redirects_oversize_timeout_and_redacts_api_key(
     )
     assert r_redir.status_code == 200
     assert r_redir.json()["ok"] is False
-    assert "重定向" in r_redir.json()["error"]
+    assert r_redir.json()["code"] == "provider.redirect" and r_redir.json()["params"] == {"status": 302}
     assert len(redirect_hits) == 1
     assert secret_key not in r_redir.text
 
@@ -392,7 +386,7 @@ def test_provider_models_blocks_redirects_oversize_timeout_and_redacts_api_key(
         )
         assert r_auth.status_code == 200
         assert r_auth.json()["ok"] is False
-        assert "鉴权失败" in r_auth.json()["error"]
+        assert r_auth.json()["code"] == "provider.auth" and r_auth.json()["params"] == {"status": 401}
         assert secret_key not in r_auth.text
 
         r_short = center_client.post(
@@ -432,7 +426,7 @@ def test_provider_models_blocks_redirects_oversize_timeout_and_redacts_api_key(
     )
     assert r_to.status_code == 200
     assert r_to.json()["ok"] is False
-    assert "超时" in r_to.json()["error"]
+    assert r_to.json()["code"] == "provider.timeout"
 
     # 5. Response exceeding 2 MiB limit is rejected cleanly.
     def oversize_handler(_request: httpx.Request) -> httpx.Response:
@@ -446,7 +440,7 @@ def test_provider_models_blocks_redirects_oversize_timeout_and_redacts_api_key(
     )
     assert r_big.status_code == 200
     assert r_big.json()["ok"] is False
-    assert "2 MiB" in r_big.json()["error"]
+    assert r_big.json()["code"] == "provider.too_large" and r_big.json()["params"] == {"mib": 2}
 
     # 6. Invalid JSON and control characters in api_key.
     _attach_service(center_client, lambda _req: httpx.Response(200, text="<html>not json</html>"))
@@ -457,7 +451,7 @@ def test_provider_models_blocks_redirects_oversize_timeout_and_redacts_api_key(
     )
     assert r_bad_json.status_code == 200
     assert r_bad_json.json()["ok"] is False
-    assert "JSON" in r_bad_json.json()["error"]
+    assert r_bad_json.json()["code"] == "provider.invalid_json"
 
     r_ctrl = center_client.post(
         "/codex-deploy/api/provider/models",
@@ -521,7 +515,7 @@ async def test_read_page_catches_unicode_encode_error_and_redacts_secret() -> No
         )
     assert raw_secret not in str(exc_info.value)
     assert "中文秘密" not in str(exc_info.value)
-    assert "非法或非 ASCII" in str(exc_info.value)
+    assert str(exc_info.value) == "provider.invalid_key"
 
 
 class _FakePinnedStream(httpcore.AsyncNetworkStream):

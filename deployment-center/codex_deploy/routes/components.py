@@ -3,13 +3,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 from ..config import PREFIX
-from ..deps import AuthSession, get_component_sync, require_csrf, require_session
+from ..deps import AuthSession, CenterRoute, api_error, get_component_sync, require_csrf, require_session
 
-router = APIRouter()
+router = APIRouter(route_class=CenterRoute)
 
 
 class RollbackRequestBody(BaseModel):
@@ -49,10 +49,10 @@ async def trigger_component_rollback(
 ) -> dict[str, Any]:
     try:
         job = get_component_sync(request).request_rollback(body.release_id, requested_by="web")
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=exc.args[0]) from None
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except KeyError:
+        raise api_error(404, "error.notFound") from None
+    except ValueError:
+        raise api_error(400, "error.conflict") from None
     return {"ok": True, "job": job}
 
 
@@ -64,5 +64,5 @@ async def component_job_detail(
 ) -> dict[str, Any]:
     job = get_component_sync(request).get_job(job_id)
     if job is None:
-        raise HTTPException(status_code=404, detail="组件同步任务不存在")
+        raise api_error(404, "error.notFound")
     return job

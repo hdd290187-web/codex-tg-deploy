@@ -5,6 +5,7 @@ import asyncio
 import contextvars
 import ipaddress
 import json
+import re
 import socket
 import ssl
 import time
@@ -15,9 +16,9 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpcore
 import httpx
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from ..security import redact
+from ..config import resolve_endpoint, validated_base_url
 
 MAX_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024
 MAX_PAGES: Final[int] = 20
@@ -62,16 +63,18 @@ class ProviderServiceError(RuntimeError):
 class ProviderModelsRequest(BaseModel):
     """Request payload for testing provider connectivity and listing available models."""
 
+    model_config = ConfigDict(extra="forbid")
     engine: Literal["codex", "claude"]
-    base_url: str = Field(min_length=1, max_length=512)
-    api_key: str = Field(min_length=1, max_length=4096)
+    auth_mode: Literal["official", "custom"] | None = None
+    base_url: str = Field(default="", max_length=512)
+    api_key: str = Field(min_length=1, max_length=4096, repr=False)
 
     @field_validator("base_url")
     @classmethod
     def clean_base_url(cls, value: str) -> str:
         cleaned = value.strip()
-        if not cleaned or any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
-            raise ValueError("Base URL 格式无效")
+        if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
+            raise ValueError("provider.invalid_url")
         return cleaned
 
     @field_validator("api_key")
@@ -83,15 +86,8 @@ class ProviderModelsRequest(BaseModel):
             or not cleaned.isascii()
             or any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 for ch in cleaned)
         ):
-            raise ValueError("API Key 包含非法或非 ASCII 字符")
+            raise ValueError("provider.invalid_key")
         return cleaned
-
-
-def _safe_error(text: str, api_key: str) -> str:
-    cleaned = redact(text, api_key)
-    if api_key and api_key in cleaned:
-        cleaned = cleaned.replace(api_key, "[REDACTED]")
-    return cleaned.strip()[:300]
 
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -134,20 +130,18 @@ async def _resolve_and_verify_public_ips(
     try:
         resolved_ips = list(await dns_resolver(hostname, port))
     except OSError:
-        raise ProviderServiceError(400, "域名无法解析，请检查中转站地址") from None
+        raise ProviderServiceError(400, "provider.blocked") from None
     if not resolved_ips:
-        raise ProviderServiceError(400, "域名未解析到有效公网 IP 地址")
+        raise ProviderServiceError(400, "provider.blocked")
 
     validated: list[str] = []
     for ip_text in resolved_ips:
         try:
             addr = ipaddress.ip_address(ip_text)
         except ValueError:
-            raise ProviderServiceError(400, "域名解析结果包含无效 IP 地址") from None
+            raise ProviderServiceError(400, "provider.blocked") from None
         if _is_forbidden_ip(addr):
-            raise ProviderServiceError(
-                400, "出于 SSRF 安全防护，禁止探测解析到内网、回环或云元数据地址的域名"
-            )
+            raise ProviderServiceError(400, "provider.blocked")
         canonical = str(addr)
         if canonical not in validated:
             validated.append(canonical)
@@ -173,7 +167,7 @@ class _PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
     async def _resolve_public_ips(self, host: str, port: int) -> tuple[str, ...]:
         normalized = host.strip().lower().rstrip(".")
         if not normalized:
-            raise ProviderServiceError(400, "Base URL 缺少有效主机名")
+            raise ProviderServiceError(400, "provider.blocked")
 
         try:
             literal_ip = ipaddress.ip_address(normalized)
@@ -181,13 +175,13 @@ class _PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
             literal_ip = None
         if literal_ip is not None:
             if _is_forbidden_ip(literal_ip):
-                raise ProviderServiceError(400, "出于 SSRF 安全防护，禁止探测内网、回环或保留 IP 地址")
+                raise ProviderServiceError(400, "provider.blocked")
             return (str(literal_ip),)
 
         if normalized in FORBIDDEN_HOSTNAMES or any(
             normalized.endswith(suffix) for suffix in FORBIDDEN_HOSTNAME_SUFFIXES
         ):
-            raise ProviderServiceError(400, "出于 SSRF 安全防护，禁止探测本地或内网主机名")
+            raise ProviderServiceError(400, "provider.blocked")
 
         pinned = _PINNED_IPS_VAR.get()
         if pinned is not None and pinned[0] == normalized and pinned[1] == port and pinned[2]:
@@ -226,7 +220,7 @@ class _PinnedPublicNetworkBackend(httpcore.AsyncNetworkBackend):
         timeout: float | None = None,
         socket_options: Iterable[SocketOption] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        raise ProviderServiceError(400, "出于 SSRF 安全防护，禁止探测本地 Unix Socket")
+        raise ProviderServiceError(400, "provider.blocked")
 
     async def sleep(self, seconds: float) -> None:
         await self._delegate.sleep(seconds)
@@ -256,29 +250,19 @@ class _PinnedPublicTransport(httpx.AsyncHTTPTransport):
 
 def _validate_provider_url(raw_url: str) -> tuple[str, str, int, str, bool]:
     """Validate strict HTTPS URL syntax and static host/IP SSRF rules."""
-    if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in raw_url):
-        raise ProviderServiceError(400, "中转站地址不能包含空白或控制字符")
-    parsed = urlsplit(raw_url)
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
-        raise ProviderServiceError(400, "中转站连通测试仅支持 HTTPS 地址")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ProviderServiceError(400, "Base URL 不能包含凭据、查询参数或片段")
-
-    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not hostname:
-        raise ProviderServiceError(400, "Base URL 缺少有效主机名")
-
     try:
-        port = 443 if parsed.port is None else parsed.port
+        parsed = urlsplit(validated_base_url(raw_url))
     except ValueError:
-        raise ProviderServiceError(400, "Base URL 端口无效") from None
-    if port < 1 or port > 65535:
-        raise ProviderServiceError(400, "Base URL 端口无效")
+        raise ProviderServiceError(400, "provider.blocked") from None
+    if parsed.scheme != "https":
+        raise ProviderServiceError(400, "provider.blocked")
+    hostname = parsed.hostname or ""
+    port = parsed.port or 443
 
     if hostname in FORBIDDEN_HOSTNAMES or any(
         hostname.endswith(suffix) for suffix in FORBIDDEN_HOSTNAME_SUFFIXES
     ):
-        raise ProviderServiceError(400, "出于 SSRF 安全防护，禁止探测本地或内网主机名")
+        raise ProviderServiceError(400, "provider.blocked")
 
     is_ip_literal = False
     try:
@@ -288,45 +272,24 @@ def _validate_provider_url(raw_url: str) -> tuple[str, str, int, str, bool]:
     if ip_obj is not None:
         is_ip_literal = True
         if _is_forbidden_ip(ip_obj):
-            raise ProviderServiceError(400, "出于 SSRF 安全防护，禁止探测内网、回环或保留 IP 地址")
+            raise ProviderServiceError(400, "provider.blocked")
 
     normalized_path = parsed.path.rstrip("/")
     return parsed.netloc, hostname, port, normalized_path, is_ip_literal
 
 
-def _build_candidate_urls(engine: Literal["codex", "claude"], netloc: str, base_path: str) -> list[str]:
-    cleaned_path = base_path.rstrip("/")
-    if cleaned_path.endswith("/v1"):
-        paths = [f"{cleaned_path}/models", f"{cleaned_path[:-3]}/models"]
-    elif engine == "codex":
-        paths = [f"{cleaned_path}/models", f"{cleaned_path}/v1/models"]
-    else:
-        paths = [f"{cleaned_path}/v1/models", f"{cleaned_path}/models"]
-
-    urls: list[str] = []
-    for path in paths:
-        normalized = path if path.startswith("/") else "/" + path
-        url = urlunsplit(("https", netloc, normalized, "", ""))
-        if url not in urls:
-            urls.append(url)
-    return urls
+def _catalog_url(engine: str, netloc: str, base_path: str) -> str:
+    # Respect the exact path selected by the operator, even on 401/404.
+    prefix = base_path.rstrip("/")
+    if engine == "claude" and not prefix.endswith("/v1"):
+        prefix += "/v1"
+    return urlunsplit(("https", netloc, f"{prefix}/models", "", ""))
 
 
-def _build_auth_headers(engine: Literal["codex", "claude"], api_key: str) -> list[dict[str, str]]:
+def _build_auth_headers(engine: str, api_key: str) -> dict[str, str]:
     if engine == "codex":
-        return [{"Authorization": f"Bearer {api_key}", "Accept": "application/json"}]
-    return [
-        {
-            "x-api-key": api_key,
-            "anthropic-version": ANTHROPIC_VERSION,
-            "Accept": "application/json",
-        },
-        {
-            "Authorization": f"Bearer {api_key}",
-            "anthropic-version": ANTHROPIC_VERSION,
-            "Accept": "application/json",
-        },
-    ]
+        return {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
+    return {"x-api-key": api_key, "anthropic-version": ANTHROPIC_VERSION, "Accept": "application/json"}
 
 
 def _extract_model_page(payload: object, engine: str) -> tuple[list[dict[str, Any]], bool, str | None]:
@@ -346,15 +309,15 @@ def _extract_model_page(payload: object, engine: str) -> tuple[list[dict[str, An
         elif isinstance(payload.get("models"), list):
             raw_entries = payload["models"]
         else:
-            raise ValueError("中转站返回的模型列表格式无法识别")
+            raise ValueError("provider.invalid_response")
         if payload.get("has_more") is True:
             raw_last = payload.get("last_id")
             if not isinstance(raw_last, str) or not raw_last.strip():
-                raise ValueError("中转站模型目录缺少分页标记")
+                raise ValueError("provider.pagination")
             has_more = True
             last_id = raw_last.strip()
     else:
-        raise ValueError("中转站返回的模型列表格式无法识别")
+        raise ValueError("provider.invalid_response")
 
     assert isinstance(raw_entries, list)
     items: list[dict[str, Any]] = []
@@ -379,12 +342,16 @@ def _extract_model_page(payload: object, engine: str) -> tuple[list[dict[str, An
             ]
         items.append(item)
     if raw_entries and not has_valid_id:
-        raise ValueError("中转站模型目录没有有效的模型 ID")
+        raise ValueError("provider.invalid_model_id")
     return items, has_more, last_id
 
 
 class _UpstreamError(RuntimeError):
-    """Internal typed error carrying a redacted user-facing Chinese failure reason."""
+    """Internal code with safe parameters only."""
+
+    def __init__(self, code: str, **params: int) -> None:
+        super().__init__(code)
+        self.params = params
 
 
 class ProviderModelsService:
@@ -430,147 +397,109 @@ class ProviderModelsService:
             async with self._client.stream(
                 "GET",
                 url,
-                headers=headers,
+                headers={**headers, "Accept-Encoding": "identity", "Cookie": ""},
                 params=params,
                 follow_redirects=False,
                 timeout=self._timeout_seconds,
             ) as resp:
                 status_code = resp.status_code
                 if 300 <= status_code < 400:
-                    raise _UpstreamError(
-                        f"中转站返回重定向响应（HTTP {status_code}），出于安全策略已拒绝跟随"
-                    )
+                    raise _UpstreamError("provider.redirect", status=status_code)
+                if status_code != 200:
+                    return status_code, None, ""
+                if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise _UpstreamError("provider.invalid_response")
                 chunks: list[bytes] = []
                 total = 0
                 async for chunk in resp.aiter_bytes():
                     total += len(chunk)
                     if total > MAX_RESPONSE_BYTES:
-                        raise _UpstreamError("中转站模型列表响应超过 2 MiB 限制")
+                        raise _UpstreamError("provider.too_large", mib=MAX_RESPONSE_BYTES // 1024**2)
                     chunks.append(chunk)
                 raw_bytes = b"".join(chunks)
-        except (_UpstreamError, ProviderServiceError):
-            raise
-        except UnicodeEncodeError as exc:
-            detail = _safe_error(f"UnicodeEncodeError: {exc.reason}", api_key)
-            raise _UpstreamError(f"请求头包含非法或非 ASCII 字符：{detail}") from None
+        except UnicodeEncodeError:
+            raise _UpstreamError("provider.invalid_key") from None
         except httpx.TimeoutException:
-            raise _UpstreamError("连接中转站超时，请检查地址与网络连通性") from None
-        except httpx.HTTPError as exc:
-            detail = _safe_error(f"{type(exc).__name__}: {exc}", api_key)
-            raise _UpstreamError(f"连接中转站失败：{detail}") from None
-
-        if status_code != 200:
-            snippet = _safe_error(raw_bytes.decode("utf-8", errors="replace"), api_key)[:160]
-            return status_code, None, snippet
-
+            raise _UpstreamError("provider.timeout") from None
+        except httpx.HTTPError:
+            raise _UpstreamError("provider.failed") from None
         try:
             parsed: object = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            raise _UpstreamError("中转站返回的模型列表不是有效 JSON") from None
+        except (ValueError, RecursionError):
+            raise _UpstreamError("provider.invalid_json") from None
         return status_code, parsed, ""
 
     async def fetch_models(self, req: ProviderModelsRequest) -> dict[str, Any]:
-        """Validate SSRF rules, pin resolved public IPs, probe ``/models``, and return normalized models."""
-        netloc, hostname, port, normalized_path, is_ip_literal = _validate_provider_url(req.base_url)
+        """Bound the whole discovery request, including pagination, DNS and slow responses."""
+        try:
+            return await asyncio.wait_for(self._fetch_catalog(req), timeout=self._timeout_seconds)
+        except asyncio.TimeoutError:
+            raise ProviderServiceError(400, "provider.timeout") from None
+
+    async def _fetch_catalog(self, req: ProviderModelsRequest) -> dict[str, Any]:
+        try:
+            base = validated_base_url(req.base_url) if req.base_url else ""
+            _, base = resolve_endpoint(req.engine, req.auth_mode, base, req.api_key)
+        except ValueError:
+            raise ProviderServiceError(400, "provider.blocked") from None
+        netloc, hostname, port, normalized_path, is_ip_literal = _validate_provider_url(base)
         if is_ip_literal:
             pinned_ips: tuple[str, ...] = (hostname,)
         else:
             pinned_ips = await _resolve_and_verify_public_ips(self._dns_resolver, hostname, port)
 
-        candidate_urls = _build_candidate_urls(req.engine, netloc, normalized_path)
-        header_variants = _build_auth_headers(req.engine, req.api_key)
+        url = _catalog_url(req.engine, netloc, normalized_path)
+        headers = _build_auth_headers(req.engine, req.api_key)
         started = time.monotonic()
 
         def _elapsed_ms() -> int:
             return max(0, int((time.monotonic() - started) * 1000))
 
-        def _fail(message: str) -> dict[str, Any]:
+        def _fail(code: str, **params: int) -> dict[str, Any]:
             return {
-                "ok": False,
-                "engine": req.engine,
-                "latency_ms": _elapsed_ms(),
-                "count": 0,
-                "models": [],
-                "items": [],
-                "error": _safe_error(message, req.api_key),
+                "ok": False, "engine": req.engine, "latency_ms": _elapsed_ms(),
+                "count": 0, "models": [], "items": [], "error": code, "code": code, "params": params,
             }
 
-        last_error = "中转站未返回可用模型列表"
         pin_token = _PINNED_IPS_VAR.set((hostname, port, pinned_ips))
         try:
-            for url in candidate_urls:
-                path_not_found = False
-                for idx, headers in enumerate(header_variants):
-                    try:
-                        status, payload, snippet = await self._read_page(url, headers, None, req.api_key)
-                    except _UpstreamError as exc:
-                        return _fail(str(exc))
-
-                    if status in {404, 405}:
-                        last_error = f"中转站未提供模型列表接口（HTTP {status}）"
-                        path_not_found = True
-                        break
-
-                    if status in {401, 403}:
-                        detail_part = f"：{snippet}" if snippet else ""
-                        last_error = f"中转站鉴权失败（HTTP {status}），请检查 API Key{detail_part}"
-                        if idx + 1 < len(header_variants):
-                            continue
-                        return _fail(last_error)
-
-                    if status != 200:
-                        detail_part = f"：{snippet}" if snippet else ""
-                        return _fail(f"中转站返回异常状态（HTTP {status}）{detail_part}")
-
-                    try:
-                        page_items, has_more, last_id = _extract_model_page(payload, req.engine)
-                    except ValueError as exc:
-                        return _fail(str(exc))
-
-                    merged: dict[str, dict[str, Any]] = {}
-                    for item in page_items:
-                        merged.setdefault(item["id"], item)
-
-                    seen_cursors: set[str] = set()
-                    pages = 1
-                    while has_more and last_id and pages < MAX_PAGES and last_id not in seen_cursors:
-                        seen_cursors.add(last_id)
-                        pages += 1
-                        try:
-                            next_status, next_payload, next_snippet = await self._read_page(
-                                url,
-                                headers,
-                                {"after_id": last_id},
-                                req.api_key,
-                            )
-                        except _UpstreamError as exc:
-                            return _fail(str(exc))
-                        if next_status != 200:
-                            detail_part = f"：{next_snippet}" if next_snippet else ""
-                            return _fail(f"拉取模型分页失败（HTTP {next_status}）{detail_part}")
-                        try:
-                            next_items, has_more, last_id = _extract_model_page(next_payload, req.engine)
-                        except ValueError as exc:
-                            return _fail(str(exc))
-                        for item in next_items:
-                            merged.setdefault(item["id"], item)
-
-                    if has_more:
-                        return _fail("中转站模型目录分页重复或超出上限")
-                    sorted_items = sorted(merged.values(), key=lambda entry: str(entry["id"]))
+            merged: dict[str, dict[str, Any]] = {}
+            seen_cursors: set[str] = set()
+            params = None
+            for _page in range(MAX_PAGES):
+                try:
+                    status, payload, _ = await self._read_page(url, headers, params, req.api_key)
+                except _UpstreamError as exc:
+                    return _fail(str(exc), **exc.params)
+                if status in {404, 405}:
+                    return _fail("provider.not_found", status=status)
+                if status in {401, 403}:
+                    return _fail("provider.auth", status=status)
+                if status != 200:
+                    return _fail("provider.failed", status=status)
+                try:
+                    items, has_more, cursor = _extract_model_page(payload, req.engine)
+                except (ValueError, TypeError, OverflowError, RecursionError):
+                    return _fail("provider.invalid_response")
+                # Never return reflected secrets as catalog entries or pagination markers.
+                if any(req.api_key in value for item in items for value in (
+                    item["id"], item["display_name"], *item.get("supported_endpoint_types", ()),
+                )):
+                    return _fail("provider.invalid_response")
+                for item in items:
+                    merged.setdefault(item["id"], item)
+                if not has_more:
+                    ordered = sorted(merged.values(), key=lambda entry: str(entry["id"]))
                     return {
-                        "ok": True,
-                        "engine": req.engine,
-                        "latency_ms": _elapsed_ms(),
-                        "count": len(sorted_items),
-                        "models": [str(item["id"]) for item in sorted_items],
-                        "items": sorted_items,
-                        "endpoint": url,
+                        "ok": True, "engine": req.engine, "latency_ms": _elapsed_ms(),
+                        "count": len(ordered), "models": [str(item["id"]) for item in ordered],
+                        "items": ordered, "endpoint": url,
                     }
-
-                if path_not_found:
-                    continue
+                if (not cursor or cursor in seen_cursors or req.api_key in cursor
+                        or not re.fullmatch(r"[A-Za-z0-9_./:+~-]{1,256}", cursor)):
+                    return _fail("provider.pagination")
+                seen_cursors.add(cursor)
+                params = {"after_id": cursor}
+            return _fail("provider.pagination")
         finally:
             _PINNED_IPS_VAR.reset(pin_token)
-
-        return _fail(last_error)

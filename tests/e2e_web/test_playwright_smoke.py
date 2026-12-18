@@ -1,6 +1,7 @@
 """Real Chromium headless E2E test for Codex TG Deployment Center UI and interactions."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import playwright.sync_api as sync_api
 import pytest
 import uvicorn
 from argon2 import PasswordHasher
@@ -35,8 +37,6 @@ from codex_deploy.services.component_sync import (
 )
 from codex_deploy.services.provider_service import ProviderModelsRequest, ProviderModelsService
 from codex_deploy.telegram import TelegramAPI
-
-sync_api = pytest.importorskip("playwright.sync_api")
 
 E2E_PASSWORD = "playwright-smoke-passphrase"
 _FAST_HASH = PasswordHasher(time_cost=1, memory_cost=16384, parallelism=1).hash(E2E_PASSWORD)
@@ -207,6 +207,9 @@ class LiveCenterHarness:
     r1_id: str
     r2_id: str
     allow_bind: list[bool] = field(default_factory=lambda: [False])
+    webhook: list[str] = field(default_factory=lambda: [""])
+    telegram_calls: list[str] = field(default_factory=list)
+    providers: list[tuple[str, str | None, str]] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -278,23 +281,37 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
         summary="沙箱自检未通过：Claude CLI 2.2.0 缺少 --autocompact / --forward-subagent-text",
     )
 
-    # Deterministic, controllable Telegram verification & binding.
+    # All Telegram calls terminate here. Exercise the real verify / recheck / delete flow.
     allow_bind = [False]
+    webhook = [""]
+    telegram_calls: list[str] = []
+    providers: list[tuple[str, str | None, str]] = []
 
-    async def fake_prepare(_self: TelegramAPI) -> tuple[dict[str, Any], int, bool]:
-        return {"id": 888001, "username": "e2e_ops_bot", "first_name": "E2E Ops Bot"}, 1, False
+    async def fake_call(_self: TelegramAPI, method: str, payload: dict[str, Any] | None = None) -> Any:
+        telegram_calls.append(method)
+        if method == "getMe":
+            return {"id": 888001, "username": "e2e_ops_bot", "first_name": "E2E Ops Bot", "is_bot": True}
+        if method == "getWebhookInfo":
+            return {"url": webhook[0]}
+        if method == "deleteWebhook":
+            assert payload == {"drop_pending_updates": False}
+            webhook[0] = ""
+            return True
+        raise AssertionError(f"Unexpected Telegram call {method}")
 
     async def fake_poll(_self: TelegramAPI, offset: int, challenge: str) -> tuple[int, int | None, int | None]:
+        telegram_calls.append("poll_start")
+        assert challenge and not webhook[0]
         if allow_bind[0]:
             return offset + 1, 10001, 10001
         return offset, None, None
 
-    monkeypatch.setattr(TelegramAPI, "prepare_binding", fake_prepare)
+    monkeypatch.setattr(TelegramAPI, "call", fake_call)
     monkeypatch.setattr(TelegramAPI, "poll_start", fake_poll)
 
-    # Deterministic ProviderModelsService.fetch_models mock for Codex & Claude probes.
     async def fake_fetch_models(_self: ProviderModelsService, req: ProviderModelsRequest) -> dict[str, Any]:
-        models = ["gpt-6.2-relay-pro", "gpt-6.2-sol"] if req.engine == "codex" else ["claude-opus-4-6[1m]", "sonnet"]
+        providers.append((req.engine, req.auth_mode, req.base_url))
+        models = ["example-codex-large", "example-codex-small"] if req.engine == "codex" else ["example-claude", "sonnet"]
         return {
             "ok": True,
             "engine": req.engine,
@@ -302,7 +319,11 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
             "count": len(models),
             "models": models,
             "items": [
-                {"id": m, "display_name": m, "capability_summary": "上下文 872,000 · 识图 支持 · 生图 未知 · 工具 不支持"}
+                {
+                    "id": m,
+                    "display_name": m,
+                    "capabilities": {"context_window": 872000, "image_input": True, "image_generation": None, "tools": False},
+                }
                 for m in models
             ],
             "endpoint": f"{req.base_url.rstrip('/')}/models",
@@ -373,6 +394,9 @@ def live_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Liv
             r1_id=r1_id,
             r2_id=r2_id,
             allow_bind=allow_bind,
+            telegram_calls=telegram_calls,
+            webhook=webhook,
+            providers=providers,
         )
     finally:
         stop_worker.set()
@@ -451,6 +475,109 @@ def _assert_responsive_csp_and_clean(page: Any, viewport: dict[str, int], label:
         assert raw_hits == [], f"{label} exposed raw English status words: {raw_hits}"
 
 
+VIEWPORTS = ((360, 800), (390, 844), (768, 1024), (1440, 900))
+
+
+def _isolate_browser(context: Any, live: LiveCenterHarness) -> list[str]:
+    external: list[str] = []
+
+    def local_only(route: Any) -> None:
+        if route.request.url.startswith(live.base_url + "/"):
+            route.continue_()
+        else:
+            external.append(route.request.resource_type)
+            route.abort()
+
+    context.route("**/*", local_only)
+    # Keep even synthetic commands out of the system clipboard.
+    context.add_init_script("""Object.defineProperty(navigator, 'clipboard', {value: {
+      writeText: async text => { window.lastCopyLength = text.length; }
+    }});""")
+    return external
+
+
+def _capture(page: Any, locale: str, name: str) -> None:
+    """Opt-in evidence from the live browser, with no synthetic credentials in the pixels."""
+    directory = os.environ.get("CODEX_TG_CENTER_SCREENSHOTS")
+    if not directory:
+        return
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    width = page.viewport_size["width"]
+    assert not page.locator('input[type="password"]').evaluate_all("els => els.some(el => !!el.value)")
+    assert not page.locator("#bot-start-link, #installer-source:visible").count()
+    text = page.locator("body").inner_text()
+    assert E2E_PASSWORD not in text and "/i/" not in text and "888001:" not in text
+    stamp = "Browser test · Synthetic data" if locale == "en" else "浏览器实测 · 合成数据"
+    # Put the evidence caption outside the application. Chromium's capture API does
+    # not touch styles, focus, or the viewport as full_page screenshots can do.
+    page.evaluate("""caption => {
+        const footer = document.createElement('footer');
+        footer.id = 'capture-caption'; footer.className = 'shell card-foot hint';
+        footer.textContent = caption; document.body.append(footer);
+    }""", stamp)
+    session = page.context.new_cdp_session(page)
+    try:
+        size = session.send("Page.getLayoutMetrics")["cssContentSize"]
+        result = session.send("Page.captureScreenshot", {
+            "format": "png", "captureBeyondViewport": True,
+            "clip": {"x": 0, "y": 0, "width": width, "height": size["height"], "scale": 1},
+        })
+        (target / f"{name}-{locale}-{width}.png").write_bytes(base64.b64decode(result["data"]))
+    finally:
+        session.detach()
+        page.evaluate("document.getElementById('capture-caption').remove()")
+
+
+@pytest.mark.parametrize("locale", ["en", "zh-CN"])
+def test_bilingual_responsive_pages(live_center: LiveCenterHarness, locale: str) -> None:
+    with sync_api.sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        context = browser.new_context(locale=locale, color_scheme="light", reduced_motion="reduce")
+        errors = _isolate_browser(context, live_center)
+        try:
+            page = context.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+            page.on("response", lambda resp: errors.append(str(resp.status)) if resp.status >= 400 else None)
+            page.goto(live_center.base_url + "/", wait_until="networkidle")
+            for screen in ("login", "home", "config"):
+                if screen == "home":
+                    page.fill("#password", E2E_PASSWORD)
+                    page.click("#login-submit")
+                    sync_api.expect(page.locator("#component-check-btn")).to_be_enabled()
+                if screen == "config":
+                    page.locator('nav a[href$="/config"]').click()
+                    sync_api.expect(page.locator("#save-codex")).to_be_enabled()
+                assert page.locator("html").get_attribute("lang") == locale
+                assert page.locator("#locale").input_value() == locale
+                for width, height in VIEWPORTS:
+                    _assert_responsive_csp_and_clean(page, {"width": width, "height": height}, f"{screen}-{locale}-{width}")
+                    _capture(page, locale, screen)
+                if screen == "home":
+                    page.click("#toggle-step-2")
+                    page.click("#toggle-step-3")
+                    page.click("#toggle-step-4")
+                    for width, height in VIEWPORTS:
+                        _assert_responsive_csp_and_clean(page, {"width": width, "height": height}, f"home-expanded-{locale}-{width}")
+                    _capture(page, locale, "providers")
+                    for step in [2, 3, 4]:
+                        page.click(f"#toggle-step-{step}")
+                if screen != "login":
+                    page.click("#preferences")
+                    page.select_option("#theme", "dark")
+                    page.keyboard.press("Escape")
+                    assert page.locator("html").get_attribute("data-theme") == "dark"
+                    _capture(page, locale, screen + "-dark")
+                    page.click("#preferences")
+                    page.select_option("#theme", "light")
+                    page.keyboard.press("Escape")
+            assert not errors, errors
+        finally:
+            context.close()
+            browser.close()
+
+
 def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tmp_path: Path) -> None:
     console_errors: list[str] = []
     page_errors: list[str] = []
@@ -480,14 +607,15 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
 
     with sync_api.sync_playwright() as p:
         browser = _launch_chromium(p)
-        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        context = browser.new_context(viewport={"width": 1440, "height": 900}, locale="zh-CN")
+        external = _isolate_browser(context, live_center)
         try:
             # 1) Login page: zero empty error hole, password visibility toggle, error handling, login.
             tab1 = context.new_page()
             attach_listeners(tab1)
             tab1.goto(f"{live_center.base_url}/", wait_until="networkidle")
             sync_api.expect(tab1.locator("#login-form")).to_be_visible()
-            sync_api.expect(tab1.locator(".auth-brand-meta p")).to_have_text("运维控制台 · 管理员登录")
+            sync_api.expect(tab1.locator(".auth-brand-meta .eyebrow")).to_have_text("管理员登录")
             sync_api.expect(tab1.locator("#login-error")).to_be_hidden()
             assert tab1.locator("#login-error").bounding_box() is None
 
@@ -531,8 +659,11 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             assert tab1.locator("#toggle-legacy-migrate").get_attribute("aria-expanded") == "false"
             sync_api.expect(tab1.locator("#panel-legacy-migrate")).to_be_hidden()
 
-            sync_api.expect(tab1.locator("#step-2-summary")).to_contain_text("gpt-6.3-astra")
-            assert tab1.input_value("#effort") == "xhigh"
+            sync_api.expect(tab1.locator("#step-2-summary")).to_contain_text("引擎默认值")
+            assert tab1.input_value("#model") == "default"
+            assert tab1.input_value("#base-url") == "https://api.openai.com/v1"
+            assert tab1.input_value("#codex-provider") == "official"
+            assert tab1.input_value("#effort") == "medium"
             sync_api.expect(tab1.locator("#step-3-summary")).to_contain_text("sonnet")
             sync_api.expect(tab1.locator("#generate")).to_be_disabled()
             sync_api.expect(tab1.locator("#generate-hint")).to_contain_text("请先完成步骤 1")
@@ -547,6 +678,8 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#panel-legacy-migrate")).to_be_visible()
             sync_api.expect(tab1.locator("#migrate-command")).to_have_text(expected_migrate_cmd)
             tab1.click("#copy-migrate-command")
+            sync_api.expect(tab1.locator("#confirm-body")).to_contain_text("备份")
+            tab1.click("#confirm-accept")
             sync_api.expect(tab1.locator("#copy-migrate-command")).to_contain_text("已复制", timeout=3000)
             _assert_responsive_csp_and_clean(tab1, {"width": 1440, "height": 900}, "home-migrate-expanded-desktop")
             _assert_responsive_csp_and_clean(tab1, {"width": 390, "height": 844}, "home-migrate-expanded-mobile")
@@ -615,9 +748,14 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验失败", timeout=5000)
             sync_api.expect(tab2.locator("#codex-valid-errors")).to_contain_text("supports_websockets")
 
-            assert 'review_model = "gpt-6.2-sol"' in original_codex
-            assert "model_context_window = 872000" in original_codex
-            updated_codex = original_codex.replace('model = "gpt-6.3-astra"', 'model = "gpt-6.3-astra-e2e"')
+            assert 'model_provider = "codex_tg"' in original_codex
+            assert 'sandbox_mode = "workspace-write"' in original_codex
+            assert 'base_url = "https://api.openai.com/v1"' in original_codex
+            assert "model_context_window =" not in original_codex
+            assert "model_auto_compact_token_limit =" not in original_codex
+            assert "review_model =" not in original_codex
+            assert "danger-full-access" not in original_codex
+            updated_codex = original_codex.replace('model_reasoning_effort = "medium"', 'model_reasoning_effort = "high"', 1)
             tab2.fill("#codex", updated_codex)
             sync_api.expect(tab2.locator("#codex-valid")).to_contain_text("校验通过", timeout=5000)
 
@@ -633,11 +771,13 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             tab2.fill("#codex-note", "调整默认模型为 e2e")
             tab2.click("#save-codex")
             sync_api.expect(tab2.locator("#codex-version")).to_contain_text("v1", timeout=5000)
+            sync_api.expect(tab1.locator("#effort")).to_have_value("high")
+            sync_api.expect(tab1.locator("#template-version")).to_contain_text("v1")
             sync_api.expect(tab2.locator("#codex-history")).to_have_value("1")
             sync_api.expect(tab2.locator("#rollback-codex")).to_be_disabled()
             sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
             sync_api.expect(tab2.locator("#config-error")).to_be_visible()
-            sync_api.expect(tab2.locator("#config-error-text")).to_contain_text("codex 模板已保存为 v1")
+            sync_api.expect(tab2.locator("#config-error-text")).to_contain_text("Codex 模板已保存为 v1")
             toast_pos = tab2.evaluate("() => window.getComputedStyle(document.getElementById('config-error')).position")
             assert toast_pos == "fixed", f"Toast must use position: fixed, got {toast_pos}"
             sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_hidden()
@@ -650,7 +790,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab2.locator("#codex-version")).to_have_text("v1")
             sync_api.expect(tab2.locator("#codex-dirty-dot")).to_be_visible(timeout=5000)
             sync_api.expect(tab2.locator("#codex-cursor")).to_have_text("行 1, 列 1")
-            assert 'model = "gpt-6.3-astra"' in tab2.input_value("#codex")
+            assert tab2.input_value("#codex") == original_codex
             assert tab2.locator("#codex-diff .diff-del").count() == 1
             assert tab2.locator("#codex-diff .diff-add").count() == 1
 
@@ -661,15 +801,20 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab2.locator("#codex-rollback-confirm")).to_be_visible()
             tab2.click("#codex-rollback-confirm-btn")
             sync_api.expect(tab2.locator("#codex-version")).to_contain_text("v2", timeout=5000)
+            sync_api.expect(tab1.locator("#effort")).to_have_value("medium")
+            tab1.click("#toggle-step-2")
+            tab1.select_option("#effort", "low")
+            tab1.click("#toggle-step-2")
             sync_api.expect(tab2.locator("#codex-history")).to_have_value("2")
             sync_api.expect(tab2.locator("#rollback-codex")).to_be_disabled()
-            assert 'model = "gpt-6.3-astra"' in tab2.input_value("#codex")
+            assert tab2.input_value("#codex") == original_codex
 
             # Switch to Claude Code tab -> verify cursor at 行 1, 列 1, Gateway CLI managed flags callout, edit & save.
             tab2.click("#tab-claude")
             sync_api.expect(tab2.locator("#pane-claude")).to_be_visible()
             sync_api.expect(tab2.locator("#pane-codex")).to_be_hidden()
             sync_api.expect(tab2.locator("#claude-cursor")).to_have_text("行 1, 列 1")
+            tab2.locator("#pane-claude details summary").click()
             sync_api.expect(tab2.locator("#pane-claude")).to_contain_text("--autocompact")
             sync_api.expect(tab2.locator("#pane-claude")).to_contain_text("--forward-subagent-text")
             original_claude = tab2.input_value("#claude")
@@ -681,6 +826,8 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             tab2.fill("#claude-note", "升级推理强度至 max")
             tab2.click("#save-claude")
             sync_api.expect(tab2.locator("#claude-version")).to_contain_text("v1", timeout=5000)
+            sync_api.expect(tab1.locator("#claude-effort")).to_have_value("max")
+            sync_api.expect(tab1.locator("#effort")).to_have_value("low")
             sync_api.expect(tab2.locator("#claude-history")).to_have_value("1")
             sync_api.expect(tab2.locator("#rollback-claude")).to_be_disabled()
 
@@ -689,6 +836,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#panel-step-2")).to_be_visible()
 
             # Half-paired credentials show immediate inline error & block submit cleanly.
+            tab1.select_option("#codex-provider", "custom")
             tab1.fill("#base-url", "https://relay.example.invalid/v1")
             sync_api.expect(tab1.locator("#codex-pair-error")).to_be_visible()
             sync_api.expect(tab1.locator("#codex-pair-error")).to_contain_text("API Key")
@@ -702,15 +850,17 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#codex-probe-result")).to_contain_text("2 个模型")
             sync_api.expect(tab1.locator("#codex-capabilities")).to_contain_text("能力未知")
             codex_select_opts = tab1.locator("#codex-model-select option").all_text_contents()
-            assert any("gpt-6.2-relay-pro" in o for o in codex_select_opts), codex_select_opts
-            assert any("gpt-6.2-astra" in o for o in codex_select_opts), codex_select_opts
-            tab1.select_option("#codex-model-select", "gpt-6.2-relay-pro")
-            assert tab1.input_value("#model") == "gpt-6.2-relay-pro"
+            assert any("example-codex-large" in o for o in codex_select_opts), codex_select_opts
+            assert any("default" in o for o in codex_select_opts), codex_select_opts
+            tab1.select_option("#codex-model-select", "example-codex-large")
+            assert tab1.input_value("#model") == "example-codex-large"
             sync_api.expect(tab1.locator("#codex-capabilities")).to_contain_text("上下文 872,000")
             tab1.fill("#base-url", "https://another.example.invalid/v1")
             sync_api.expect(tab1.locator("#codex-capabilities")).to_be_hidden()
-            assert "gpt-6.2-relay-pro" not in tab1.locator("#codex-model-select").inner_text()
+            assert "example-codex-large" not in tab1.locator("#codex-model-select").inner_text()
             tab1.fill("#base-url", "https://relay.example.invalid/v1")
+            assert tab1.input_value("#api-key") == ""
+            tab1.fill("#api-key", "synthetic-codex-reentered")
             tab1.select_option("#effort", "max")
 
             # Expand Step 3: verify Chinese labels & Claude probe.
@@ -718,6 +868,7 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#panel-step-3")).to_be_visible()
             sync_api.expect(tab1.locator("#panel-step-3")).to_contain_text("默认模型")
             sync_api.expect(tab1.locator("#panel-step-3")).to_contain_text("推理强度")
+            tab1.select_option("#claude-provider", "custom")
             tab1.fill("#claude-base-url", "https://claude.example.invalid")
             tab1.fill("#claude-api-key", "sk-e2e-claude-12345")
             tab1.click("#claude-test-models")
@@ -746,7 +897,12 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             # Generate deployment command -> live progress + Start New Deployment reset!
             tab1.click("#generate")
             sync_api.expect(tab1.locator("#deployment")).to_be_visible(timeout=8000)
-            sync_api.expect(tab1.locator("#command")).to_contain_text("curl -fsSL")
+            sync_api.expect(tab1.locator("#command")).to_have_text("一次性命令已隐藏")
+            tab1.click("#show-command")
+            sync_api.expect(tab1.locator("#command")).to_contain_text("curl -fsSL --max-redirs 0")
+            sync_api.expect(tab1.locator("#command")).to_contain_text("sha256sum -c -")
+            tab1.click("#show-command")
+            assert "/i/" not in tab1.inner_text("body")
             sync_api.expect(tab1.locator("#deployment-state")).to_contain_text("待领取")
             sync_api.expect(tab1.locator("#deploy-progress")).to_be_visible()
             assert tab1.input_value("#bot-token") == ""
@@ -754,10 +910,15 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             assert tab1.input_value("#claude-api-key") == ""
 
             tab1.click("#new-deployment-btn")
+            sync_api.expect(tab1.locator("#confirm-dialog")).to_be_visible()
+            tab1.click("#confirm-accept")
             sync_api.expect(tab1.locator("#deployment")).to_be_hidden(timeout=5000)
+            sync_api.expect(tab1.locator("#effort")).to_have_value("medium")
+            sync_api.expect(tab1.locator("#claude-effort")).to_have_value("max")
             sync_api.expect(tab1.locator("#generate")).to_be_enabled(timeout=5000)
 
             # 6) Sidebar Components card: smart disabled rollback on active -> breaking check Chinese alert -> rollback to R1.
+            tab1.locator(".release-details summary").click()
             sync_api.expect(tab1.locator("#component-codex-version")).to_contain_text("0.174.0")
             sync_api.expect(tab1.locator("#component-claude-version")).to_contain_text("2.1.340")
             sync_api.expect(tab1.locator("#component-release-id")).to_contain_text(live_center.r2_id)
@@ -765,13 +926,13 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             sync_api.expect(tab1.locator("#component-alert")).to_be_hidden()
             # Initially active version R2 is selected -> rollback button smartly disabled with hint!
             sync_api.expect(tab1.locator("#component-rollback-btn")).to_be_disabled()
-            sync_api.expect(tab1.locator("#component-rollback-hint")).to_contain_text("当前已运行该版本")
+            sync_api.expect(tab1.locator("#component-rollback-hint")).to_contain_text("已是当前发布版本")
 
             # Click "立即检查": breaking candidate -> Chinese "自检已拦截" alert (NO raw English BLOCKED!).
             tab1.click("#component-check-btn")
             sync_api.expect(tab1.locator("#component-alert")).to_be_visible(timeout=10000)
             sync_api.expect(tab1.locator("#component-alert")).to_contain_text("自检已拦截")
-            sync_api.expect(tab1.locator("#component-alert")).to_contain_text("当前线上稳定基线未受影响")
+            sync_api.expect(tab1.locator("#component-alert")).to_contain_text("当前发布版本未受影响")
             sync_api.expect(tab1.locator("#component-alert")).to_contain_text("--autocompact")
             sync_api.expect(tab1.locator("#component-job-status")).to_contain_text("已拦截")
             assert "BLOCKED" not in tab1.locator("#component-alert").inner_text()
@@ -800,8 +961,354 @@ def test_deployment_center_full_browser_smoke(live_center: LiveCenterHarness, tm
             # Zero CSRF 403s, zero unexpected HTTP errors, zero console/page errors.
             assert [r for r in bad_responses if r[0] == 403] == [], f"Unexpected 403 CSRF errors: {bad_responses}"
             assert bad_responses == [], f"Unexpected HTTP errors: {bad_responses}"
+            assert not external, external
             assert page_errors == [], f"Uncaught page errors: {page_errors}"
             assert console_errors == [], f"Browser console errors: {console_errors}"
+        finally:
+            context.close()
+            browser.close()
+
+
+@pytest.mark.parametrize("locale", ["en", "zh-CN"])
+def test_first_install_and_webhook_consent(live_center: LiveCenterHarness, locale: str) -> None:
+    """From a foreign browser preference to a real (synthetic) installer claim and report."""
+    expect = sync_api.expect
+    en = locale == "en"
+    live_center.webhook[0] = "https://example.invalid/private/webhook-target"
+    with sync_api.sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        context = browser.new_context(locale="zh-CN" if en else "fr-FR", viewport={"width": 360, "height": 800})
+        errors = _isolate_browser(context, live_center)
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        page.on("response", lambda resp: errors.append(str(resp.status)) if resp.status >= 400 else None)
+        try:
+            page.goto(live_center.base_url + "/", wait_until="networkidle")
+            expect(page.locator("html")).to_have_attribute("lang", "zh-CN" if en else "en")
+            page.select_option("#locale", locale)
+            expect(page.locator("html")).to_have_attribute("lang", locale)
+            expect(page.locator("#login-submit")).to_have_text("Sign in" if en else "登录控制台")
+            page.click("#login-submit")
+            expect(page.locator("#login-error")).to_contain_text("administrator password" if en else "管理员访问密码")
+            page.fill("#password", E2E_PASSWORD)
+            page.press("#password", "Enter")
+            expect(page.locator("#verify-bot")).to_be_enabled()
+            page.reload(wait_until="networkidle")
+            assert page.locator("html").get_attribute("lang") == locale
+            assert "lang=" not in page.url
+            assert page.evaluate("!document.cookie.includes('codex_deploy_')")
+            assert page.input_value("#base-url") == "https://api.openai.com/v1"
+            assert not page.is_editable("#base-url")
+            assert page.input_value("#claude-api-key") == ""
+            assert page.locator('[value="full"]').count() == 0
+            page.fill("#bot-token", "888001:" + "A" * 30)
+            page.click("#verify-bot")
+            expect(page.locator("#confirm-dialog")).to_be_visible()
+            expect(page.locator("#confirm-cancel")).to_be_focused()
+            expect(page.locator("#confirm-title")).to_contain_text("@e2e_ops_bot")
+            expect(page.locator("#confirm-body")).to_contain_text("webhook")
+            assert "webhook-target" not in page.content()
+            assert live_center.telegram_calls == ["getMe", "getWebhookInfo"]
+            page.keyboard.press("Escape")
+            expect(page.locator("#bot-status")).to_contain_text("unchanged" if en else "未修改")
+            expect(page.locator("#generate")).to_be_disabled()
+            assert live_center.webhook[0]
+            page.reload(wait_until="networkidle")
+            expect(page.locator("#bot-status")).to_contain_text("Verify again" if en else "重新验证")
+            assert live_center.telegram_calls == ["getMe", "getWebhookInfo"]
+            live_center.allow_bind[0] = True
+            page.fill("#bot-token", "888001:" + "A" * 30)
+            page.click("#verify-bot")
+            expect(page.locator("#confirm-dialog")).to_be_visible()
+            page.click("#confirm-accept")
+            expect(page.locator("#generate")).to_be_enabled()
+            assert live_center.telegram_calls.count("deleteWebhook") == 1
+            assert live_center.telegram_calls[-4:] == ["getMe", "getWebhookInfo", "deleteWebhook", "poll_start"]
+            assert not live_center.webhook[0]
+            page.click("#toggle-step-2")
+            page.fill("#api-key", "synthetic-official-example")
+            page.click("#codex-test-models")
+            expect(page.locator("#codex-probe-result")).to_contain_text("2 models" if en else "2 个模型")
+            assert live_center.providers == [("codex", "official", "https://api.openai.com/v1")]
+            page.select_option("#codex-model-select", "example-codex-large")
+            expect(page.locator("#codex-capabilities")).to_contain_text("872,000")
+            expect(page.locator("#codex-capabilities")).to_contain_text("Unknown" if en else "未知")
+            page.select_option("#codex-provider", "custom")
+            assert page.input_value("#api-key") == page.input_value("#base-url") == ""
+            assert "example-codex-large" not in page.locator("#codex-model-select").inner_text()
+            page.fill("#base-url", "https://provider.example.invalid/v1")
+            page.fill("#api-key", "synthetic-custom-example")
+            page.select_option("#codex-provider", "official")
+            assert page.input_value("#api-key") == ""
+            assert page.input_value("#base-url") == "https://api.openai.com/v1"
+            page.fill("#api-key", "synthetic-official-example")
+            page.fill("#model", "example-codex-small")
+            # Language changes should not silently discard entered secrets.
+            page.select_option("#locale", "zh-CN" if en else "en")
+            expect(page.locator("#confirm-dialog")).to_be_visible()
+            page.click("#confirm-cancel")
+            assert page.input_value("#locale") == locale
+            assert page.input_value("#api-key") == "synthetic-official-example"
+            with page.expect_response(lambda r: r.url.endswith("/api/deployments") and r.request.method == "POST") as response:
+                page.click("#generate")
+            assert response.value.status == 200
+            created = response.value.json()
+            request = response.value.request.post_data_json
+            assert request["expected_bot_id"] == 888001 and request["expected_user_id"] == 10001
+            assert created["installer_sha256"] in created["command"]
+            raw_token = re.search(r"/i/([a-zA-Z0-9_-]+)", created["command"])
+            assert raw_token and len(raw_token[1]) == 43
+            expect(page.locator("#deployment")).to_be_visible()
+            expect(page.locator(".feed-id")).to_have_count(1)
+            assert raw_token[1] not in page.content()
+            assert page.input_value("#bot-token") == page.input_value("#api-key") == ""
+            page.click("#review-command")
+            expect(page.locator("#installer-source")).to_contain_text("[REDACTED]")
+            assert raw_token[1] not in page.content()
+            page.click("#review-command")
+            page.click("#copy-command")
+            expect(page.locator("#confirm-body")).to_contain_text("credentials" if en else "凭据")
+            assert page.evaluate("!window.lastCopyLength")
+            page.click("#confirm-cancel")
+            assert page.evaluate("!window.lastCopyLength")
+            page.click("#copy-command")
+            page.click("#confirm-accept")
+            expect(page.locator("#copy-command")).to_contain_text("Copied" if en else "已复制")
+            assert page.evaluate("window.lastCopyLength") == len(created["command"])
+            assert page.evaluate("!JSON.stringify([localStorage,sessionStorage]).includes('synthetic-')")
+            assert page.evaluate("v => !JSON.stringify([localStorage,sessionStorage]).includes(v)", raw_token[1])
+            with httpx.Client(base_url=live_center.base_url + "/", trust_env=False) as installer:
+                result = installer.post(f"api/install/claim/{raw_token[1]}", json={})
+                assert result.status_code == 200
+                claim = result.json()
+                assert claim["execution_mode"] == "workspace"
+                assert claim["codex_auth_mode"] == "official" and claim["base_url"] == "https://api.openai.com/v1"
+                assert claim["api_key"] == "synthetic-official-example" and claim["model"] == "example-codex-small"
+                assert claim["claude_auth_mode"] == "unconfigured"
+                assert not claim["claude_base_url"] and not claim["claude_api_key"]
+                assert installer.post(f"api/install/claim/{raw_token[1]}", json={}).status_code == 410
+                headers = {"Authorization": f"Bearer {claim['installation_token']}"}
+                path = "api/install/" + created["id"]
+                assert installer.post(path + "/progress", headers=headers, json={"stage": "SYSTEM"}).status_code == 200
+                expect(page.locator("#deployment-state")).to_have_text("Installing" if en else "安装中", timeout=8000)
+                expect(page.locator("#progress-list")).to_contain_text("Check system" if en else "检查系统")
+                expect(page.locator("#copy-command")).to_be_hidden()
+                assert installer.post(path + "/finish", headers=headers, json={"success": True}).status_code == 200
+            expect(page.locator("#deployment-state")).to_have_text("Installed" if en else "部署成功", timeout=8000)
+            expect(page.locator("#deployment-next")).to_contain_text("/start")
+            expect(page.locator("#recent-deployments-list")).to_contain_text("Installed" if en else "部署成功")
+            for width, height in ((390, 844), (1440, 900)):
+                _assert_responsive_csp_and_clean(page, {"width": width, "height": height}, f"home-progress-{width}")
+                _capture(page, locale, "installation")
+            page.click("#new-deployment-btn")
+            expect(page.locator("#generate")).to_be_enabled()
+            page.reload(wait_until="networkidle")
+            page.click(".feed-id")
+            expect(page.locator("#deployment-next")).to_contain_text("/start")
+            expect(page.locator("#install-controls")).to_be_hidden()
+            page.click("#new-deployment-btn")
+            page.click("#logout")
+            expect(page.locator("#login-form")).to_be_visible()
+            assert page.input_value("#locale") == locale
+            assert not errors, errors
+        finally:
+            context.close()
+            browser.close()
+
+
+@pytest.mark.parametrize("locale", ["en", "zh-CN"])
+def test_editor_accessibility_draft_recovery_and_preferences(live_center: LiveCenterHarness, locale: str) -> None:
+    expect = sync_api.expect
+    en = locale == "en"
+    with sync_api.sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        context = browser.new_context(locale=locale, viewport={"width": 390, "height": 844}, color_scheme="dark")
+        errors = _isolate_browser(context, live_center)
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        expected_401 = False
+
+        def check_console(message: Any) -> None:
+            if message.type == "error" and not (expected_401 and "401" in message.text):
+                errors.append(message.text)
+
+        page.on("console", check_console)
+        try:
+            page.goto(live_center.base_url + "/config", wait_until="networkidle")
+            assert page.locator("html").get_attribute("data-theme") == "system"
+            assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+            page.emulate_media(color_scheme="light", reduced_motion="reduce")
+            expect(page.locator("html[data-system-dark]")).to_have_count(0)
+            assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "light"
+            page.click("#preferences")
+            expect(page.locator("#theme")).to_be_focused()
+            page.select_option("#theme", "dark")
+            page.select_option("#timezone", "Asia/Shanghai")
+            page.keyboard.press("Escape")
+            expect(page.locator("#preferences")).to_be_focused()
+            page.fill("#password", E2E_PASSWORD)
+            page.press("#password", "Enter")
+            expect(page.locator("#save-codex")).to_be_enabled()
+            assert page.url.endswith("/config")
+            assert page.input_value("#timezone") == "Asia/Shanghai"
+            assert page.locator("html").get_attribute("data-theme") == "dark"
+            assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+            page.locator("#tab-codex").focus()
+            page.keyboard.press("ArrowRight")
+            expect(page.locator("#tab-claude")).to_be_focused()
+            expect(page.locator("#tab-claude")).to_have_attribute("aria-selected", "true")
+            draft = page.input_value("#claude").replace('"effortLevel": "high"', '"effortLevel": "max"')
+            page.fill("#claude", draft)
+            page.fill("#claude-note", "私有草稿 <not-an-element>")
+            expect(page.locator("#claude-dirty-dot")).to_be_visible()
+            page.locator("#tab-claude").focus()
+            page.keyboard.press("Home")
+            expect(page.locator("#tab-codex")).to_be_focused()
+            page.locator("#codex").focus()
+            page.keyboard.press("Escape")
+            page.keyboard.press("Tab")
+            expect(page.locator("#codex")).not_to_be_focused()
+            original = page.input_value("#codex")
+            page.fill("#codex", "[invalid")
+            expect(page.locator("#codex-valid-errors")).to_contain_text("Invalid syntax" if en else "语法无效")
+            expect(page.locator("#codex")).to_have_attribute("aria-invalid", "true")
+            page.click("#reset-default-codex")
+            expect(page.locator("#confirm-cancel")).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(page.locator("#confirm-dialog")).to_be_hidden()
+            assert page.input_value("#codex") == "[invalid"
+            # A literal note, including braces and markup, is data in either language.
+            note = "用户注释 {count} <strong>not markup</strong> & 'test'"
+            updated = original.replace('model_reasoning_effort = "medium"', 'model_reasoning_effort = "high"', 1)
+            page.fill("#codex", updated)
+            page.fill("#codex-note", note)
+            expect(page.locator("#codex-valid")).to_have_text("Valid" if en else "校验通过")
+            expect(page.locator("#codex-diff .diff-add")).to_have_count(1)
+            expect(page.locator("#codex-diff .diff-del")).to_have_count(1)
+            _assert_responsive_csp_and_clean(page, {"width": 360, "height": 800}, "config-dirty-mobile")
+            page.locator("#save-codex").evaluate("button => { button.click(); button.click(); }")
+            expect(page.locator("#codex-history")).to_have_value("1")
+            expect(page.locator("#save-codex")).to_be_enabled()
+            assert note in page.locator("#codex-history option").first.inner_text()
+            assert page.locator("#codex-history strong").count() == 0
+            assert page.input_value("#claude") == draft
+            assert page.input_value("#claude-note") == "私有草稿 <not-an-element>"
+            expect(page.locator("#claude-dirty-dot")).to_be_visible()
+            if page.is_visible("#toast-close"):
+                page.click("#toast-close")
+            page.locator("nav a").first.click()
+            expect(page.locator("#confirm-dialog")).to_be_visible()
+            page.click("#confirm-cancel")
+            assert page.url.endswith("/config")
+            context.set_offline(True)
+            expect(page.locator("#connection-status")).to_contain_text("offline" if en else "网络已断开")
+            context.set_offline(False)
+            expect(page.locator("#connection-status")).to_contain_text("Back online" if en else "网络已恢复")
+            page.click("#tab-claude")
+            expect(page.locator("#claude-valid.pill-success")).to_be_visible()
+            # A real expired session must not reload over unsaved work or leak server errors.
+            expected_401 = True
+            context.clear_cookies()
+            page.click("#validate-claude")
+            expect(page.locator("#session-error")).to_be_visible()
+            expect(page.locator("#session-error")).to_contain_text("Sign in" if en else "登录")
+            assert page.input_value("#claude") == draft
+            assert page.input_value("#claude-note") == "私有草稿 <not-an-element>"
+            assert not errors, errors
+        finally:
+            context.close()
+            browser.close()
+
+
+def test_cli_login_and_mismatched_installer(live_center: LiveCenterHarness) -> None:
+    """A local CLI login has no API credentials, and tampered previews block copying."""
+    live_center.allow_bind[0] = True
+    expect = sync_api.expect
+    with sync_api.sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        context = browser.new_context(locale="en", viewport={"width": 360, "height": 800})
+        errors = _isolate_browser(context, live_center)
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+        try:
+            page.goto(live_center.base_url + "/", wait_until="networkidle")
+            page.fill("#password", E2E_PASSWORD)
+            page.press("#password", "Enter")
+            page.fill("#bot-token", "888001:" + "C" * 30)
+            page.click("#verify-bot")
+            expect(page.locator("#generate")).to_be_enabled()
+            page.click("#toggle-step-2")
+            page.fill("#api-key", "synthetic-key-to-clear")
+            page.select_option("#codex-provider", "login")
+            expect(page.locator("#codex-login-hint")).to_be_visible()
+            for control in ("#base-url", "#api-key", "#codex-test-models"):
+                expect(page.locator(control)).to_be_hidden()
+            assert page.input_value("#base-url") == page.input_value("#api-key") == ""
+            with page.expect_response(lambda r: r.url.endswith("/api/deployments") and r.request.method == "POST") as response:
+                page.locator("#generate").evaluate("button => { button.click(); button.click(); }")
+            assert response.value.status == 200
+            payload = response.value.request.post_data_json
+            assert payload["codex_auth_mode"] == "login" and payload["claude_auth_mode"] == "unconfigured"
+            assert payload["base_url"] == payload["api_key"] == ""
+            assert not live_center.providers
+            expect(page.locator(".feed-id")).to_have_count(1)
+            page.route("**/codex-deploy/i/*", lambda route: route.fulfill(status=200, body="synthetic mismatch"))
+            page.click("#review-command")
+            expect(page.locator("#installer-source")).to_contain_text("differs from the recorded SHA-256")
+            expect(page.locator("#copy-command")).to_be_disabled()
+            expect(page.locator("#show-command")).to_be_disabled()
+            assert "synthetic mismatch" not in page.content()
+            assert page.evaluate("!window.lastCopyLength")
+            _assert_responsive_csp_and_clean(page, {"width": 360, "height": 800}, "home-review-failed")
+            assert not errors, errors
+        finally:
+            context.close()
+            browser.close()
+
+
+def test_template_preflight_without_tab_notifications(live_center: LiveCenterHarness) -> None:
+    """A suspended browser must review new defaults before creating a deployment."""
+    live_center.allow_bind[0] = True
+    expect = sync_api.expect
+    with sync_api.sync_playwright() as playwright:
+        browser = _launch_chromium(playwright)
+        context = browser.new_context(locale="en", viewport={"width": 390, "height": 844})
+        errors = _isolate_browser(context, live_center)
+        context.add_init_script("Object.defineProperty(window, 'BroadcastChannel', {value: undefined});")
+        page, editor = context.new_page(), context.new_page()
+        created = []
+        for tab in (page, editor):
+            tab.on("pageerror", lambda error: errors.append(str(error)))
+            tab.on("response", lambda resp: errors.append(str(resp.status)) if resp.status >= 400 else None)
+        page.on("request", lambda r: created.append(r.method) if r.url.endswith("/api/deployments") and r.method == "POST" else None)
+        try:
+            page.goto(live_center.base_url + "/", wait_until="networkidle")
+            page.fill("#password", E2E_PASSWORD)
+            page.press("#password", "Enter")
+            page.fill("#bot-token", "888001:" + "D" * 30)
+            page.click("#verify-bot")
+            expect(page.locator("#generate")).to_be_enabled()
+            page.click("#toggle-step-2")
+            page.fill("#model", "example-manual-choice")
+            page.fill("#api-key", "synthetic-local-input")
+            editor.goto(live_center.base_url + "/config", wait_until="networkidle")
+            expect(editor.locator("#save-codex")).to_be_enabled()
+            original = editor.input_value("#codex")
+            editor.fill("#codex", original.replace('model_reasoning_effort = "medium"', 'model_reasoning_effort = "high"', 1))
+            editor.click("#save-codex")
+            expect(editor.locator("#codex-version")).to_have_text("v1")
+            expect(page.locator("#effort")).to_have_value("medium")
+            page.click("#generate")
+            expect(page.locator("#form-error")).to_contain_text("Templates changed")
+            assert not created
+            expect(page.locator("#effort")).to_have_value("high")
+            expect(page.locator("#model")).to_have_value("example-manual-choice")
+            assert page.input_value("#api-key") == "synthetic-local-input"
+            page.click("#generate")
+            expect(page.locator("#deployment")).to_be_visible()
+            assert created == ["POST"] and not errors
         finally:
             context.close()
             browser.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import sys
 import threading
 import time
@@ -12,25 +13,39 @@ from pathlib import Path
 from typing import Any, Final
 
 import tomlkit
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
-from ..config import Settings
+from ..config import Settings, official_endpoint, validated_base_url
 from ..db import Database
-from ..security import load_ed25519_private_key, verify_ed25519_signature
+from ..i18n import t
+from ..security import load_ed25519_private_key, redact, verify_ed25519_signature
 
 CONFIG_TEMPLATE_MAX_BYTES: Final[int] = 1024 * 1024
 VALID_ENGINES: Final[tuple[str, str]] = ("codex", "claude")
-SECRET_KEY_MARKERS: Final[tuple[str, ...]] = (
-    "api_key",
-    "bot_token",
-    "password",
-    "secret",
-    "private_key",
-    "auth_token",
-    "access_token",
-    "bearer_token",
+_SENSITIVE_KEYS = re.compile(
+    r"(?:apikey|accesskey|privatekey|password|passwd|credentials?|secret|token$|cookie|authorization$)",
+    re.IGNORECASE,
 )
-SECRET_VALUE_MARKERS: Final[tuple[str, ...]] = ("sk-", "-----begin ")
+_SENSITIVE_TEXT = re.compile(
+    r"(?:\bsk-[A-Za-z0-9_-]+|-----BEGIN [^-]*PRIVATE KEY|\bBearer\s+\S+|(?<![0-9])[0-9]{6,15}:[A-Za-z0-9_-]{20,}"
+    r"|https?://[^/\s]+@|(?:password|api[-_]?key|token|secret)\s*[:=]\s*\S+)", re.IGNORECASE,
+)
+# Public signed templates must stay declarative. New CLI options require an explicit safety review.
+_CODEX_KEYS = frozenset({
+    "model_provider", "model", "review_model", "model_reasoning_effort", "plan_mode_reasoning_effort",
+    "model_reasoning_summary", "model_verbosity", "model_context_window", "model_auto_compact_token_limit",
+    "approval_policy", "sandbox_mode", "web_search", "features", "agents", "model_providers",
+    "hide_agent_reasoning", "show_raw_agent_reasoning", "personality", "mcp_servers",
+})
+_PROVIDER_KEYS = frozenset({
+    "name", "base_url", "env_key", "wire_api", "requires_openai_auth", "supports_websockets",
+    "websocket_connect_timeout_ms", "request_max_retries", "stream_max_retries", "stream_idle_timeout_ms",
+    "http_headers", "model_catalog_url",
+})
+_CLAUDE_KEYS = frozenset({
+    "model", "language", "effortLevel", "autoCompactEnabled", "autoMemoryEnabled", "fileCheckpointingEnabled",
+    "showThinkingSummaries", "permissions", "modelSettings", "mcpServers",
+})
 
 
 def _import_config_defaults() -> Any:
@@ -53,60 +68,144 @@ def default_config_template(engine: str) -> str:
     return str(_import_config_defaults().render_default_template(engine))
 
 
-def _scan_for_secrets(node: object, errors: list[str], *, path: tuple[str, ...] = ()) -> None:
+def _contains_secret(node: object, path: tuple[str, ...] = ()) -> bool:
     if isinstance(node, dict):
-        for key, child in node.items():
-            lowered = str(key).strip().lower()
-            if path == ("features",) and key == "api_key_model_discovery" and isinstance(child, bool):
+        for key, value in node.items():
+            if path == ("features",) and key == "api_key_model_discovery" and isinstance(value, bool):
                 continue
-            if (
-                lowered in {"authorization", "proxy-authorization", "x-api-key"}
-                or any(marker in lowered for marker in SECRET_KEY_MARKERS)
-            ):
-                errors.append("模板不能包含 API Key、Token、密码或私钥字段")
-            _scan_for_secrets(child, errors, path=(*path, str(key)))
-    elif isinstance(node, list):
-        for child in node:
-            _scan_for_secrets(child, errors, path=(*path, "[]"))
-    elif isinstance(node, str):
-        lowered_value = node.lower()
-        if any(marker in lowered_value for marker in SECRET_VALUE_MARKERS):
-            errors.append("模板疑似包含凭据")
+            if path[-1:] == ("http_headers",) and key == "x-openai-actor-authorization" and value == "true":
+                continue
+            name = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            if _SENSITIVE_KEYS.search(name) or _contains_secret(value, (*path, str(key))):
+                return True
+    if isinstance(node, list):
+        return any(_contains_secret(value, (*path, "[]")) for value in node)
+    return isinstance(node, str) and bool(_SENSITIVE_TEXT.search(node))
+
+
+def _history_for_web(row: dict[str, Any]) -> dict[str, Any]:
+    """Do not export credentials from old revisions written before the public-template policy."""
+    item = dict(row)
+    content = str(item.get("content") or "")
+    if "note" in item:
+        item["note"] = redact(str(item["note"]))
+    if content:
+        issues = template_issues(str(item["engine"]), content)
+        if any(issue["code"] in {"config.invalidSecret", "config.invalidSyntax", "config.invalidSize"} for issue in issues):
+            item["content"] = ""
+            item["redacted"] = True
+    return item
+
+
+def _unique_mapping(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate keys")
+    return result
+
+
+def _unsafe_field(engine: str, doc: dict[str, Any]) -> str | None:
+    if engine == "claude":
+        if doc.keys() - _CLAUDE_KEYS or doc.get("mcpServers"):
+            return "settings.json"
+        permissions = doc.get("permissions", {})
+        if (not isinstance(permissions, dict) or permissions.keys() - {"defaultMode", "deny"}
+                or permissions.get("defaultMode", "dontAsk") != "dontAsk"):
+            return "permissions"
+        settings = doc.get("modelSettings", {})
+        if not isinstance(settings, dict) or any(
+            not isinstance(values, dict) or values.keys() - {"effortLevel"} for values in settings.values()
+        ):
+            return "modelSettings"
+        return None
+    if doc.keys() - _CODEX_KEYS or doc.get("mcp_servers"):
+        return "config.toml"
+    if doc.get("sandbox_mode", "workspace-write") not in ("workspace-write", "read-only"):
+        return "sandbox_mode"
+    if doc.get("approval_policy", "never") != "never":
+        return "approval_policy"
+    defaults = _import_config_defaults()
+    features = doc.get("features", {})
+    if not isinstance(features, dict) or any(
+        name not in defaults.CODEX_STABLE_FEATURES and value is not False for name, value in features.items()
+    ):
+        return "features"
+    agents = doc.get("agents", {})
+    if not isinstance(agents, dict) or agents.keys() - defaults.CODEX_AGENTS_SCALAR_KEYS:
+        return "agents"
+    providers = doc.get("model_providers")
+    if not isinstance(providers, dict) or len(providers) != 1:
+        return "model_providers"
+    for name, provider in providers.items():
+        if not isinstance(provider, dict) or provider.keys() - _PROVIDER_KEYS:
+            return "model_providers"
+        if provider.get("requires_openai_auth", False) is not False:
+            return "requires_openai_auth"
+        if "env_key" in provider and (
+            name != defaults.DEFAULT_CODEX_PROVIDER_ID or provider["env_key"] != defaults.DEFAULT_CODEX_ENV_KEY
+        ):
+            return "env_key"
+        if provider.get("http_headers", {}) not in ({}, {"x-openai-actor-authorization": "true"}):
+            return "http_headers"
+        for field in ("base_url", "model_catalog_url"):
+            if field not in provider:
+                continue
+            try:
+                url = validated_base_url(str(provider[field]))
+            except ValueError:
+                return field
+            if not url.startswith("https://"):
+                return field
+            # API credentials are attached by the host, never by template publication.
+            if field == "base_url" and "env_key" in provider and url != official_endpoint("codex"):
+                return field
+            if field == "model_catalog_url" and url != str(provider.get("base_url", "")).rstrip("/") + "/models":
+                return field
+    return None
+
+
+def template_issues(engine: str, content: str) -> list[dict[str, Any]]:
+    """Return only stable codes and known-safe field names, never submitted strings."""
+    def issue(code: str, **params: str) -> dict[str, Any]:
+        return {"code": code, "params": params}
+
+    if engine not in VALID_ENGINES:
+        return [issue("config.invalidValue", field="engine")]
+    try:
+        if len(content.encode()) > CONFIG_TEMPLATE_MAX_BYTES:
+            return [issue("config.invalidSize")]
+    except UnicodeError:
+        return [issue("config.invalidSize")]
+    normalized = content.lstrip("\ufeff")
+    if _SENSITIVE_TEXT.search(normalized):  # Includes comments in public TOML.
+        return [issue("config.invalidSecret")]
+    try:
+        parsed = (tomlkit.loads(normalized).unwrap() if engine == "codex"
+                  else json.loads(normalized, object_pairs_hook=_unique_mapping))
+        if not isinstance(parsed, dict):
+            return [issue("config.invalidRoot")]
+        if _contains_secret(parsed):
+            return [issue("config.invalidSecret")]
+        defaults = _import_config_defaults()
+        raw_errors = (defaults.validate_codex_config(parsed) if engine == "codex"
+                      else defaults.validate_claude_settings(parsed))
+        unsafe = _unsafe_field(engine, parsed)
+    except Exception:
+        return [issue("config.invalidSyntax")]
+    issues = [issue("config.invalidValue", field=unsafe)] if unsafe else []
+    fields = _CODEX_KEYS | _PROVIDER_KEYS | _CLAUDE_KEYS | {"multi_agent", "defaultMode", "max_threads"}
+    for error in raw_errors:
+        # The shared CLI validator may include arbitrary submitted values. Only known names may cross HTTP.
+        tokens = re.findall(r"[A-Za-z_]+", str(error))
+        name = next((token for token in tokens if token in fields and token not in {"features", "agents"}), None)
+        mapped = issue("config.invalidValue", field=name) if name else issue("config.invalidGeneric")
+        if mapped not in issues:
+            issues.append(mapped)
+    return issues
 
 
 def validate_template_content(engine: str, content: str) -> list[str]:
-    """Validate a raw Codex TOML or Claude JSON template against v3.0 rules."""
-    if engine not in VALID_ENGINES:
-        return ["engine must be codex or claude"]
-
-    try:
-        encoded = content.encode("utf-8")
-    except UnicodeError:
-        return ["配置必须是有效 UTF-8 文本"]
-    if len(encoded) > CONFIG_TEMPLATE_MAX_BYTES:
-        return ["配置模板不能超过 1 MiB"]
-
-    normalized = content.lstrip("\ufeff")
-    try:
-        parsed_raw: Any = tomlkit.loads(normalized) if engine == "codex" else json.loads(normalized)
-        parsed: object = parsed_raw.unwrap() if hasattr(parsed_raw, "unwrap") else parsed_raw
-    except Exception as exc:
-        return [f"配置格式无效：{type(exc).__name__}"]
-
-    if not isinstance(parsed, dict):
-        return ["配置根必须是对象"]
-
-    defaults = _import_config_defaults()
-    errors: list[str] = []
-    if engine == "codex":
-        raw_errors = defaults.validate_codex_config(parsed)
-    else:
-        raw_errors = defaults.validate_claude_settings(parsed)
-    for err in raw_errors:
-        errors.append(str(err))
-
-    _scan_for_secrets(parsed, errors)
-    return list(dict.fromkeys(errors))
+    return [t(item["code"], **item["params"]) for item in template_issues(engine, content)]
 
 
 class ConfigTemplateBody(BaseModel):
@@ -120,15 +219,15 @@ class ConfigTemplateBody(BaseModel):
     @classmethod
     def valid_engine(cls, value: str) -> str:
         if value not in VALID_ENGINES:
-            raise ValueError("engine must be codex or claude")
+            raise ValueError("config.invalidGeneric")
         return value
 
-    @model_validator(mode="after")
-    def valid_content(self) -> ConfigTemplateBody:
-        errors = validate_template_content(self.engine, self.content)
-        if errors:
-            raise ValueError("；".join(errors))
-        return self
+    @field_validator("note")
+    @classmethod
+    def valid_note(cls, value: str) -> str:
+        if _SENSITIVE_TEXT.search(value):
+            raise ValueError("config.invalidSecret")
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,12 +259,18 @@ class TemplateService:
         self.settings = settings
         self._lock = threading.RLock()
         self._snapshot: SignedTemplateSnapshot | None = None
+        self.review_required: frozenset[str] = frozenset()
 
     def _current_engine_items(self) -> dict[str, dict[str, Any]]:
         items: dict[str, dict[str, Any]] = {}
         for engine in VALID_ENGINES:
             row = self.db.config_template(engine)
-            if row is None:
+            needs_review = row is not None and (
+                hashlib.sha256(str(row["content"]).encode()).hexdigest() != row["sha256"]
+                or bool(template_issues(engine, str(row["content"])))
+            )
+            if row is None or needs_review:
+                # Keep the original editable history intact, but never re-sign unsafe legacy content.
                 content = default_config_template(engine)
                 row = {
                     "engine": engine,
@@ -175,6 +280,7 @@ class TemplateService:
                     "created_at": 0,
                     "schema_era": "v3.1",
                     "note": "当前默认模板",
+                    "review_required": needs_review,
                 }
             items[engine] = row
         return items
@@ -236,10 +342,13 @@ class TemplateService:
         version, codex_ver, claude_ver, manifest_bytes, manifest_sha256 = self._build_manifest_bytes(
             items, manifest_version
         )
+        for engine, row in items.items():
+            if template_issues(engine, str(row["content"])):
+                raise ValueError("config.invalidGeneric")
         private_key = load_ed25519_private_key(self.settings.config_signing_private_key_path)
         signature_bytes = private_key.sign(manifest_bytes)
 
-        if self.settings.config_public_key_path.exists() and not verify_ed25519_signature(
+        if not verify_ed25519_signature(
             self.settings.config_public_key_path, manifest_bytes, signature_bytes
         ):
             raise RuntimeError("config template signing key mismatch with configured public key")
@@ -289,6 +398,7 @@ class TemplateService:
             envelope_json=snapshot.envelope_bytes.decode("utf-8"),
             created_at=snapshot.created_at,
         )
+        self.review_required = frozenset(e for e, row in items.items() if row.get("review_required"))
         self._snapshot = snapshot
         return snapshot
 
@@ -331,83 +441,57 @@ class TemplateService:
             envelope_json=snapshot.envelope_bytes.decode("utf-8"),
             created_at=snapshot.created_at,
         )
+        self.review_required = frozenset(e for e, row in items.items() if row.get("review_required"))
         self._snapshot = snapshot
         return committed_version, sha, snapshot
 
     def initialize_cache(self) -> SignedTemplateSnapshot:
-        """Warm the in-memory signed snapshot cache during application startup."""
+        """Reuse only an authenticated snapshot with exactly the expected bytes and envelope."""
         with self._lock:
             items = self._current_engine_items()
-            codex_ver = int(items["codex"]["version"])
-            claude_ver = int(items["claude"]["version"])
-            codex_sha = str(items["codex"]["sha256"])
-            claude_sha = str(items["claude"]["sha256"])
-            meta_ver = self.db.get_manifest_version()
-
+            target = self.db.get_manifest_version()
             existing = self.db.latest_template_snapshot()
-            existing_ver_int: int | None = None
             if existing is not None:
-                candidate = self._hydrate_snapshot(existing)
                 try:
-                    existing_ver_int = int(candidate.version)
-                except ValueError:
-                    existing_ver_int = None
-
-                manifest_shas_match = False
-                try:
-                    parsed_manifest = json.loads(candidate.manifest_bytes.decode("utf-8"))
-                    if isinstance(parsed_manifest, dict):
-                        c_codex = parsed_manifest.get("codex")
-                        c_claude = parsed_manifest.get("claude")
-                        manifest_shas_match = (
-                            isinstance(c_codex, dict)
-                            and isinstance(c_claude, dict)
-                            and str(c_codex.get("sha256") or "") == codex_sha
-                            and str(c_claude.get("sha256") or "") == claude_sha
-                        )
-                except (UnicodeDecodeError, ValueError):
-                    manifest_shas_match = False
-
-                matches = (
-                    candidate.codex_version == codex_ver
-                    and candidate.claude_version == claude_ver
-                    and manifest_shas_match
-                    and existing_ver_int is not None
-                    and existing_ver_int >= meta_ver
-                )
-                sig_ok = (
-                    verify_ed25519_signature(
-                        self.settings.config_public_key_path,
-                        candidate.manifest_bytes,
-                        candidate.signature_bytes,
+                    previous = int(existing["version"])
+                    candidate = self._hydrate_snapshot(existing)
+                    _, codex, claude, expected, sha = self._build_manifest_bytes(items, previous)
+                    envelope = json.loads(candidate.envelope_bytes, object_pairs_hook=_unique_mapping)
+                    matches = (
+                        previous >= target and candidate.version == str(previous)
+                        and candidate.codex_version == codex and candidate.claude_version == claude
+                        and candidate.manifest_bytes == expected and candidate.manifest_sha256 == sha
+                        and candidate.signature_b64 == base64.b64encode(candidate.signature_bytes).decode("ascii")
+                        and candidate.envelope_bytes == json.dumps(
+                            envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                        ).encode()
+                        and envelope == {
+                            "algorithm": "ed25519", "format": 1, "manifest": json.loads(expected),
+                            "manifest_b64": base64.b64encode(expected).decode("ascii"), "manifest_sha256": sha,
+                            "signature_b64": candidate.signature_b64, "signed_at": candidate.created_at,
+                            "version": candidate.version,
+                        }
+                        and verify_ed25519_signature(self.settings.config_public_key_path, expected, candidate.signature_bytes)
                     )
-                    if self.settings.config_public_key_path.exists()
-                    else True
-                )
-                if matches and sig_ok:
-                    if existing_ver_int is not None and existing_ver_int > meta_ver:
-                        self.db.set_manifest_version(existing_ver_int)
+                except (ValueError, TypeError, UnicodeError, RecursionError):
+                    matches = False
+                if matches:
+                    if previous > target:
+                        self.db.set_manifest_version(previous)
+                    self.review_required = frozenset(e for e, row in items.items() if row.get("review_required"))
                     self._snapshot = candidate
                     return candidate
-
-            target_ver = meta_ver
-            if existing_ver_int is not None and target_ver <= existing_ver_int:
-                target_ver = existing_ver_int + 1
-            return self._sign_and_persist_locked(target_ver)
+                try:
+                    target = max(target, int(existing["version"]) + 1)
+                except (ValueError, TypeError):
+                    target += 1
+            return self._sign_and_persist_locked(target)
 
     def get_cached_snapshot(self) -> SignedTemplateSnapshot:
-        """Return the cached signed snapshot without ever accessing the private key."""
-        snap = self._snapshot
-        if snap is not None:
-            return snap
-        with self._lock:
-            if self._snapshot is not None:
-                return self._snapshot
-            existing = self.db.latest_template_snapshot()
-            if existing is None:
-                raise RuntimeError("config template signed snapshot cache is not initialized")
-            self._snapshot = self._hydrate_snapshot(existing)
-            return self._snapshot
+        """Never hydrate unverified data or load a signing key in response to a GET."""
+        if self._snapshot is None:
+            raise RuntimeError("config template signed snapshot cache is not initialized")
+        return self._snapshot
 
     def save_template(self, engine: str, content: str, *, note: str = "") -> dict[str, Any]:
         """Validate, sign, and atomically persist a new template revision and snapshot."""
@@ -418,7 +502,7 @@ class TemplateService:
             version, sha, snapshot = self._commit_template_revision_locked(
                 engine,
                 content,
-                note=note.strip()[:240],
+                note=redact(note.strip())[:240],
             )
             return {
                 "engine": engine,
@@ -435,6 +519,8 @@ class TemplateService:
             item = self.get_template(engine, version)
             if item is None:
                 raise KeyError("模板版本不存在")
+            if item.get("redacted"):
+                raise ValueError("config.invalidSecret")
             content = str(item["content"])
             errors = validate_template_content(engine, content)
             if errors:
@@ -476,6 +562,7 @@ class TemplateService:
         claude_extracted = defaults.extract_claude_template_defaults(claude_content)
         return {
             "manifest_version": snapshot.version,
+            "review_required": sorted(self.review_required),
             "codex": {
                 "model": str(codex_extracted["model"]),
                 "reasoning_effort": str(codex_extracted["reasoning_effort"]),
@@ -523,7 +610,8 @@ class TemplateService:
     def get_legacy_template(self, engine: str, archive_id: int) -> dict[str, Any] | None:
         if engine not in VALID_ENGINES:
             return None
-        return self.db.legacy_config_template(engine, archive_id)
+        row = self.db.legacy_config_template(engine, archive_id)
+        return _history_for_web(row) if row else None
 
     def list_templates(self) -> dict[str, list[dict[str, Any]]]:
         result: dict[str, list[dict[str, Any]]] = {}
@@ -542,7 +630,7 @@ class TemplateService:
                         "note": "当前默认模板",
                     }
                 ]
-            result[engine] = rows
+            result[engine] = [_history_for_web(item) for item in rows]
         return result
 
     def get_template(self, engine: str, version: int) -> dict[str, Any] | None:
@@ -560,7 +648,10 @@ class TemplateService:
                 "schema_era": "v3.1",
                 "note": "当前默认模板",
             }
-        return item
+        return _history_for_web(item) if item else None
 
     def list_legacy_archive(self) -> dict[str, list[dict[str, Any]]]:
-        return {engine: self.db.legacy_config_templates(engine) for engine in VALID_ENGINES}
+        return {
+            engine: [_history_for_web(row) for row in self.db.legacy_config_templates(engine)]
+            for engine in VALID_ENGINES
+        }

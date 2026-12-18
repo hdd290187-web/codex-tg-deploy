@@ -13,11 +13,22 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from .config import PREFIX, Settings
+from .config import PREFIX, Settings, official_endpoint
 from .db import Database
-from .deps import PACKAGE_DIR
+from .deps import PACKAGE_DIR, TEMPLATES
+from .i18n import (
+    LOCALE_COOKIE,
+    LOCALES,
+    browser_messages,
+    current_locale,
+    language_names,
+    locale_scope,
+    negotiate_locale,
+    release_label,
+    t,
+)
 from .routes import auth, components, deploy, releases, templates
-from .security import SecretBox, redact
+from .security import SecretBox
 from .services.component_sync import ComponentSyncFacade
 from .services.deploy_service import DeploymentService
 from .services.provider_service import ProviderModelsService
@@ -28,6 +39,15 @@ from .services.template_service import (
 )
 
 LOG = logging.getLogger("codex_deploy")
+# Register functions once. Locale values belong to the request, never the shared environment.
+TEMPLATES.globals.update(
+    t=t,
+    current_locale=current_locale,
+    language_names=language_names,
+    browser_messages=browser_messages,
+    release_label=release_label,
+    official_base_url=official_endpoint,
+)
 
 __all__ = [
     "ConfigTemplateBody",
@@ -83,16 +103,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_request: Request, exc: RequestValidationError) -> JSONResponse:
-        sanitized: list[dict[str, Any]] = [
-            {"loc": list(err["loc"]), "msg": redact(str(err["msg"])), "type": err["type"]}
-            for err in exc.errors()
-        ]
-        return JSONResponse(status_code=422, content={"detail": sanitized})
+    async def validation_error(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        # CenterRoute handles field-level errors. Do not echo unknown inputs from other routes.
+        return JSONResponse(status_code=422, content={"detail": {"code": "error.invalidForm", "params": {}}})
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next: Any) -> Response:
-        response: Response = await call_next(request)
+        is_page = request.method == "GET" and request.url.path in {f"{PREFIX}/", f"{PREFIX}/config"}
+        selected = request.query_params.get("lang") if is_page else None
+        preference = selected if selected in LOCALES else request.cookies.get(LOCALE_COOKIE)
+        locale = negotiate_locale(request.headers.get("accept-language", ""), preference)
+        with locale_scope(locale):
+            response: Response = await call_next(request)
+        if is_page and response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Content-Language"] = locale
+            response.headers.add_vary_header("Accept-Language, Cookie")
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'",
+            )
+            if selected in LOCALES:
+                response.set_cookie(
+                    LOCALE_COOKIE,
+                    locale,
+                    max_age=365 * 24 * 3600,
+                    path=f"{PREFIX}/",
+                    secure=active_settings.secure_cookie,
+                    httponly=True,
+                    samesite="lax",
+                )
         if request.url.path.startswith(f"{PREFIX}/releases/"):
             response.headers["Cache-Control"] = "public, max-age=60"
         else:

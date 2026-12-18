@@ -1,35 +1,27 @@
-"""Fallback static releases route for local dev and non-Nginx testing.
-
-In production, Nginx serves ``/codex-deploy/releases/`` directly via ``alias``
-and ``sendfile on``, completely bypassing Uvicorn.
-"""
+"""Public release files served when an external static server is not in use."""
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+import re
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 
 from ..config import PREFIX
+from ..deps import api_error
 
 router = APIRouter()
+_PUBLIC_ASSET = re.compile(
+    r"(?:(?:latest|components)\.json(?:\.sig)?|codex-tg-[0-9]+(?:\.[0-9]+){2}\.(?:json(?:\.sig)?|tar\.gz)"
+    r"|history/components-[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\.json(?:\.sig)?)"
+)
 
 
 @router.get(f"{PREFIX}/releases/{{asset_path:path}}")
 async def serve_release_asset(request: Request, asset_path: str) -> FileResponse:
-    if not asset_path or "\\" in asset_path or "\x00" in asset_path:
-        raise HTTPException(status_code=404, detail="Not Found")
-
-    rel = PurePosixPath(asset_path)
-    if rel.is_absolute() or not rel.parts:
-        raise HTTPException(status_code=404, detail="Not Found")
-    for part in rel.parts:
-        if part in {"", ".", ".."} or part.startswith("."):
-            raise HTTPException(status_code=404, detail="Not Found")
-
-    release_root = request.app.state.settings.release_dir.resolve()
-    target = (release_root / rel.as_posix()).resolve()
-    if release_root not in target.parents or not target.is_file():
-        raise HTTPException(status_code=404, detail="Not Found")
-
+    if not _PUBLIC_ASSET.fullmatch(asset_path):
+        raise api_error(404, "error.notFound")
+    root = request.app.state.settings.release_dir.resolve()
+    target = root / asset_path
+    if target.is_symlink() or target.parent.is_symlink() or not target.is_file() or target.resolve() != target:
+        raise api_error(404, "error.notFound")
     return FileResponse(target, headers={"Cache-Control": "public, max-age=60"})

@@ -40,8 +40,8 @@ def test_auth_login_logout_origin_and_rate_limit(
     monkeypatch.setattr(asyncio, "sleep", no_sleep)
 
     # Unauthenticated pages render login form; APIs return 401.
-    assert "管理员登录" in center_client.get("/codex-deploy/").text
-    assert "管理员登录" in center_client.get("/codex-deploy/config").text
+    assert "Administrator sign-in" in center_client.get("/codex-deploy/").text
+    assert "管理员登录" in center_client.get("/codex-deploy/config?lang=zh-CN").text
     assert center_client.get("/codex-deploy/api/deployments").status_code == 401
     assert center_client.get("/codex-deploy/api/components/status").status_code == 401
     assert center_client.get("/codex-deploy", follow_redirects=False).status_code == 308
@@ -59,14 +59,14 @@ def test_auth_login_logout_origin_and_rate_limit(
         wrong = center_client.post(
             "/codex-deploy/api/login",
             json={"password": "wrong-passphrase"},
-            headers={"Origin": "http://testserver"},
+            headers={"Origin": "http://127.0.0.1"},
         )
         assert wrong.status_code == 401
 
     locked = center_client.post(
         "/codex-deploy/api/login",
         json={"password": TEST_PASSWORD},
-        headers={"Origin": "http://testserver"},
+        headers={"Origin": "http://127.0.0.1"},
     )
     assert locked.status_code == 429
 
@@ -75,7 +75,7 @@ def test_auth_login_logout_origin_and_rate_limit(
     ok = center_client.post(
         "/codex-deploy/api/login",
         json={"password": TEST_PASSWORD},
-        headers={"Origin": "http://testserver"},
+        headers={"Origin": "http://127.0.0.1"},
     )
     assert ok.status_code == 200
     cookie = ok.headers["set-cookie"]
@@ -153,6 +153,7 @@ async def test_telegram_poll_start_anti_hijack_rules() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler_second)) as http_client:
         api = TelegramAPI("123456:" + "B" * 30, http_client)
+        api.username = "center_ops_bot"
         offset, user_id, chat_id = await api.poll_start(103, challenge)
         assert offset == 104
         assert user_id == 4242
@@ -180,7 +181,7 @@ def test_one_time_aes_gcm_claim_destroys_secret_and_exposes_components_url(
     assert verify.status_code == 200
     assert verify.json()["start_command"].startswith("/start ")
 
-    bind = center_client.get("/codex-deploy/api/telegram/bind")
+    bind = center_client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers)
     assert bind.status_code == 200
     assert bind.json()["bound"] is True
 
@@ -235,7 +236,7 @@ def test_one_time_aes_gcm_claim_destroys_secret_and_exposes_components_url(
     assert claim["reasoning_effort"] == "max"
     assert claim["claude_effort"] == "max"
     assert claim["telegram_bot_token"] == bot_token
-    assert claim["components_manifest_url"] == "http://testserver/codex-deploy/releases/components.json"
+    assert claim["components_manifest_url"] == "http://127.0.0.1/codex-deploy/releases/components.json"
     assert claim["release_manifest_url"].endswith("/releases/codex-tg-3.0.0.json")
 
     row_after = center_client.app.state.db.deployment(payload["id"])
@@ -258,7 +259,7 @@ def test_one_time_aes_gcm_claim_destroys_secret_and_exposes_components_url(
     )
     status = center_client.get(f"/codex-deploy/api/deployments/{payload['id']}").json()
     assert codex_key not in json.dumps(status)
-    assert any(item["stage"] == "COMPONENTS" and item["label"] == "验证组件清单" for item in status["progress"])
+    assert any(item["stage"] == "COMPONENTS" and item["label"] == "Verify components" for item in status["progress"])
 
     assert (
         center_client.post(
@@ -296,7 +297,7 @@ def test_expiry_cleanup_and_redaction_and_422_no_echo(
 
     # Redaction covers URL creds, Bearer, bot token, and sk- keys.
     sample = (
-        "https://alice:topsecret@relay.invalid/v1 "
+        "https://alice:" "topsecret@relay.invalid/v1 "
         "Authorization: Bearer tok_0123456789abcdef "
         "1234567:ABCDEFGHIJKLMNOPQRSTUVWX "
         "sk-redact-demo-123456"
@@ -320,7 +321,7 @@ def test_expiry_cleanup_and_redaction_and_422_no_echo(
         json={"bot_token": "900100:" + "Q" * 30},
         headers=headers,
     )
-    center_client.get("/codex-deploy/api/telegram/bind")
+    center_client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers)
     dep = center_client.post("/codex-deploy/api/deployments", json={}, headers=headers).json()
     raw_token = dep["command"].split("/i/", 1)[1].split()[0]
     with center_client.app.state.db.connect() as conn:
@@ -365,7 +366,7 @@ def test_health_endpoint_and_frontend_clean_of_legacy_features(center_client: Te
     body = health.json()
     assert body["status"] == "ok"
     assert body["database"] is True
-    assert body["schema_version"] == 5
+    assert body["schema_version"] == 6
     assert body["release"] == "3.0.0"
     assert "components_release" in body
     assert "components_signature_valid" in body
@@ -403,7 +404,7 @@ def test_app_lifespan_handles_missing_release_dir_and_topbar_version_formatting(
     missing_releases = tmp_path / "uncreated-readonly-releases"
     settings = dataclasses.replace(center_settings, release_dir=missing_releases)
 
-    with TestClient(create_app(settings), base_url="http://testserver") as client:
+    with TestClient(create_app(settings), base_url="http://127.0.0.1") as client:
         assert not missing_releases.exists()
         health = client.get("/codex-deploy/health")
         assert health.status_code == 200
@@ -411,7 +412,7 @@ def test_app_lifespan_handles_missing_release_dir_and_topbar_version_formatting(
         assert health.json()["release"] is None
 
         login_and_get_csrf(client)
-        home = client.get("/codex-deploy/")
+        home = client.get("/codex-deploy/?lang=zh-CN")
         assert home.status_code == 200
         assert "v未发布" not in home.text
         assert "未发布" in home.text
@@ -419,9 +420,9 @@ def test_app_lifespan_handles_missing_release_dir_and_topbar_version_formatting(
     # Corrupt latest.json renders "清单错误" without "v" prefix as well.
     missing_releases.mkdir()
     (missing_releases / "latest.json").write_text("{corrupt", encoding="utf-8")
-    with TestClient(create_app(settings), base_url="http://testserver") as client:
+    with TestClient(create_app(settings), base_url="http://127.0.0.1") as client:
         login_and_get_csrf(client)
-        home = client.get("/codex-deploy/")
+        home = client.get("/codex-deploy/?lang=zh-CN")
         assert home.status_code == 200
         assert "v清单错误" not in home.text
         assert "清单错误" in home.text
@@ -486,7 +487,7 @@ def test_settings_from_env_validation_and_parsing(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.asyncio
 async def test_telegram_prepare_binding_and_error_redaction() -> None:
-    """Verify webhook cleanup in prepare_binding and token redaction on Telegram API failure."""
+    """Verify read-only webhook inspection in prepare_binding and token redaction on Telegram API failure."""
     bot_token = "900100:" + "W" * 30
     calls: list[str] = []
 
@@ -505,11 +506,11 @@ async def test_telegram_prepare_binding_and_error_redaction() -> None:
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
         api = TelegramAPI(bot_token, http_client)
-        bot, offset, removed = await api.prepare_binding()
+        bot, offset, active = await api.prepare_binding()
         assert bot["username"] == "ops_bot"
-        assert offset == 42
-        assert removed is True
-        assert calls == ["getMe", "getWebhookInfo", "deleteWebhook", "getUpdates"]
+        assert offset == 0
+        assert active is True
+        assert calls == ["getMe", "getWebhookInfo"]
 
         with pytest.raises(TelegramError) as exc_info:
             await api.call("unknownMethod")
@@ -549,7 +550,7 @@ def test_deployment_request_url_and_field_validation_edge_cases(
 
     # Loopback HTTP accepted after Telegram binding when paired with API keys.
     center_client.post("/codex-deploy/api/telegram/verify", json={"bot_token": "900100:" + "L" * 30}, headers=headers)
-    center_client.get("/codex-deploy/api/telegram/bind")
+    center_client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers)
     ok_local = center_client.post(
         "/codex-deploy/api/deployments",
         json={
@@ -579,14 +580,14 @@ def test_deployment_model_names_efforts_and_paired_credentials_validation(
         json={"bot_token": "900100:" + "V" * 30},
         headers=headers,
     )
-    assert center_client.get("/codex-deploy/api/telegram/bind").json()["bound"] is True
+    assert center_client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers).json()["bound"] is True
 
-    # Half-paired credentials must be rejected with 422 and clear Chinese guidance (never echoing keys).
+    # Half-paired credentials must be rejected with 422 and a stable credential error code (never echoing keys).
     for bad_creds, expected_msg in (
-        ({"base_url": "https://relay.example.invalid/v1"}, "Codex API Key"),
-        ({"api_key": "sk-only-codex-secret-123456"}, "Codex Base URL"),
-        ({"claude_base_url": "https://claude.example.invalid"}, "Claude API Key"),
-        ({"claude_api_key": "sk-only-claude-secret-654321"}, "Claude Base URL"),
+        ({"base_url": "https://relay.example.invalid/v1"}, "provider.codex_credentials"),
+        ({"api_key": "sk-only-codex-secret-123456"}, "provider.codex_credentials"),
+        ({"claude_base_url": "https://claude.example.invalid"}, "provider.claude_credentials"),
+        ({"claude_api_key": "sk-only-claude-secret-654321"}, "provider.claude_credentials"),
     ):
         resp = center_client.post("/codex-deploy/api/deployments", json=bad_creds, headers=headers)
         assert resp.status_code == 422, bad_creds
@@ -673,7 +674,7 @@ def test_deploy_claim_to_config_init_template_inheritance_and_override_roundtrip
         json={"bot_token": "900100:" + "E" * 30},
         headers=headers,
     )
-    assert center_client.get("/codex-deploy/api/telegram/bind").json()["bound"] is True
+    assert center_client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers).json()["bound"] is True
 
     # 2. Blank model/effort deployment inherits every default from the authoritative signed template.
     dep_inherit = center_client.post(

@@ -1,0 +1,65 @@
+<section id="components-card" class="ops-card" aria-labelledby="components-title">
+  <div class="card-header">
+    <h2 id="components-title">{{ icon('cube') }}{{ t('component.title') }}</h2>
+    {% if current.manifest_present and current.signature_valid %}<span id="component-sig-badge" class="pill pill-success">{{ t('component.verified') }}</span>
+    {% elif current.manifest_present %}<span id="component-sig-badge" class="pill pill-danger">{{ t('component.invalidSig') }}</span>
+    {% else %}<span id="component-sig-badge" class="pill pill-warning">{{ t('component.unsigned') }}</span>{% endif %}
+  </div>
+  <div class="card-body stack">
+    <dl class="meta-list">
+      <div><dt>{{ t('home.release') }}</dt><dd class="mono" id="gateway-version">{{ release_label(latest_version) }}</dd></div>
+      <div><dt>Codex</dt><dd id="component-codex-version" class="mono">{{ current.codex_version or t('component.unpublished') }}</dd></div>
+      <div><dt>Claude Code</dt><dd id="component-claude-version" class="mono">{{ current.claude_version or t('component.unpublished') }}</dd></div>
+      <div><dt>{{ t('common.templates') }}</dt><dd><a id="template-version" data-version="{{ template_defaults.manifest_version }}" href="{{ prefix }}/config">{{ t('home.manifest', version=template_defaults.manifest_version) }} ↗</a></dd></div>
+      <div><dt>{{ t('component.state') }}</dt>{% set status = job.status if job else 'IDLE' %}<dd><span id="component-job-status" class="pill {{ status_class(status) }}" role="status">{{ t('job.' ~ status) if status in ['IDLE','NO_UPDATE','PENDING','RUNNING','SUCCEEDED','FAILED','BLOCKED','SIGNATURE_INVALID'] else t('common.unknown') }}</span></dd></div>
+    </dl>
+    <details class="release-details">
+      <summary>{{ t('component.details') }}</summary>
+      <dl class="meta-list">
+        <div><dt>{{ t('component.id') }}</dt><dd id="component-release-id" class="mono">{{ current.release_id or t('component.unpublished') }}</dd></div>
+        <div><dt>{{ t('component.hash') }}</dt><dd id="component-sha-hint" class="mono">{{ current.manifest_sha256 or '—' }}</dd></div>
+        <div><dt>Codex</dt><dd>{{ t('component.baseline', version=baseline.codex_version) }}</dd></div>
+        <div><dt>Claude Code</dt><dd>{{ t('component.baseline', version=baseline.claude_version) }}</dd></div>
+        <div><dt>{{ t('component.last') }}</dt><dd id="component-last-sync"{% if job %} data-time="{{ job.completed_at or job.created_at }}"{% endif %}>{{ '—' if job else t('component.none') }}</dd></div>
+      </dl>
+    </details>
+    <div id="component-alert" class="notice is-error{% if not components_status.alert %} hidden{% endif %}" role="alert">
+      <strong id="component-alert-title">{% if components_status.alert %}{{ t('component.invalidHelp' if components_status.alert.status == 'SIGNATURE_INVALID' else 'component.failed') }}{% endif %}</strong>
+      <p id="component-alert-summary"></p><p class="mono" id="component-alert-candidates"></p><ul id="component-alert-checks"></ul>
+    </div>
+    <p id="component-init" class="hint{% if current.manifest_present %} hidden{% endif %}">{{ t('home.noComponents') }}</p>
+    <button id="component-check-btn" class="button-secondary button-full" type="button">{{ t('component.check') }}</button>
+    <div class="field-group">
+      <label for="component-history-select">{{ t('component.history') }}</label>
+      <div class="comp-rollback-row">
+        <select id="component-history-select">
+          {% for rel in components_status.history %}<option value="{{ rel.id }}"{% if rel.is_active %} selected{% endif %} title="{{ rel.id }}">{{ t('component.versions', codex=rel.codex_version, claude=rel.claude_version) }}</option>
+          {% else %}<option value="">{{ t('component.noHistory') }}</option>{% endfor %}
+        </select>
+        <button id="component-rollback-btn" class="button-secondary" type="button" aria-describedby="component-rollback-hint" disabled>{{ t('component.rollback') }}</button>
+      </div>
+      <p id="component-rollback-hint" class="hint"></p>
+    </div>
+    <div id="component-rollback-confirm" class="inline-confirm hidden" role="region" aria-label="{{ t('common.confirmRollback') }}">
+      <p id="component-rollback-confirm-text"></p>
+      <div class="actions"><button id="component-rollback-confirm-btn" class="button-danger" type="button">{{ t('common.confirmRollback') }}</button><button id="component-rollback-cancel-btn" class="button-ghost" type="button">{{ t('common.cancel') }}</button></div>
+    </div>
+    <p id="component-feedback" class="feedback-line hidden" role="status"></p>
+  </div>
+</section>
+<section id="recent-deployments" class="ops-card" aria-labelledby="recent-title">
+  <div class="card-header"><h2 id="recent-title">{{ icon('history') }}{{ t('home.recent') }}</h2></div>
+  <ul id="recent-deployments-list" class="deploy-feed">
+    {% for item in recent %}
+    <li class="deploy-feed-item">
+      <div class="feed-item-head"><div class="feed-item-ids"><button class="mono feed-id" data-deployment="{{ item.id }}" type="button" aria-label="{{ t('deploy.statusLink') }} #{{ item.id }}">#{{ item.id }}</button><span class="mono feed-ver">{{ release_label(item.gateway_version) }}</span>{% if item.legacy %}<span class="pill">{{ t('home.legacy') }}</span>{% endif %}</div>
+        <span class="pill {{ status_class(item.status) }}">{{ t('deploy.' ~ item.status) if item.status in ['WAITING','CLAIMED','SUCCESS','EXPIRED','FAILED'] else t('common.unknown') }}</span>
+      </div>
+      <div class="feed-item-meta"><span class="feed-summary">{{ item.error_summary or (t('stage.' ~ item.last_stage) if item.last_stage and not item.legacy else item.last_stage or '') }}</span><time data-time="{{ item.created_at }}">—</time></div>
+    </li>
+    {% else %}<li class="feed-empty"><strong>{{ t('home.empty') }}</strong><span>{{ t('home.emptyHint') }}</span></li>{% endfor %}
+  </ul>
+  <p id="history-error" class="notice is-error hidden" role="alert"></p>
+  <p class="card-foot hint">{{ t('home.reporting') }}</p>
+</section>
+<section class="workspace-note" aria-labelledby="access-title"><h2 id="access-title">{{ icon('shield') }}{{ t('home.workspace') }}</h2><p>{{ t('home.permissions') }}</p></section>

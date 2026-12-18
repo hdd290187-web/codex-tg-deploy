@@ -91,7 +91,8 @@ def test_cross_tab_concurrent_mutations_succeed_without_403(
     assert save_claude.status_code == 200
 
     # Back to Tab 1: bind & create deployment using original Tab 1 CSRF.
-    assert center_client.get("/codex-deploy/api/telegram/bind").json()["bound"] is True
+    headers = {"X-CSRF-Token": tab1_csrf}
+    assert center_client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers).json()["bound"] is True
     deploy = center_client.post(
         "/codex-deploy/api/deployments",
         json={},
@@ -104,6 +105,8 @@ def test_missing_or_forged_csrf_rejected_with_403(center_client: TestClient) -> 
     login_and_get_csrf(center_client)
     endpoints = (
         ("/codex-deploy/api/telegram/verify", {"bot_token": "900100:" + "A" * 30}),
+        ("/codex-deploy/api/telegram/bind", {}),
+        ("/codex-deploy/api/telegram/confirm-webhook", {"bot_id": 900100, "confirmation_token": "test"}),
         ("/codex-deploy/api/deployments", {}),
         ("/codex-deploy/api/components/check", {}),
         ("/codex-deploy/api/components/rollback", {"release_id": "demo"}),

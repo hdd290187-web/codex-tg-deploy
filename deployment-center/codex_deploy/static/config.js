@@ -1,12 +1,15 @@
 (() => {
   "use strict";
-  const prefix = document.documentElement.dataset.prefix || "/codex-deploy";
-  const csrf = document.querySelector('meta[name="csrf-token"]').content;
-  const byId = (id) => document.getElementById(id);
+  const { api, byId, confirmAction, formatTimestamp, guardChanges, has, t } = window.center;
+  const engines = ["codex", "claude"];
+  const label = (engine) => engine === "codex" ? "Codex" : "Claude Code";
 
   const state = {
     activeEngine: "codex",
-    baseline: { codex: "0.174.0", claude: "2.1.332" },
+    baseline: { codex: "", claude: "" },
+    busy: false,
+    review: new Set(),
+    selection: { codex: 0, claude: 0 },
     codex: [],
     claude: [],
     legacyArchive: { codex: [], claude: [] },
@@ -18,31 +21,20 @@
     validateSeq: { codex: 0, claude: 0 },
     validateTimers: { codex: null, claude: null },
     pendingRollback: { codex: null, claude: null },
+    confirmUntil: { codex: 0, claude: 0 },
     toastTimer: null,
   };
 
-  async function api(path, options = {}) {
-    const headers = { ...(options.headers || {}) };
-    if (options.method && options.method !== "GET") {
-      headers["X-CSRF-Token"] = csrf;
-    }
-    if (options.body) {
-      headers["Content-Type"] = "application/json";
-    }
-    const response = await fetch(`${prefix}${path}`, { ...options, headers });
-    const data = await response.json().catch(() => ({}));
-    if (response.status === 401) {
-      location.reload();
-      throw new Error("会话已过期");
-    }
-    if (!response.ok) {
-      const detail = Array.isArray(data.detail)
-        ? data.detail.map((item) => item.msg).join("；")
-        : data.detail;
-      throw new Error(detail || `请求失败 (${response.status})`);
-    }
-    return data;
+  const dirty = engine => byId(engine).value !== state.savedContent[engine];
+  guardChanges(() => engines.some(engine => dirty(engine) || byId(`${engine}-note`).value));
+  function setBusy(busy) {
+    state.busy = busy;
+    for (const engine of engines) byId(`${engine}-controls`).disabled = busy;
+    document.querySelector(".config-workspace").setAttribute("aria-busy", String(busy));
   }
+  const allowOverwrite = async engine => !dirty(engine) || await confirmAction(
+    t("common.discard"), t("common.lost"), t("common.leave")
+  );
 
   /* Floating top-right toast */
   function hideToast() {
@@ -75,12 +67,10 @@
 
   byId("toast-close").addEventListener("click", hideToast);
 
-  function formatTime(ts) {
-    if (!ts) return "";
-    const num = Number(ts);
-    if (!Number.isFinite(num) || num <= 0) return "";
-    return new Date(num * 1000).toLocaleString("zh-CN", { hour12: false });
-  }
+  const formatTime = ts => ts ? formatTimestamp(ts) : "";
+  document.addEventListener("zonechange", () => {
+    for (const engine of engines) renderHistory(engine);
+  });
 
   /* Workspace tab switching */
   function switchTab(engine) {
@@ -90,21 +80,28 @@
       const tab = byId(`tab-${key}`);
       const pane = byId(`pane-${key}`);
       tab.classList.toggle("is-active", active);
+      tab.tabIndex = active ? 0 : -1;
       tab.setAttribute("aria-selected", active ? "true" : "false");
       pane.classList.toggle("hidden", !active);
     }
     const badge = byId("workspace-baseline-badge");
     if (badge) {
-      badge.textContent =
-        engine === "codex"
-          ? `Codex ${state.baseline.codex}+`
-          : `Claude Code ${state.baseline.claude}+`;
+      badge.textContent = state.baseline[engine]
+        ? `${label(engine)} ${state.baseline[engine]}+` : "";
     }
     syncEditorScroll(engine);
   }
 
   byId("tab-codex").addEventListener("click", () => switchTab("codex"));
   byId("tab-claude").addEventListener("click", () => switchTab("claude"));
+
+  document.querySelector('[role="tablist"]').addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? "codex" : event.key === "End" ? "claude" : state.activeEngine === "codex" ? "claude" : "codex";
+    switchTab(next);
+    byId(`tab-${next}`).focus();
+  });
 
   /* Managed fields rendering */
   function renderManagedFields(managed) {
@@ -117,8 +114,12 @@
           const li = document.createElement("li");
           const code = document.createElement("code");
           code.className = "mono";
-          code.textContent = entry.field || "";
-          li.append(code, document.createTextNode(entry.description || ""));
+          const field = entry.field || "";
+          const kind = field.endsWith(".base_url") ? "url" : field.endsWith(".env_key") ? "env"
+            : field === "mcp_servers.telegram" ? "mcp" : field.startsWith("CLI") ? "cli"
+            : /approval_policy|sandbox_mode|permissions.defaultMode/.test(field) ? "access" : "other";
+          code.textContent = kind === "cli" ? "CLI" : field;
+          li.append(code, document.createTextNode(t(`config.field.${kind}`)));
           return li;
         })
       );
@@ -297,7 +298,7 @@
     const lines = before.split("\n");
     const row = lines.length;
     const col = lines[lines.length - 1].length + 1;
-    cursorEl.textContent = `行 ${row}, 列 ${col}`;
+    cursorEl.textContent = t("config.cursor", { row, col });
   }
 
   function updateDirtyIndicator(engine) {
@@ -327,7 +328,7 @@
     highlightCode.replaceChildren(frag);
 
     if (statsEl) {
-      statsEl.textContent = `${lineCount} 行 · ${Array.from(text).length} 字符`;
+      statsEl.textContent = t("config.stats", { lines: lineCount, chars: Array.from(text).length });
     }
     updateCursorInfo(engine);
     updateDirtyIndicator(engine);
@@ -337,16 +338,17 @@
   /* Validation */
   function renderValidationState(engine, valid, errors) {
     state.valid[engine] = Boolean(valid);
+    byId(engine).setAttribute("aria-invalid", String(!valid));
     const badge = byId(`${engine}-valid`);
     const list = byId(`${engine}-valid-errors`);
     if (valid) {
       badge.className = "pill pill-success valid-state";
-      badge.textContent = "校验通过";
+      badge.textContent = t("config.valid");
       list.replaceChildren();
       list.classList.add("hidden");
     } else {
       badge.className = "pill pill-danger valid-state";
-      badge.textContent = `校验失败 (${errors.length})`;
+      badge.textContent = t("config.invalid", { count: errors.length });
       list.replaceChildren(
         ...errors.map((err) => {
           const li = document.createElement("li");
@@ -359,27 +361,33 @@
   }
 
   async function validateNow(engine) {
+    clearTimeout(state.validateTimers[engine]);
     const seq = ++state.validateSeq[engine];
     const badge = byId(`${engine}-valid`);
     badge.className = "pill pill-warning valid-state";
-    badge.textContent = "校验中…";
+    badge.textContent = t("config.validating");
     try {
       const result = await api("/api/config/templates/validate", {
         method: "POST",
         body: JSON.stringify({ engine, content: byId(engine).value }),
       });
       if (seq !== state.validateSeq[engine]) return result;
-      renderValidationState(engine, result.valid, result.errors || []);
+      const issues = result.issues?.map(issue => has(issue.code) ? t(issue.code, issue.params) : t("config.invalidGeneric"));
+      renderValidationState(engine, result.valid, issues || result.errors || []);
       return result;
     } catch (exc) {
       if (seq === state.validateSeq[engine]) {
-        renderValidationState(engine, false, [exc.message || "校验请求失败"]);
+        renderValidationState(engine, false, [exc.message || t("config.failed")]);
       }
-      return { valid: false, errors: [exc.message || "校验请求失败"] };
+      return { valid: false, errors: [exc.message || t("config.failed")] };
     }
   }
 
   function scheduleValidate(engine) {
+    state.validateSeq[engine]++;
+    const badge = byId(`${engine}-valid`);
+    badge.className = "pill pill-neutral";
+    badge.textContent = t("config.pending");
     if (state.validateTimers[engine] !== null) {
       clearTimeout(state.validateTimers[engine]);
     }
@@ -547,7 +555,7 @@
     }
 
     const baseLabel = baseline.label || `v${baseline.version}`;
-    titleEl.textContent = `差异对比：${baseLabel} → 当前编辑器`;
+    titleEl.textContent = t("config.diff", { revision: baseLabel });
 
     const { ops, added, removed } = computeLcsDiff(baseline.content, byId(engine).value);
     const hasChanges = added > 0 || removed > 0;
@@ -555,12 +563,12 @@
     if (!hasChanges) {
       const sameSpan = document.createElement("span");
       sameSpan.className = "diff-stat-same";
-      sameSpan.textContent = "内容完全一致（0 变更）";
+      sameSpan.textContent = t("config.same");
       statsEl.append(sameSpan);
 
       const note = document.createElement("div");
       note.className = "diff-empty-note";
-      note.textContent = `当前编辑器内容与 ${baseLabel} 完全一致，暂无差异行。`;
+      note.textContent = t("config.sameHint", { revision: baseLabel });
       diffEl.append(note);
 
       const shouldShow = state.diffManualOpen[engine] === true;
@@ -582,7 +590,7 @@
       if (row.type === "fold") {
         const foldEl = document.createElement("div");
         foldEl.className = "diff-fold";
-        foldEl.textContent = `··· 已折叠 ${row.count} 行未变更内容 ···`;
+        foldEl.textContent = t("config.fold", { count: row.count });
         frag.append(foldEl);
         return;
       }
@@ -617,11 +625,11 @@
   /* History select with optgroups & legacy archive */
   function formatOptionLabel(item, isCurrent) {
     if (Number(item.version) === 0) {
-      return `v0 · ${item.note || "当前默认模板"}${isCurrent ? "（当前）" : ""}`;
+      return [t("config.defaultLabel"), isCurrent && t("config.active")].filter(Boolean).join(" · ");
     }
     const ts = formatTime(item.created_at);
     const parts = [`v${item.version}`];
-    if (isCurrent) parts.push("当前生效");
+    if (isCurrent) parts.push(t("config.active"));
     if (item.note) parts.push(item.note);
     if (ts) parts.push(ts);
     return parts.join(" · ");
@@ -637,31 +645,32 @@
     const hasV0 = list.some((item) => Number(item.version) === 0);
 
     const historyGroup = document.createElement("optgroup");
-    historyGroup.label = "版本历史";
+    historyGroup.label = t("config.versions");
 
     list.forEach((item, index) => {
       const opt = document.createElement("option");
       opt.value = String(item.version);
-      opt.textContent = formatOptionLabel(item, index === 0);
+      opt.textContent = index === 0 && state.review.has(engine)
+        ? t("config.reviewVersion", { version: item.version }) : formatOptionLabel(item, index === 0);
       historyGroup.append(opt);
     });
 
     if (!hasV0) {
       const defaultOpt = document.createElement("option");
       defaultOpt.value = "0";
-      defaultOpt.textContent = "v0 · 当前默认模板";
+      defaultOpt.textContent = t("config.defaultLabel");
       historyGroup.append(defaultOpt);
     }
     select.append(historyGroup);
 
     if (archives.length > 0) {
       const legacyGroup = document.createElement("optgroup");
-      legacyGroup.label = "归档旧模板";
+      legacyGroup.label = t("config.archives");
       archives.forEach((arch) => {
         const opt = document.createElement("option");
         opt.value = `legacy:${arch.id}`;
         const ts = formatTime(arch.archived_at || arch.created_at);
-        const parts = [`归档 v${arch.original_version}`];
+        const parts = [t("config.archived", { version: arch.original_version })];
         if (arch.reason) parts.push(arch.reason);
         if (ts) parts.push(ts);
         opt.textContent = parts.join(" · ");
@@ -689,6 +698,17 @@
     if (!select || !btn || !hint) return;
     const val = select.value;
 
+    const source = val.startsWith("legacy:")
+      ? state.legacyArchive[engine].find(item => `legacy:${item.id}` === val)
+      : state[engine].find(item => String(item.version) === val);
+    byId(`load-${engine}`).disabled = !!source?.redacted;
+    byId(`diff-toggle-${engine}`).disabled = !!source?.redacted;
+    if (source?.redacted) {
+      btn.disabled = true;
+      hint.textContent = t("config.redacted");
+      hint.classList.remove("hidden");
+      return;
+    }
     if (!val) {
       btn.disabled = true;
       hint.textContent = "";
@@ -697,13 +717,13 @@
     }
     if (val.startsWith("legacy:")) {
       btn.disabled = true;
-      hint.textContent = "归档模板可载入编辑或对比差异。校验通过后即可保存发布。";
+      hint.textContent = t("config.archiveHint");
       hint.classList.remove("hidden");
       return;
     }
     if (String(state.activeVersion[engine]) === String(val)) {
       btn.disabled = true;
-      hint.textContent = "当前已生效该版本，请选择其他历史版本执行回滚。";
+      hint.textContent = t(state.review.has(engine) ? "config.reviewHint" : "config.currentHint");
       hint.classList.remove("hidden");
       return;
     }
@@ -723,7 +743,7 @@
       return {
         ...item,
         isLegacy: true,
-        label: `归档旧模板 v${item.original_version}`,
+        label: t("config.archived", { version: item.original_version }),
       };
     }
     const item = await api(`/api/config/templates/${engine}/${encodeURIComponent(val)}`);
@@ -731,14 +751,16 @@
       ...item,
       isLegacy: false,
       label: item.version === 0
-        ? "v0 · 当前默认模板"
+        ? t("config.defaultLabel")
         : `v${item.version}${item.note ? ` · ${item.note}` : ""}`,
     };
   }
 
   async function refreshDiffBaselineFromSelect(engine, resetManual = true) {
+    const seq = ++state.selection[engine];
     const item = await fetchSelectedItem(engine);
-    state.diffBaseline[engine] = item;
+    if (seq !== state.selection[engine]) return;
+    state.diffBaseline[engine] = item?.redacted ? null : item;
     if (resetManual) {
       state.diffManualOpen[engine] = null;
     }
@@ -751,9 +773,10 @@
   }
 
   /* Initial & post-mutation load */
-  async function load() {
+  async function load(changedEngine = null) {
+    if (changedEngine) window.center.templateUpdates?.postMessage("published");
     const data = await api("/api/config/templates");
-    byId("manifest-version").textContent = `Manifest v${data.manifest_version ?? "0"}`;
+    byId("manifest-version").textContent = t("config.manifest", { version: data.manifest_version ?? "—" });
     if (data.baseline) {
       state.baseline = {
         codex: data.baseline.codex || state.baseline.codex,
@@ -765,8 +788,15 @@
       claude: (data.legacy_archive && data.legacy_archive.claude) || [],
     };
     renderManagedFields(data.managed_fields);
+    state.review = new Set(data.review_required);
+    const review = byId("review-required");
+    review.classList.toggle("hidden", !data.review_required?.length);
+    review.textContent = data.review_required?.length ? t("config.review", { engines: data.review_required.map(label).join(", ") }) : "";
 
     for (const engine of ["codex", "claude"]) {
+      // A publish in one tab must never replace an unrelated draft in the other tab.
+      if (changedEngine && changedEngine !== engine && dirty(engine)) continue;
+      state.selection[engine]++;
       state[engine] = data[engine] || [];
       const latest = state[engine][0];
       const latestVer = latest ? Number(latest.version) : 0;
@@ -775,16 +805,16 @@
       state.activeVersion[engine] = latestVer;
       state.savedContent[engine] = latestContent;
       setEditorContent(engine, latestContent);
-      byId(`${engine}-version`).textContent = latestVer === 0 ? "默认 v0" : `v${latestVer}`;
+      byId(`${engine}-version`).textContent = state.review.has(engine) ? t("config.reviewLabel") : latestVer === 0 ? t("config.defaultVersion") : `v${latestVer}`;
 
       renderHistory(engine, true);
       hideRollbackConfirm(engine);
       renderEditorSurface(engine);
 
-      state.diffBaseline[engine] = {
+      state.diffBaseline[engine] = latest?.redacted ? null : {
         version: latestVer,
         content: latestContent,
-        label: latestVer === 0 ? "当前生效 v0（默认）" : `当前生效 v${latestVer}`,
+        label: t(state.review.has(engine) ? "config.reviewVersion" : "config.published", { version: latestVer }),
       };
       state.diffManualOpen[engine] = null;
       renderDiff(engine);
@@ -803,7 +833,7 @@
         const parsed = JSON.parse(raw);
         ta.value = `${JSON.stringify(parsed, null, 2)}\n`;
       } catch (exc) {
-        setToast(`JSON 格式解析失败，无法格式化：${exc.message}`, "error");
+        setToast(t("config.jsonError"), "error");
         return;
       }
     } else {
@@ -834,10 +864,13 @@
     renderEditorSurface(engine);
     renderDiff(engine);
     scheduleValidate(engine);
-    setToast(`已格式化 ${engine === "codex" ? "Codex config.toml" : "Claude settings.json"}。`, "info");
+    setToast(t("config.formatted", { file: engine === "codex" ? "config.toml" : "settings.json" }), "info");
   }
 
   async function resetToOfficialDefault(engine) {
+    if (state.busy || !await allowOverwrite(engine)) return;
+    state.selection[engine]++;
+    setBusy(true);
     hideRollbackConfirm(engine);
     try {
       const res = await api(`/api/config/templates/default/${engine}`);
@@ -845,29 +878,31 @@
       state.diffBaseline[engine] = {
         version: state.activeVersion[engine],
         content: state.savedContent[engine],
-        label: `当前生效 v${state.activeVersion[engine]}`,
+        label: t(state.review.has(engine) ? "config.reviewVersion" : "config.published", { version: state.activeVersion[engine] }),
       };
       state.diffManualOpen[engine] = null;
       renderEditorSurface(engine);
       renderDiff(engine);
       await validateNow(engine);
-      setToast("已载入默认模板。核对差异后点击「保存并签名发布」生效。", "info");
+      setToast(t("config.loadedDefault"), "info");
     } catch (exc) {
-      setToast(exc.message || "获取默认模板失败", "error");
-    }
+      setToast(exc.message, "error");
+    } finally { setBusy(false); }
   }
 
   /* Save & sign new template revision */
   async function save(engine) {
+    if (state.busy) return;
+    setBusy(true);
     hideRollbackConfirm(engine);
     const btn = byId(`save-${engine}`);
     const originalText = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "签发中…";
+    btn.textContent = t("config.saving");
     try {
       const report = await validateNow(engine);
       if (!report.valid) {
-        setToast(`${engine} 配置未通过校验，未保存。${(report.errors || []).join("。")}`, "error");
+        setToast(t("config.unsaved", { engine: label(engine) }), "error");
         return;
       }
       const noteInput = byId(`${engine}-note`);
@@ -878,15 +913,16 @@
       });
       if (noteInput) noteInput.value = "";
       setToast(
-        `✓ ${engine} 模板已保存为 v${res.version}（Manifest v${res.manifest_version}，已 Ed25519 签名）。`,
+        t("config.saved", { engine: label(engine), version: res.version, manifest: res.manifest_version }),
         "success"
       );
-      await load();
+      await load(engine).catch(() => setToast(t("config.reloadFailed"), "error"));
     } catch (exc) {
-      setToast(exc.message || `保存 ${engine} 模板失败`, "error");
+      setToast(exc.message, "error");
     } finally {
       btn.disabled = false;
       btn.textContent = originalText;
+      setBusy(false);
     }
   }
 
@@ -898,15 +934,20 @@
       return;
     }
     state.pendingRollback[engine] = val;
+    state.confirmUntil[engine] = Date.now() + 120000;
     byId(`${engine}-rollback-confirm-text`).textContent =
-      `确认将 ${engine} 配置模板回滚为 v${val} 并签发新版本？`;
+      t("config.rollbackConfirm", { engine: label(engine), version: val });
     byId(`${engine}-rollback-confirm`).classList.remove("hidden");
+    byId(`${engine}-rollback-cancel-btn`).focus();
   }
 
   async function executeRollback(engine) {
-    const version = state.pendingRollback[engine] ?? byId(`${engine}-history`).value;
+    const version = state.pendingRollback[engine];
+    if (state.busy || version !== byId(`${engine}-history`).value) return;
     hideRollbackConfirm(engine);
     if (version === null || version === "" || String(version).startsWith("legacy:")) return;
+    if (Date.now() >= state.confirmUntil[engine]) { setToast(t("common.confirmExpired"), "error"); return; }
+    setBusy(true);
     const btn = byId(`rollback-${engine}`);
     btn.disabled = true;
     try {
@@ -915,13 +956,14 @@
         body: "{}",
       });
       setToast(
-        `✓ ${engine} 已回滚自 v${res.rolled_back_from} 并发布新版本 v${res.version}（Manifest v${res.manifest_version}）。`,
+        t("config.restored", { engine: label(engine), old: res.rolled_back_from, version: res.version, manifest: res.manifest_version }),
         "success"
       );
-      await load();
+      await load(engine).catch(() => setToast(t("config.reloadFailed"), "error"));
     } catch (exc) {
-      setToast(exc.message || `回滚 ${engine} 模板失败`, "error");
+      setToast(exc.message, "error");
     } finally {
+      setBusy(false);
       syncRollbackButton(engine);
     }
   }
@@ -931,6 +973,7 @@
     const ta = byId(engine);
 
     ta.addEventListener("input", () => {
+      hideRollbackConfirm(engine);
       renderEditorSurface(engine);
       scheduleValidate(engine);
       renderDiff(engine);
@@ -941,8 +984,12 @@
     ta.addEventListener("keyup", () => updateCursorInfo(engine));
     ta.addEventListener("select", () => updateCursorInfo(engine));
 
+    let leaveEditor = false;
     ta.addEventListener("keydown", (event) => {
-      if (event.key === "Tab") {
+      if (event.key === "Escape") { leaveEditor = true; return; }
+      const escapeTab = leaveEditor;
+      leaveEditor = false;
+      if (event.key === "Tab" && !event.shiftKey && !escapeTab && !event.ctrlKey && !event.altKey) {
         event.preventDefault();
         const start = ta.selectionStart;
         const end = ta.selectionEnd;
@@ -968,24 +1015,28 @@
     });
 
     byId(`load-${engine}`).addEventListener("click", async () => {
+      if (state.busy || !await allowOverwrite(engine)) return;
+      state.selection[engine]++;
+      setBusy(true);
       hideRollbackConfirm(engine);
       try {
         const item = await fetchSelectedItem(engine);
         if (!item) return;
+        if (item.redacted) { setToast(t("config.redacted"), "error"); return; }
         setEditorContent(engine, item.content || "");
         state.diffBaseline[engine] = {
           version: state.activeVersion[engine],
           content: state.savedContent[engine],
-          label: `当前生效 v${state.activeVersion[engine]}`,
+          label: t(state.review.has(engine) ? "config.reviewVersion" : "config.published", { version: state.activeVersion[engine] }),
         };
         state.diffManualOpen[engine] = null;
         renderEditorSurface(engine);
         renderDiff(engine);
         await validateNow(engine);
-        setToast(`已将 ${item.label} 载入编辑器。`, "info");
+        setToast(t("config.loaded", { revision: item.label }), "info");
       } catch (exc) {
-        setToast(exc.message || "载入模板版本失败", "error");
-      }
+        setToast(exc.message, "error");
+      } finally { setBusy(false); }
     });
 
     byId(`diff-toggle-${engine}`).addEventListener("click", () => {
@@ -1000,9 +1051,9 @@
     byId(`validate-${engine}`).addEventListener("click", async () => {
       const report = await validateNow(engine);
       if (report.valid) {
-        setToast(`✓ ${engine} 配置校验通过。`, "success");
+        setToast(t("config.checked", { engine: label(engine) }), "success");
       } else {
-        setToast(`校验未通过：${(report.errors || []).join("；")}`, "error");
+        setToast(t("config.failed"), "error");
       }
     });
     byId(`save-${engine}`).addEventListener("click", () => save(engine));
@@ -1011,16 +1062,10 @@
     byId(`${engine}-rollback-cancel-btn`).addEventListener("click", () => hideRollbackConfirm(engine));
   }
 
-  const logoutBtn = byId("logout");
-  if (logoutBtn) {
-    logoutBtn.addEventListener("click", async () => {
-      try {
-        await api("/api/logout", { method: "POST" });
-      } finally {
-        location.reload();
-      }
-    });
-  }
-
-  load().catch((exc) => setToast(exc.message || "加载配置模板失败", "error"));
+  setBusy(true);
+  load().then(() => setBusy(false)).catch((exc) => {
+    byId("manifest-version").textContent = t("common.unknown");
+    document.querySelector(".config-workspace").setAttribute("aria-busy", "false");
+    setToast(exc.message, "error");
+  });
 })();

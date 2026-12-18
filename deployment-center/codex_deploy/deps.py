@@ -2,22 +2,28 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Mapping
+import sqlite3
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
+from urllib.parse import urlsplit
 
-from fastapi import Depends, Header, HTTPException, Request
+from fastapi import Depends, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse
+from fastapi.routing import APIRoute
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from .config import PREFIX, Settings
 from .db import Database
-from .security import derive_csrf_token, token_hash
+from .security import derive_csrf_token, install_log_redaction, token_hash
 from .services.component_sync import ComponentSyncFacade
 from .services.deploy_service import DeploymentService
 from .services.provider_service import ProviderModelsService
 from .services.template_service import TemplateService
+
+install_log_redaction()
 
 PACKAGE_DIR: Final[Path] = Path(__file__).resolve().parent
 TEMPLATES = Environment(
@@ -33,6 +39,51 @@ class AuthSession:
 
     id_hash: str
     csrf_hash: str
+
+
+def api_error(status: int, code: str, **params: str | int) -> HTTPException:
+    """The browser localizes these codes. Never interpolate upstream responses or submitted values."""
+    return HTTPException(status_code=status, detail={"code": code, "params": params})
+
+
+class CenterRoute(APIRoute):
+    """Keep validation errors free of submitted field names, raw values and exception text."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                first = exc.errors()[0]
+                code = str(first.get("msg", "")).removeprefix("Value error, ")
+                if code in {
+                    "provider.invalid_url", "provider.invalid_key", "provider.codex_credentials",
+                    "provider.claude_credentials", "deploy.invalid_prompt", "deploy.prompt_too_large",
+                    "deploy.invalid_model", "deploy.invalid_effort", "telegram.invalid_bot",
+                    "config.invalidGeneric", "config.invalidSecret",
+                }:
+                    raise api_error(422, code) from None
+                if first.get("loc") == ("body", "bot_token"):
+                    raise api_error(422, "telegram.invalid_bot") from None
+                if first.get("loc") == ("body", "codex_pre_instructions"):
+                    raise api_error(422, "deploy.prompt_too_large") from None
+                raise api_error(422, "error.invalidForm") from None
+            except sqlite3.OperationalError as exc:
+                if "locked" in str(exc) or "busy" in str(exc):
+                    raise api_error(503, "error.conflict") from None
+                raise
+
+        return handle
+
+
+def check_origin(request: Request, *, required: bool = False) -> None:
+    base = urlsplit(get_settings(request).public_base_url)
+    origins = request.headers.getlist("origin")
+    expected = f"{base.scheme}://{base.netloc}"
+    if ((required or origins) and origins != [expected]) or request.headers.get("sec-fetch-site") == "cross-site":
+        raise api_error(403, "auth.origin")
 
 
 def get_settings(request: Request) -> Settings:
@@ -87,12 +138,12 @@ def session_csrf_token(request: Request, session_row: Mapping[str, Any]) -> str:
 def require_session(request: Request) -> AuthSession:
     raw = request.cookies.get(COOKIE_NAME, "")
     if not raw:
-        raise HTTPException(status_code=401, detail="未登录")
+        raise api_error(401, "auth.required")
     settings = request.app.state.settings
     hashed = token_hash(raw, settings.token_pepper)
     row = request.app.state.db.session(hashed)
     if not row:
-        raise HTTPException(status_code=401, detail="会话已过期")
+        raise api_error(401, "auth.expired")
     return AuthSession(id_hash=hashed, csrf_hash=str(row["csrf_hash"]))
 
 
@@ -101,23 +152,24 @@ def require_csrf(
     session: AuthSession = Depends(require_session),
     x_csrf_token: str | None = Header(default=None),
 ) -> AuthSession:
-    if not x_csrf_token:
-        raise HTTPException(status_code=403, detail="CSRF 校验失败")
+    check_origin(request)
+    if not x_csrf_token or len(request.headers.getlist("x-csrf-token")) != 1:
+        raise api_error(403, "auth.csrf")
     settings = request.app.state.settings
     supplied = token_hash(x_csrf_token, settings.token_pepper)
     if not hmac.compare_digest(supplied, session.csrf_hash):
-        raise HTTPException(status_code=403, detail="CSRF 校验失败")
+        raise api_error(403, "auth.csrf")
     return session
 
 
 def require_install_session(request: Request, deployment_id: str) -> dict[str, Any]:
     authorization = request.headers.get("Authorization", "")
-    if not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="installation session required")
+    if len(request.headers.getlist("authorization")) != 1 or not authorization.startswith("Bearer "):
+        raise api_error(401, "install.required")
     raw = authorization[7:]
     settings = request.app.state.settings
     hashed = token_hash(raw, settings.token_pepper)
     row = request.app.state.db.install_session(deployment_id, hashed)
     if not row:
-        raise HTTPException(status_code=401, detail="installation session expired")
+        raise api_error(401, "install.expired")
     return dict(row)

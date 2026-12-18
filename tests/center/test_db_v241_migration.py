@@ -230,13 +230,13 @@ def test_v241_database_migrates_cleanly_idempotently_and_protects_legacy_records
 
     # First open runs every migration without duplicating the default from 002.
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     applied = db.applied_migrations()
-    assert [m["version"] for m in applied] == [1, 2, 3, 4, 5]
+    assert [m["version"] for m in applied] == [1, 2, 3, 4, 5, 6]
 
     # Re-opening DB must be completely idempotent (no duplicate archives or extra versions).
     db_again = Database(center_settings.database_path)
-    assert db_again.schema_version() == 5
+    assert db_again.schema_version() == 6
     assert len(db_again.config_templates("codex")) == 2
     assert len(db_again.config_templates("claude")) == 2
     assert len(db_again.legacy_config_templates("codex")) == 1
@@ -260,12 +260,12 @@ def test_v241_database_migrates_cleanly_idempotently_and_protects_legacy_records
     assert claude_v1["content"] == LEGACY_CLAUDE_V241
 
     # Boot full FastAPI app on the migrated database.
-    with TestClient(create_app(center_settings), base_url="http://testserver") as client:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as client:
         csrf = login_and_get_csrf(client)
         headers = {"X-CSRF-Token": csrf}
 
         # Home page renders legacy deployment records cleanly with gentle "v2 历史" marker.
-        home = client.get("/codex-deploy/")
+        home = client.get("/codex-deploy/?lang=zh-CN")
         assert home.status_code == 200
         assert "legacy-ok-01" in home.text
         assert "legacy-err-02" in home.text
@@ -303,16 +303,16 @@ def test_v241_database_migrates_cleanly_idempotently_and_protects_legacy_records
         # Rolling back directly to non-compliant v2.4.1 templates must be rejected with 422.
         rb_codex = client.post("/codex-deploy/api/config/templates/codex/1/rollback", json={}, headers=headers)
         assert rb_codex.status_code == 422
-        assert "v1" in rb_codex.json()["detail"]
+        assert rb_codex.json()["detail"]["params"]["version"] == 1
 
         rb_claude = client.post("/codex-deploy/api/config/templates/claude/1/rollback", json={}, headers=headers)
         assert rb_claude.status_code == 422
-        assert "v1" in rb_claude.json()["detail"]
+        assert rb_claude.json()["detail"]["params"]["version"] == 1
 
 
 def test_fresh_database_keeps_config_templates_empty_until_first_save(tmp_path: Path) -> None:
     db = Database(tmp_path / "fresh.db")
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     assert db.get_manifest_version() == 0
     assert db.config_templates("codex") == []
     assert db.config_templates("claude") == []
@@ -423,8 +423,8 @@ def test_migration_003_upgrades_unmodified_v300_default_and_refreshes_signed_cac
     _seed_v300_database(center_settings.database_path, v300_default, schema_version=2)
 
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 5
-    assert [m["version"] for m in db.applied_migrations()] == [1, 2, 3, 4, 5]
+    assert db.schema_version() == 6
+    assert [m["version"] for m in db.applied_migrations()] == [1, 2, 3, 4, 5, 6]
 
     rows = db.config_templates("codex")
     assert [r["version"] for r in rows] == [3, 2, 1]
@@ -440,7 +440,7 @@ def test_migration_003_upgrades_unmodified_v300_default_and_refreshes_signed_cac
     assert [r["version"] for r in db_again.config_templates("codex")] == [3, 2, 1]
 
     # App startup refreshes Ed25519 signed snapshot to codex v3.
-    with TestClient(create_app(center_settings), base_url="http://testserver") as client:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as client:
         manifest = client.get("/codex-deploy/config-templates/latest.json").json()
         assert manifest["codex"]["version"] == 3
         assert manifest["codex"]["content"] == config_defaults.render_codex_config()
@@ -457,7 +457,7 @@ def test_migration_003_preserves_user_customized_v300_template(tmp_path: Path) -
     _seed_v300_database(db_path, customized, schema_version=2)
 
     db = Database(db_path)
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     rows = db.config_templates("codex")
     # Must NOT overwrite or append a new version.
     assert [r["version"] for r in rows] == [2, 1]
@@ -469,7 +469,7 @@ def test_migration_003_ignores_malformed_latest_toml_safely(tmp_path: Path) -> N
     _seed_v300_database(db_path, "broken = [toml", claude_content="{not-json", schema_version=2)
 
     db = Database(db_path)
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     rows = db.config_templates("codex")
     assert [r["version"] for r in rows] == [2, 1]
     assert [r["version"] for r in db.config_templates("claude")] == [2, 1]
@@ -490,7 +490,7 @@ def test_migration_004_upgrades_unmodified_v300_dual_defaults_and_caches_idempot
     )
 
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     codex_rows = db.config_templates("codex")
     claude_rows = db.config_templates("claude")
     assert [r["version"] for r in codex_rows] == [3, 2, 1]
@@ -510,7 +510,7 @@ def test_migration_004_upgrades_unmodified_v300_dual_defaults_and_caches_idempot
     assert db_reopen.get_manifest_version() == db.get_manifest_version()
 
     # App boot refreshes signed snapshot once; subsequent restart reuses snapshot without private key.
-    with TestClient(create_app(center_settings), base_url="http://testserver") as first:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as first:
         manifest = first.get("/codex-deploy/config-templates/latest.json").json()
         assert manifest["version"] == str(db.get_manifest_version())
         assert manifest["codex"]["version"] == 3
@@ -522,7 +522,7 @@ def test_migration_004_upgrades_unmodified_v300_dual_defaults_and_caches_idempot
         "load_ed25519_private_key",
         lambda _path: (_ for _ in ()).throw(AssertionError("should reuse verified snapshot")),
     )
-    with TestClient(create_app(center_settings), base_url="http://testserver") as second:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as second:
         manifest2 = second.get("/codex-deploy/config-templates/latest.json").json()
         assert manifest2["version"] == str(db.get_manifest_version())
 
@@ -541,7 +541,7 @@ def test_migration_004_upgrades_v301_defaults_with_independent_monotonic_manifes
     )
 
     db = Database(center_settings.database_path)
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     assert [r["version"] for r in db.config_templates("codex")] == [3, 2, 1]
     assert [r["version"] for r in db.config_templates("claude")] == [3, 2, 1]
     assert db.config_templates("codex")[0]["content"] == config_defaults.render_codex_config()
@@ -551,7 +551,7 @@ def test_migration_004_upgrades_v301_defaults_with_independent_monotonic_manifes
     # decoupling it from codex_v + claude_v (= 3 + 3 = 6)!
     assert db.get_manifest_version() == 5
 
-    with TestClient(create_app(center_settings), base_url="http://testserver") as client:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as client:
         csrf = login_and_get_csrf(client)
         headers = {"X-CSRF-Token": csrf}
 
@@ -641,7 +641,7 @@ def test_migration_004_protects_customized_v301_codex_and_claude_templates(tmp_p
     )
 
     db = Database(db_path)
-    assert db.schema_version() == 5
+    assert db.schema_version() == 6
     assert [r["version"] for r in db.config_templates("codex")] == [2, 1]
     assert [r["version"] for r in db.config_templates("claude")] == [2, 1]
     assert db.config_templates("codex")[0]["content"] == custom_codex
@@ -697,10 +697,15 @@ stream_idle_timeout_ms = 300000
         conn.execute("DELETE FROM schema_migrations WHERE version=5")
     expected = old if custom else config_defaults.render_codex_config()
     for _ in range(2):
-        with TestClient(create_app(center_settings), base_url="http://testserver") as client:
-            manifest = client.get("/codex-deploy/config-templates/latest.json").json()
-            assert manifest["codex"]["content"] == expected
-            assert manifest["version"] == ("9" if custom else "10")
+        with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as client:
+            response = client.get("/codex-deploy/config-templates/latest.json")
+            if custom:
+                assert response.status_code == 409
+                assert client.app.state.template_service.review_required == {"codex"}
+                assert db.get_manifest_version() == 9
+            else:
+                assert response.json()["codex"]["content"] == expected
+                assert response.json()["version"] == "10"
     rows = db.config_templates("codex")
     assert len(rows) == (1 if custom else 2)
     assert rows[-1]["content"] == old

@@ -90,7 +90,7 @@ def login_and_get_csrf(client: TestClient, password: str = TEST_PASSWORD) -> str
     resp = client.post(
         "/codex-deploy/api/login",
         json={"password": password},
-        headers={"Origin": "http://testserver"},
+        headers={"Origin": "http://127.0.0.1"},
     )
     assert resp.status_code == 200, resp.text
     page = client.get("/codex-deploy/")
@@ -105,10 +105,9 @@ def patch_telegram_binding(
     username: str = "center_ops_bot",
     user_id: int = 55501,
     chat_id: int = 55501,
-    webhook_removed: bool = True,
 ) -> None:
     async def fake_prepare(_self: TelegramAPI) -> tuple[dict[str, Any], int, bool]:
-        return {"id": bot_id, "username": username, "first_name": "Center Ops"}, 10, webhook_removed
+        return {"id": bot_id, "username": username, "first_name": "Center Ops"}, 10, False
 
     async def fake_poll(_self: TelegramAPI, offset: int, challenge: str) -> tuple[int, int | None, int | None]:
         return offset + 1, user_id, chat_id
@@ -303,7 +302,7 @@ def center_settings(tmp_path: Path, key_material: KeyMaterial) -> Settings:
         password_hash=_CACHED_PASSWORD_HASH,
         master_key=b"M" * 32,
         token_pepper=b"P" * 32,
-        public_base_url="http://testserver/codex-deploy",
+        public_base_url="http://127.0.0.1/codex-deploy",
         database_path=data_dir / "deploy.db",
         release_dir=releases,
         installer_template=installer,
@@ -320,5 +319,5 @@ def center_settings(tmp_path: Path, key_material: KeyMaterial) -> Settings:
 
 @pytest.fixture
 def center_client(center_settings: Settings) -> Iterator[TestClient]:
-    with TestClient(create_app(center_settings), base_url="http://testserver") as client:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as client:
         yield client

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -11,6 +11,8 @@ from ..config import PREFIX
 from ..deps import (
     COOKIE_NAME,
     AuthSession,
+    CenterRoute,
+    api_error,
     get_db,
     get_settings,
     get_template_service,
@@ -19,14 +21,16 @@ from ..deps import (
     require_session,
     session_csrf_token,
 )
+from ..i18n import t
 from ..security import token_hash
 from ..services.template_service import (
     CONFIG_TEMPLATE_MAX_BYTES,
     ConfigTemplateBody,
-    validate_template_content,
+    SignedTemplateSnapshot,
+    template_issues,
 )
 
-router = APIRouter()
+router = APIRouter(route_class=CenterRoute)
 
 
 class ValidateTemplateBody(BaseModel):
@@ -40,12 +44,13 @@ async def config_page(request: Request) -> Response:
     raw = request.cookies.get(COOKIE_NAME, "")
     row = get_db(request).session(token_hash(raw, settings.token_pepper)) if raw else None
     if not row:
-        return render("login.html", insecure=not settings.secure_cookie)
+        return render("login.html", request=request, insecure=not settings.secure_cookie)
     csrf = session_csrf_token(request, dict(row))
     latest_version = request.app.state.deploy_service.display_gateway_version()
     components_status = request.app.state.component_sync.get_status()
     return render(
         "config.html",
+        request=request,
         csrf=csrf,
         insecure=not settings.secure_cookie,
         latest_version=latest_version,
@@ -53,9 +58,16 @@ async def config_page(request: Request) -> Response:
     )
 
 
+def _public_snapshot(request: Request) -> SignedTemplateSnapshot:
+    service = get_template_service(request)
+    if service.review_required:
+        raise api_error(409, "config.invalidGeneric")
+    return service.get_cached_snapshot()
+
+
 @router.get(f"{PREFIX}/config-templates/latest.json")
 async def config_template_manifest(request: Request) -> Response:
-    snapshot = get_template_service(request).get_cached_snapshot()
+    snapshot = _public_snapshot(request)
     return Response(
         snapshot.manifest_bytes,
         media_type="application/json",
@@ -69,7 +81,7 @@ async def config_template_manifest(request: Request) -> Response:
 
 @router.get(f"{PREFIX}/config-templates/latest.json.sig")
 async def config_template_signature(request: Request) -> Response:
-    snapshot = get_template_service(request).get_cached_snapshot()
+    snapshot = _public_snapshot(request)
     return Response(
         snapshot.signature_bytes,
         media_type="application/octet-stream",
@@ -83,7 +95,7 @@ async def config_template_signature(request: Request) -> Response:
 
 @router.get(f"{PREFIX}/config-templates/latest.envelope.json")
 async def config_template_envelope(request: Request) -> Response:
-    snapshot = get_template_service(request).get_cached_snapshot()
+    snapshot = _public_snapshot(request)
     return Response(
         snapshot.envelope_bytes,
         media_type="application/json",
@@ -115,6 +127,7 @@ async def config_templates(
         "codex": templates["codex"],
         "claude": templates["claude"],
         "legacy_archive": svc.list_legacy_archive(),
+        "review_required": effective["review_required"],
         "manifest_version": effective["manifest_version"],
         "managed_fields": effective["managed_fields"],
         "baseline": {
@@ -132,8 +145,8 @@ async def config_template_official_default(
 ) -> dict[str, Any]:
     try:
         return get_template_service(request).get_official_default(engine)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=exc.args[0]) from None
+    except KeyError:
+        raise api_error(404, "error.notFound") from None
 
 
 @router.get(f"{PREFIX}/api/config/templates/legacy/{{engine}}/{{archive_id}}")
@@ -144,10 +157,10 @@ async def config_template_legacy_detail(
     _session: AuthSession = Depends(require_session),
 ) -> dict[str, Any]:
     if engine not in {"codex", "claude"}:
-        raise HTTPException(status_code=404, detail="引擎不存在")
+        raise api_error(404, "error.notFound")
     item = get_template_service(request).get_legacy_template(engine, archive_id)
     if not item:
-        raise HTTPException(status_code=404, detail="归档模板不存在")
+        raise api_error(404, "error.notFound")
     return item
 
 
@@ -159,10 +172,10 @@ async def config_template_detail(
     _session: AuthSession = Depends(require_session),
 ) -> dict[str, Any]:
     if engine not in {"codex", "claude"}:
-        raise HTTPException(status_code=404, detail="引擎不存在")
+        raise api_error(404, "error.notFound")
     item = get_template_service(request).get_template(engine, version)
     if not item:
-        raise HTTPException(status_code=404, detail="模板版本不存在")
+        raise api_error(404, "error.notFound")
     return item
 
 
@@ -171,8 +184,10 @@ async def validate_config_template(
     body: ValidateTemplateBody,
     _session: AuthSession = Depends(require_csrf),
 ) -> dict[str, Any]:
-    errors = validate_template_content(body.engine, body.content)
-    return {"valid": not errors, "errors": errors}
+    issues = template_issues(body.engine, body.content)
+    if not issues:
+        return {"valid": True, "errors": []}
+    return {"valid": False, "errors": [t(e["code"], **e["params"]) for e in issues], "issues": issues}
 
 
 @router.post(f"{PREFIX}/api/config/templates")
@@ -187,8 +202,13 @@ async def save_config_template(
             body.content,
             note=body.note,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except ValueError:
+        issues = template_issues(body.engine, body.content)
+        if issues:
+            raise api_error(422, issues[0]["code"], **issues[0]["params"]) from None
+        raise api_error(422, "config.invalidGeneric") from None
+    except (OSError, RuntimeError):
+        raise api_error(503, "config.saveFailed") from None
 
 
 @router.post(f"{PREFIX}/api/config/templates/{{engine}}/{{version}}/rollback")
@@ -200,7 +220,9 @@ async def rollback_config_template(
 ) -> dict[str, Any]:
     try:
         return get_template_service(request).rollback_template(engine, version)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=exc.args[0]) from None
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except KeyError:
+        raise api_error(404, "error.notFound") from None
+    except ValueError:
+        raise api_error(422, "config.invalidGeneric", version=version) from None
+    except (OSError, RuntimeError):
+        raise api_error(503, "config.saveFailed") from None

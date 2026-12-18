@@ -2,16 +2,16 @@
 from __future__ import annotations
 
 import base64
-import ipaddress
+import hashlib
 import json
 import logging
 import re
 import time
 import uuid
-from typing import Any, Final
-from urllib.parse import urlsplit, urlunsplit
+from typing import Any, Final, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from cryptography.exceptions import InvalidTag
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..config import (
     CLAUDE_EFFORTS,
@@ -19,37 +19,31 @@ from ..config import (
     PLAN_EFFORTS,
     Settings,
     import_config_defaults,
+    resolve_endpoint,
+    validated_base_url,
 )
 from ..db import Database
+from ..i18n import t
 from ..security import SecretBox, public_key_pem, random_token, redact, token_hash
 from .template_service import TemplateService
 
 _CONFIG_DEFAULTS = import_config_defaults()
 
 LOG = logging.getLogger("codex_deploy.deploy")
-BOT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^\d{6,15}:[A-Za-z0-9_-]{20,}$")
+_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+_RELEASE_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){2}")
 MODEL_RE: Final[re.Pattern[str]] = _CONFIG_DEFAULTS.MODEL_NAME_RE
 CODEX_PROMPT_MAX_BYTES: Final[int] = 128 * 1024
 
-STAGE_LABELS: Final[dict[str, str]] = {
-    "CLAIMED": "已领取配置",
-    "SYSTEM": "系统检测",
-    "DEPENDENCIES": "系统依赖",
-    "CODEX_BACKUP": "备份现有配置",
-    "RELEASE": "验证 Gateway Release",
-    "COMPONENTS": "验证组件清单",
-    "GATEWAY": "安装 Gateway",
-    "CODEX_CLI": "安装 Codex CLI",
-    "CLAUDE_CLI": "安装 Claude Code CLI",
-    "CODEX_PROMPT": "Codex 前置指令",
-    "CONFIG": "写入配置",
-    "SYSTEMD": "启动 systemd",
-    "TELEGRAM": "Telegram 检查",
-    "CODEX": "Codex 自检",
-    "CLAUDE": "Claude 自检",
-    "SUCCESS": "部署完成",
-    "FAILED": "部署失败",
-}
+STAGES: Final = frozenset({
+    "CLAIMED", "SYSTEM", "DEPENDENCIES", "CODEX_BACKUP", "RELEASE", "COMPONENTS", "GATEWAY",
+    "CODEX_CLI", "CLAUDE_CLI", "CODEX_PROMPT", "CONFIG", "SYSTEMD", "TELEGRAM", "CODEX", "CLAUDE",
+    "SUCCESS", "FAILED",
+})
+
+
+def _stage_label(stage: str) -> str:
+    return t(f"stage.{stage}") if stage in STAGES else stage
 
 
 class DeployServiceError(RuntimeError):
@@ -64,15 +58,21 @@ class DeployServiceError(RuntimeError):
 class DeploymentRequest(BaseModel):
     """Validated deployment configuration payload for one-time VPS bootstrap."""
 
+    model_config = ConfigDict(extra="forbid")
+    execution_mode: Literal["workspace"] = "workspace"
+    expected_bot_id: int | None = Field(default=None, strict=True, gt=0, lt=2**53)
+    expected_user_id: int | None = Field(default=None, strict=True, gt=0, lt=2**53)
+    codex_auth_mode: str | None = None
+    claude_auth_mode: str | None = None
     base_url: str = Field(default="", max_length=512)
-    api_key: str = Field(default="", max_length=4096)
+    api_key: str = Field(default="", max_length=4096, repr=False)
     model: str | None = Field(default=None, max_length=128)
     reasoning_effort: str | None = None
     plan_reasoning_effort: str | None = None
     codex_pre_instructions_enabled: bool = False
-    codex_pre_instructions: str = Field(default="", max_length=CODEX_PROMPT_MAX_BYTES)
+    codex_pre_instructions: str = Field(default="", max_length=CODEX_PROMPT_MAX_BYTES, repr=False)
     claude_base_url: str = Field(default="", max_length=512)
-    claude_api_key: str = Field(default="", max_length=4096)
+    claude_api_key: str = Field(default="", max_length=4096, repr=False)
     claude_model: str | None = Field(default=None, max_length=128)
     claude_effort: str | None = None
 
@@ -82,43 +82,27 @@ class DeploymentRequest(BaseModel):
         stripped = value.strip()
         if not stripped:
             return ""
-        if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in stripped):
-            raise ValueError("Base URL 不能包含空白或控制字符")
-        parsed = urlsplit(stripped)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError("Base URL 必须是完整的 HTTP(S) 地址")
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise ValueError("Base URL 不能包含凭据、查询参数或片段")
-        if parsed.scheme == "http" and parsed.hostname != "localhost":
-            hostname = parsed.hostname or ""
-            try:
-                addr = ipaddress.ip_address(hostname)
-            except ValueError:
-                raise ValueError("公网 Base URL 必须使用 HTTPS") from None
-            if not (addr.is_loopback or addr.is_private):
-                raise ValueError("公网 Base URL 必须使用 HTTPS")
-        path = parsed.path.rstrip("/")
-        return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+        return validated_base_url(stripped)
 
     @field_validator("api_key", "claude_api_key")
     @classmethod
     def clean_api_key(cls, value: str) -> str:
         cleaned = value.strip()
-        if any(ch.isspace() or ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
-            raise ValueError("API Key 格式无效")
+        if not cleaned.isascii() or any(ord(ch) < 33 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("provider.invalid_key")
         return cleaned
 
     @field_validator("codex_pre_instructions")
     @classmethod
     def valid_codex_pre_instructions(cls, value: str) -> str:
         if any(ord(c) < 32 and c not in "\t\r\n" for c in value) or "\x7f" in value:
-            raise ValueError("Codex 前置 Instructions 包含非文本控制字符")
+            raise ValueError("deploy.invalid_prompt")
         try:
             encoded = value.encode("utf-8")
         except UnicodeError:
-            raise ValueError("Codex 前置 Instructions 必须是有效 UTF-8 文本") from None
+            raise ValueError("deploy.invalid_prompt") from None
         if len(encoded) > CODEX_PROMPT_MAX_BYTES:
-            raise ValueError("Codex 前置 Instructions 不能超过 128 KiB")
+            raise ValueError("deploy.prompt_too_large")
         return value
 
     @field_validator("model", "claude_model")
@@ -130,7 +114,7 @@ class DeploymentRequest(BaseModel):
         if not cleaned:
             return None
         if not _CONFIG_DEFAULTS.is_valid_model_name(cleaned):
-            raise ValueError("模型名称格式无效")
+            raise ValueError("deploy.invalid_model")
         return cleaned
 
     @field_validator("reasoning_effort")
@@ -142,7 +126,7 @@ class DeploymentRequest(BaseModel):
         if not cleaned:
             return None
         if cleaned not in MODEL_EFFORTS:
-            raise ValueError("不支持的推理强度")
+            raise ValueError("deploy.invalid_effort")
         return cleaned
 
     @field_validator("plan_reasoning_effort")
@@ -154,7 +138,7 @@ class DeploymentRequest(BaseModel):
         if not cleaned:
             return None
         if cleaned not in PLAN_EFFORTS:
-            raise ValueError("不支持的 Plan Mode 推理强度")
+            raise ValueError("deploy.invalid_effort")
         return cleaned
 
     @field_validator("claude_effort")
@@ -166,19 +150,15 @@ class DeploymentRequest(BaseModel):
         if not cleaned:
             return None
         if cleaned not in CLAUDE_EFFORTS:
-            raise ValueError(f"Claude effort 可选 {'/'.join(CLAUDE_EFFORTS)}")
+            raise ValueError("deploy.invalid_effort")
         return cleaned
 
     @model_validator(mode="after")
     def valid_credential_pairs(self) -> DeploymentRequest:
-        if self.base_url and not self.api_key:
-            raise ValueError("填写 Codex Base URL 时必须同时填写 Codex API Key")
-        if self.api_key and not self.base_url:
-            raise ValueError("填写 Codex API Key 时必须同时填写 Codex Base URL")
-        if self.claude_base_url and not self.claude_api_key:
-            raise ValueError("填写 Claude Base URL 时必须同时填写 Claude API Key")
-        if self.claude_api_key and not self.claude_base_url:
-            raise ValueError("填写 Claude API Key 时必须同时填写 Claude Base URL")
+        self.codex_auth_mode, self.base_url = resolve_endpoint("codex", self.codex_auth_mode, self.base_url, self.api_key)
+        self.claude_auth_mode, self.claude_base_url = resolve_endpoint(
+            "claude", self.claude_auth_mode, self.claude_base_url, self.claude_api_key,
+        )
         return self
 
 
@@ -190,12 +170,12 @@ class ClaimMetadata(BaseModel):
 
 
 class ProgressUpdate(BaseModel):
-    stage: str = Field(min_length=1, max_length=48)
+    stage: str = Field(min_length=1, max_length=48, pattern=r"^[A-Z][A-Z0-9_]*$")
     detail: str = Field(default="", max_length=240)
 
 
 class FinishUpdate(BaseModel):
-    success: bool
+    success: bool = Field(strict=True)
     error: str | None = Field(default=None, max_length=1000)
 
 
@@ -223,7 +203,7 @@ class DeploymentService:
         except (OSError, ValueError):
             return None
         version = data.get("version") if isinstance(data, dict) else None
-        return str(version) if isinstance(version, str) and version else None
+        return version if isinstance(version, str) and _RELEASE_VERSION.fullmatch(version) else None
 
     def display_gateway_version(self) -> str:
         latest_path = self.settings.release_dir / "latest.json"
@@ -234,8 +214,11 @@ class DeploymentService:
 
     def create_deployment(self, session_id_hash: str, body: DeploymentRequest) -> dict[str, Any]:
         binding = self.db.binding(session_id_hash)
-        if not binding or binding["user_id"] is None or binding["chat_id"] is None:
-            raise DeployServiceError(409, "请先完成 Telegram Bot 验证和 /start 绑定")
+        if (not binding or binding["confirmation_expires_at"] is not None or not binding["user_id"]
+                or binding["user_id"] <= 0 or binding["user_id"] != binding["chat_id"]
+                or body.expected_bot_id not in (None, binding["bot_id"])
+                or body.expected_user_id not in (None, binding["user_id"])):
+            raise DeployServiceError(409, "telegram.binding_required")
 
         binding_secret = self.box.open(
             str(binding["token_encrypted"]),
@@ -243,16 +226,19 @@ class DeploymentService:
         )
         manifest_path = self.settings.release_dir / "latest.json"
         if not manifest_path.is_file():
-            raise DeployServiceError(503, "Gateway Release 尚未发布")
+            raise DeployServiceError(503, "deploy.release_missing")
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise DeployServiceError(503, "Gateway Release 清单损坏") from exc
+            raise DeployServiceError(503, "deploy.release_invalid") from exc
 
-        gateway_version = str(manifest.get("version", "")).strip()
-        if not gateway_version:
-            raise DeployServiceError(503, "Gateway Release 清单缺少版本号")
+        gateway_version = manifest.get("version") if isinstance(manifest, dict) else None
+        if not isinstance(gateway_version, str) or not _RELEASE_VERSION.fullmatch(gateway_version):
+            raise DeployServiceError(503, "deploy.release_invalid")
 
+        pending = self.template_service.review_required
+        if ("codex" in pending and body.codex_auth_mode != "unconfigured") or ("claude" in pending and body.claude_api_key):
+            raise DeployServiceError(409, "config.invalidGeneric")
         snapshot = self.template_service.get_cached_snapshot()
         templates = json.loads(snapshot.manifest_bytes.decode("utf-8"))
 
@@ -260,6 +246,9 @@ class DeploymentService:
         raw_token = random_token(32)
         now = int(time.time())
         payload: dict[str, Any] = {
+            "execution_mode": "workspace",
+            "codex_auth_mode": body.codex_auth_mode,
+            "claude_auth_mode": body.claude_auth_mode,
             "base_url": body.base_url,
             "api_key": body.api_key,
             "model": body.model or "",
@@ -283,7 +272,8 @@ class DeploymentService:
             "claude_config_template_version": int(templates["claude"]["version"]),
         }
 
-        self.db.create_deployment(
+        script_hash = hashlib.sha256(self._render_installer_body(raw_token).encode()).hexdigest()
+        if not self.db.create_deployment(
             {
                 "id": deployment_id,
                 "token_hash": token_hash(raw_token, self.settings.token_pepper),
@@ -291,26 +281,47 @@ class DeploymentService:
                 "gateway_version": gateway_version,
                 "created_at": now,
                 "expires_at": now + self.settings.deployment_seconds,
-            }
+            },
+            session_id_hash, str(binding["token_encrypted"]),
+        ):
+            raise DeployServiceError(409, "telegram.binding_required")
+        # URL is a shell-local assignment, not a curl argv value. Pin the inspected script bytes
+        # and stop on redirects or incomplete downloads. No remote bytes are piped into a shell.
+        command = (
+            f"(umask 077; url={self.settings.public_base_url}/i/{raw_token} "
+            '&& file=$(mktemp) && trap \'rm -f -- "$file"\' EXIT '
+            '&& printf \'url = "%s"\\n\' "$url" | curl -fsSL --max-redirs 0 --config - -o "$file" '
+            f'&& printf \'%s  %s\\n\' {script_hash} "$file" | sha256sum -c - && bash "$file")'
         )
-        command = f"curl -fsSL {self.settings.public_base_url}/i/{raw_token} | bash"
         return {
             "id": deployment_id,
             "command": command,
+            "installer_sha256": script_hash,
             "expires_at": now + self.settings.deployment_seconds,
             "version": gateway_version,
         }
 
     def render_installer(self, raw_token: str) -> str:
-        if len(raw_token) < 40:
-            raise DeployServiceError(404, "not found")
+        if not _TOKEN.fullmatch(raw_token):
+            raise DeployServiceError(404, "install.not_found")
         row = self.db.deployment_by_token(token_hash(raw_token, self.settings.token_pepper))
-        if not row or row["status"] != "WAITING" or int(row["expires_at"]) < int(time.time()):
-            raise DeployServiceError(410, "deployment token expired or used")
-        template = self.settings.installer_template.read_text(encoding="utf-8")
-        public_key_encoded = base64.b64encode(
-            public_key_pem(self.settings.signing_public_key_path).encode("ascii")
-        ).decode("ascii")
+        if not row or row["status"] != "WAITING" or int(row["expires_at"]) <= int(time.time()):
+            raise DeployServiceError(410, "install.token_invalid")
+        return self._render_installer_body(raw_token)
+
+    def _render_installer_body(self, raw_token: str) -> str:
+        try:
+            template = self.settings.installer_template.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            raise DeployServiceError(503, "install.template_missing") from None
+        if not all(field in template for field in ("__CLAIM_TOKEN__", "__PUBLIC_BASE_URL__", "__RELEASE_PUBLIC_KEY_B64__")):
+            raise DeployServiceError(503, "install.template_invalid")
+        try:
+            public_key_encoded = base64.b64encode(
+                public_key_pem(self.settings.signing_public_key_path).encode("ascii")
+            ).decode("ascii")
+        except (OSError, ValueError):
+            raise DeployServiceError(503, "install.key_invalid") from None
         return (
             template.replace("__PUBLIC_BASE_URL__", self.settings.public_base_url)
             .replace("__CLAIM_TOKEN__", raw_token)
@@ -321,16 +332,16 @@ class DeploymentService:
         """Render the public v2.x-to-v3.x in-place migration script with public placeholders only."""
         template_path = self.settings.resolved_migrate_template
         if not template_path.is_file():
-            raise DeployServiceError(503, "迁移脚本模板缺失")
+            raise DeployServiceError(503, "install.template_missing")
         try:
             template = template_path.read_text(encoding="utf-8")
         except OSError as exc:
-            raise DeployServiceError(503, "迁移脚本模板缺失") from exc
+            raise DeployServiceError(503, "install.template_missing") from exc
 
         try:
             config_pub_pem = public_key_pem(self.settings.config_public_key_path)
         except (OSError, ValueError) as exc:
-            raise DeployServiceError(503, "配置模板公钥缺失或无效") from exc
+            raise DeployServiceError(503, "install.key_invalid") from exc
 
         config_pub_b64 = base64.b64encode(config_pub_pem.encode("ascii")).decode("ascii")
         rendered = template.replace(
@@ -339,10 +350,12 @@ class DeploymentService:
             "__CONFIG_PUBLIC_KEY_B64__", config_pub_b64
         )
         if "__PUBLIC_BASE_URL__" in rendered or "__CONFIG_PUBLIC_KEY_B64__" in rendered:
-            raise DeployServiceError(503, "迁移脚本模板占位符渲染失败")
+            raise DeployServiceError(503, "install.template_invalid")
         return rendered
 
     def claim_deployment(self, raw_token: str, claim_meta: ClaimMetadata) -> dict[str, Any]:
+        if not _TOKEN.fullmatch(raw_token):
+            raise DeployServiceError(410, "install.token_invalid")
         install_token = random_token(32)
         install_hash = token_hash(install_token, self.settings.token_pepper)
         row = self.db.claim(
@@ -351,23 +364,18 @@ class DeploymentService:
             int(time.time()) + self.settings.install_session_seconds,
         )
         if not row:
-            raise DeployServiceError(410, "deployment token expired or already used")
+            raise DeployServiceError(410, "install.token_invalid")
         deployment_id = str(row["id"])
         try:
             payload = self.box.open(
                 str(row["secret_encrypted"]),
                 purpose=f"deployment:{deployment_id}",
             )
-        finally:
-            self.db.destroy_claimed_secret(deployment_id)
-        LOG.info(
-            "deployment claimed id=%s host=%s os=%s/%s arch=%s",
-            deployment_id,
-            claim_meta.hostname,
-            claim_meta.os_id,
-            claim_meta.os_version,
-            claim_meta.architecture,
-        )
+        except (ValueError, InvalidTag, UnicodeError):
+            self.db.record_install_event(deployment_id, install_hash, "FAILED", "install.payload_invalid", finished=True)
+            raise DeployServiceError(410, "install.payload_invalid") from None
+        # Machine metadata is supplied by an unauthenticated client and can contain credentials.
+        LOG.info("deployment claimed id=%s", deployment_id)
         return {
             "deployment_id": deployment_id,
             "installation_token": install_token,
@@ -379,23 +387,28 @@ class DeploymentService:
             **payload,
         }
 
-    def record_progress(self, deployment_id: str, stage: str, detail: str = "") -> None:
-        self.db.add_progress(deployment_id, stage, redact(detail))
+    def record_progress(self, deployment_id: str, install_hash: str, stage: str, detail: str = "") -> None:
+        if stage in {"SUCCESS", "FAILED", "CLAIMED"}:
+            # Existing installers announce transitions via progress as well as claim/finish.
+            # Only the authenticated transition itself is authoritative.
+            return
+        if not self.db.record_install_event(deployment_id, install_hash, stage, redact(detail)):
+            raise DeployServiceError(401, "install.expired")
 
-    def finish_deployment(self, deployment_id: str, success: bool, error: str | None = None) -> None:
-        safe_error = redact(error)[:500] if error else None
-        self.db.add_progress(
-            deployment_id,
-            "SUCCESS" if success else "FAILED",
-            safe_error or "",
-        )
-        self.db.finish(deployment_id, success, safe_error)
+    def finish_deployment(
+        self, deployment_id: str, install_hash: str, success: bool, error: str | None = None,
+    ) -> None:
+        safe_error = redact(error)[:500] if error and not success else ""
+        if not self.db.record_install_event(
+            deployment_id, install_hash, "SUCCESS" if success else "FAILED", safe_error, finished=True,
+        ):
+            raise DeployServiceError(401, "install.expired")
         LOG.info("deployment finished id=%s success=%s", deployment_id, success)
 
     def get_deployment_status(self, deployment_id: str) -> dict[str, Any]:
         row = self.db.deployment(deployment_id)
         if not row:
-            raise DeployServiceError(404, "部署任务不存在")
+            raise DeployServiceError(404, "deploy.not_found")
         raw_progress = row["progress_json"]
         progress_items: list[dict[str, Any]] = []
         if isinstance(raw_progress, str) and raw_progress.strip():
@@ -407,14 +420,14 @@ class DeploymentService:
                 for entry in decoded:
                     if not isinstance(entry, dict):
                         continue
-                    stage = str(entry.get("stage", "UNKNOWN"))
+                    stage = redact(str(entry.get("stage", "UNKNOWN")))
                     item: dict[str, Any] = {
                         "stage": stage,
-                        "label": STAGE_LABELS.get(stage, stage),
-                        "detail": str(entry.get("detail", "")),
+                        "label": _stage_label(stage),
+                        "detail": redact(str(entry.get("detail", ""))),
                         "at": int(entry.get("at", 0) or 0),
                     }
-                    if stage not in STAGE_LABELS:
+                    if stage not in STAGES:
                         item["legacy"] = True
                     progress_items.append(item)
         return {
@@ -423,16 +436,19 @@ class DeploymentService:
             "version": str(row["gateway_version"]),
             "expires_at": int(row["expires_at"]),
             "progress": progress_items,
-            "error": str(row["error_summary"]) if row["error_summary"] else None,
+            "error": redact(str(row["error_summary"])) if row["error_summary"] else None,
         }
 
     def list_recent_deployments(self, limit: int = 10) -> list[dict[str, Any]]:
         rows = self.db.recent(limit=limit)
         for row in rows:
-            stage = str(row.get("last_stage") or "")
+            stage = redact(str(row.get("last_stage") or ""))
+            row["last_stage"] = stage
+            if row.get("error_summary"):
+                row["error_summary"] = redact(str(row["error_summary"]))
             if stage:
-                row["last_stage_label"] = STAGE_LABELS.get(stage, stage)
-                row["legacy"] = stage not in STAGE_LABELS
+                row["last_stage_label"] = _stage_label(stage)
+                row["legacy"] = stage not in STAGES
             else:
                 row["last_stage_label"] = ""
                 row["legacy"] = False

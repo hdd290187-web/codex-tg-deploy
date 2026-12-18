@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from argon2.exceptions import InvalidHashError, VerificationError
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -48,7 +49,7 @@ def derive_csrf_token(session_id_hash: str, pepper: bytes) -> str:
 def verify_password(password_hash: str, password: str) -> bool:
     try:
         return PASSWORD_HASHER.verify(password_hash, password)
-    except (VerifyMismatchError, InvalidHashError):
+    except (VerificationError, InvalidHashError):
         return False
 
 
@@ -74,16 +75,52 @@ class SecretBox:
 
 
 def redact(text: str, *secrets_to_hide: str) -> str:
+    """Hide credentials in API errors, command URLs, free text and HTTP diagnostics."""
     result = text
     for secret in secrets_to_hide:
-        if secret and len(secret) >= 6:
+        if secret:
             result = result.replace(secret, "[REDACTED]")
-    result = re.sub(r"(?i)(https?://)[^\s/@:]+:[^\s/@]+@", r"\1[REDACTED]@", result)
-    result = re.sub(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~-]+", r"\1[REDACTED]", result)
-    result = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~-]{12,}", r"\1[REDACTED]", result)
-    result = re.sub(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]", result)
-    result = re.sub(r"\bsk-[A-Za-z0-9._-]{12,}\b", "[REDACTED_API_KEY]", result)
+    result = re.sub(r"(?i)(https?://)[^\s/@]+@", r"\1[REDACTED]@", result)
+    result = re.sub(r"(?i)(/(?:api/install/claim|i)/)[^\s?\"'<>]+", r"\1[REDACTED]", result)
+    result = re.sub(r"(?i)(/bot)[0-9]{6,15}(?::|%3a)[A-Za-z0-9_-]+", r"\1[REDACTED]", result)
+    result = re.sub(r"(?i)(/start(?:@\w+)?\s+|[?&]start=)[A-Za-z0-9_-]+", r"\1[REDACTED]", result)
+    result = re.sub(r"(?i)(\bbearer\s+)[^\s,;\"']+", r"\1[REDACTED]", result)
+    result = re.sub(
+        r"(?i)([\w-]{0,64}(?:api[-_]?key|token|password|passwd|secret|codex_deploy_session|authorization)"
+        r"[\"']?\s*[:=]\s*[\"']?)(?!bearer\s)[^\s\"'&,;}]+", r"\1[REDACTED]", result,
+    )
+    result = re.sub(r"\b[0-9]{6,15}(?::|%3[Aa])[A-Za-z0-9_-]{20,}", "[REDACTED_BOT_TOKEN]", result)
+    result = re.sub(r"\bsk-[A-Za-z0-9._-]{8,}", "[REDACTED_API_KEY]", result)
+    result = re.sub(r"(?i)([?&]after_id=)[^\s&]+", r"\1[REDACTED]", result)
     return result
+
+
+class _CredentialFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn's AccessFormatter unpacks the original five positional arguments.
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+            client, method, path, version, status = record.args
+            record.args = (client, method, redact(str(path)), version, status)
+        else:
+            original = record.getMessage()
+            cleaned = redact(original)
+            if original != cleaned:
+                record.msg, record.args = cleaned, ()
+        return True
+
+
+_CREDENTIAL_FILTER = _CredentialFilter()
+
+
+def install_log_redaction() -> None:
+    """Install once per logger, including when the ASGI app is constructed more than once."""
+    # Propagated records bypass filters on the parent logger. Starlette's
+    # TestClient can use httpx2 while deployed services still use httpx.
+    for name in ("httpx", "httpx2", "uvicorn.access", "uvicorn.error"):
+        logging.getLogger(name).addFilter(_CREDENTIAL_FILTER)
+    for family in ("httpcore", "httpcore2"):
+        for suffix in ("", ".http11", ".http2", ".connection", ".proxy", ".socks"):
+            logging.getLogger(family + suffix).addFilter(_CREDENTIAL_FILTER)
 
 
 def load_ed25519_public_key(path: Path) -> Ed25519PublicKey:

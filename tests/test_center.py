@@ -48,7 +48,7 @@ def settings(tmp_path: Path) -> Settings:
         password_hash=PasswordHasher().hash(PASSWORD),
         master_key=b"m" * 32,
         token_pepper=b"p" * 32,
-        public_base_url="http://testserver/codex-deploy",
+        public_base_url="http://127.0.0.1/codex-deploy",
         database_path=tmp_path / "deploy.db",
         release_dir=releases,
         installer_template=installer,
@@ -64,7 +64,7 @@ def settings(tmp_path: Path) -> Settings:
 
 @pytest.fixture
 def client(settings: Settings):
-    with TestClient(create_app(settings), base_url="http://testserver") as test_client:
+    with TestClient(create_app(settings), base_url="http://127.0.0.1") as test_client:
         yield test_client
 
 
@@ -72,7 +72,7 @@ def login(client: TestClient) -> str:
     response = client.post(
         "/codex-deploy/api/login",
         json={"password": PASSWORD},
-        headers={"Origin": "http://testserver"},
+        headers={"Origin": "http://127.0.0.1"},
     )
     assert response.status_code == 200
     assert "HttpOnly" in response.headers["set-cookie"]
@@ -117,7 +117,7 @@ def test_config_template_versions_signed_and_rollback(client: TestClient, settin
 
 def test_authenticated_agent_config_page_renders(client: TestClient) -> None:
     login(client)
-    response = client.get("/codex-deploy/config")
+    response = client.get("/codex-deploy/config?lang=zh-CN")
     assert response.status_code == 200
     assert "code-editor" in response.text
     assert "配置模板" in response.text
@@ -127,7 +127,7 @@ def test_login_failure_session_and_csrf(client: TestClient) -> None:
     wrong = client.post(
         "/codex-deploy/api/login",
         json={"password": "wrong"},
-        headers={"Origin": "http://testserver"},
+        headers={"Origin": "http://127.0.0.1"},
     )
     assert wrong.status_code == 401
     csrf = login(client)
@@ -151,12 +151,12 @@ def test_origin_and_brute_force_limit(client: TestClient) -> None:
         client.post(
             "/codex-deploy/api/login",
             json={"password": "wrong"},
-            headers={"Origin": "http://testserver"},
+            headers={"Origin": "http://127.0.0.1"},
         )
     limited = client.post(
         "/codex-deploy/api/login",
         json={"password": PASSWORD},
-        headers={"Origin": "http://testserver"},
+        headers={"Origin": "http://127.0.0.1"},
     )
     assert limited.status_code == 429
 
@@ -165,7 +165,7 @@ def test_telegram_binding_claim_once_and_secret_destruction(
     client: TestClient, settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def fake_prepare(_self):
-        return {"id": 1234567, "username": "codex_test_bot", "first_name": "Codex Test"}, 9, True
+        return {"id": 1234567, "username": "codex_test_bot", "first_name": "Codex Test"}, 9, False
 
     async def fake_poll(_self, offset, challenge):
         return offset + 1, 777, 777
@@ -179,8 +179,8 @@ def test_telegram_binding_claim_once_and_secret_destruction(
         "/codex-deploy/api/telegram/verify", json={"bot_token": bot_token}, headers=headers
     )
     assert verified.status_code == 200
-    assert verified.json()["webhook_removed"] is True
-    bound = client.get("/codex-deploy/api/telegram/bind")
+    assert verified.json()["webhook_removed"] is False
+    bound = client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers)
     assert bound.json()["bound"] is True
     api_key = "sk-test-not-logged"
     created = client.post(
@@ -209,7 +209,9 @@ def test_telegram_binding_claim_once_and_secret_destruction(
     assert claim["telegram_bot_token"] == bot_token
     assert claim["plan_reasoning_effort"] == "xhigh"
     assert 'codex_config_template' in claim and 'model_provider = "codex_tg"' in claim['codex_config_template']
-    assert 'claude_config_template' in claim and 'bypassPermissions' in claim['claude_config_template']
+    assert json.loads(claim["claude_config_template"])["permissions"]["defaultMode"] == "dontAsk"
+    assert 'sandbox_mode = "workspace-write"' in claim["codex_config_template"]
+    assert claim["execution_mode"] == "workspace"
     assert claim["release_manifest_url"].endswith("/codex-tg-1.0.0.json")
     assert client.post(f"/codex-deploy/api/install/claim/{raw_token}", json={}).status_code == 410
     row = client.app.state.db.deployment(result["id"])
@@ -252,7 +254,7 @@ def test_expired_token_is_destroyed(client: TestClient, settings: Settings, monk
         json={"bot_token": "123456:" + "A" * 30},
         headers=headers,
     )
-    client.get("/codex-deploy/api/telegram/bind")
+    client.post("/codex-deploy/api/telegram/bind", json={}, headers=headers)
     created = client.post(
         "/codex-deploy/api/deployments",
         json={
@@ -365,7 +367,7 @@ def test_cleanup_does_not_fail_fresh_claimed_install_session(client: TestClient)
 def test_generic_error_redaction_covers_tokens() -> None:
     text = (
         "Authorization: Bearer abcdefghijklmnopqrstuvwxyz "
-        "bot=123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 "
+        "bot=123456:" "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 "
         "key=sk-abcdefghijklmnopqrstuvwxyz"
     )
     result = redact(text)
@@ -385,7 +387,7 @@ def test_partial_configuration_claim_roundtrip(client, monkeypatch, mask):
     csrf = login(client)
     headers = {'X-CSRF-Token': csrf}
     client.post('/codex-deploy/api/telegram/verify', json={'bot_token': '1234567:' + 'A'*30}, headers=headers)
-    assert client.get('/codex-deploy/api/telegram/bind').json()['bound']
+    assert client.post('/codex-deploy/api/telegram/bind', json={}, headers=headers).json()['bound']
     body = {}
     if mask & 1:
         body.update(base_url='https://codex.invalid/v1', api_key='codex-private-key')
@@ -427,7 +429,7 @@ def test_codex_pre_instructions_optional_claim_roundtrip(client, monkeypatch, en
     csrf = login(client)
     headers = {'X-CSRF-Token': csrf}
     client.post('/codex-deploy/api/telegram/verify', json={'bot_token': '1234567:' + 'A' * 30}, headers=headers)
-    assert client.get('/codex-deploy/api/telegram/bind').json()['bound']
+    assert client.post('/codex-deploy/api/telegram/bind', json={}, headers=headers).json()['bound']
     prompt = '第一行\n第二行; 原样保留，不包装。'
     created = client.post('/codex-deploy/api/deployments', json={
         'codex_pre_instructions_enabled': enabled,

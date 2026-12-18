@@ -35,7 +35,7 @@ def test_migrate_route_public_render_and_zero_secret_leakage(center_settings: Se
     assert center_settings.migrate_template is None
     assert center_settings.resolved_migrate_template == sibling_template
 
-    with TestClient(create_app(center_settings), base_url="http://testserver") as client:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as client:
         # Unauthenticated public GET must succeed without session cookie or token.
         resp = client.get("/codex-deploy/migrate-v3.sh")
         assert resp.status_code == 200, resp.text
@@ -86,7 +86,7 @@ def test_migrate_route_explicit_template_and_from_env(
     settings = dataclasses.replace(center_settings, migrate_template=custom_script)
     assert settings.resolved_migrate_template == custom_script
 
-    with TestClient(create_app(settings), base_url="http://testserver") as client:
+    with TestClient(create_app(settings), base_url="http://127.0.0.1") as client:
         resp = client.get("/codex-deploy/migrate-v3.sh")
         assert resp.status_code == 200
         assert "# CUSTOM_MARKER" in resp.text
@@ -117,10 +117,10 @@ def test_migrate_route_returns_503_when_template_or_public_key_missing_or_invali
     # 1. Missing migrate-v3.sh template -> 503.
     missing_template = tmp_path / "does-not-exist-migrate.sh"
     settings_no_tpl = dataclasses.replace(center_settings, migrate_template=missing_template)
-    with TestClient(create_app(settings_no_tpl), base_url="http://testserver") as client:
+    with TestClient(create_app(settings_no_tpl), base_url="http://127.0.0.1") as client:
         resp = client.get("/codex-deploy/migrate-v3.sh")
         assert resp.status_code == 503
-        assert "迁移脚本模板缺失" in resp.text
+        assert resp.json()["detail"]["code"] == "install.template_missing"
 
     # 2. Missing config public key -> 503.
     tpl = tmp_path / "valid-migrate.sh"
@@ -130,7 +130,13 @@ def test_migrate_route_returns_503_when_template_or_public_key_missing_or_invali
         migrate_template=tpl,
         config_public_key_path=tmp_path / "missing-config-pub.pem",
     )
-    with TestClient(create_app(settings_no_pub), base_url="http://testserver") as client:
+    with pytest.raises(RuntimeError, match="public key"), TestClient(create_app(settings_no_pub)):
+        pytest.fail("Startup must refuse to sign snapshots without a verification key")
+    # If the public key disappears after startup, fail closed without exposing secret material.
+    temp_pub = tmp_path / "temporary-config-pub.pem"
+    temp_pub.write_bytes(center_settings.config_public_key_path.read_bytes())
+    with TestClient(create_app(dataclasses.replace(settings_no_pub, config_public_key_path=temp_pub))) as client:
+        temp_pub.unlink()
         resp = client.get("/codex-deploy/migrate-v3.sh")
         assert resp.status_code == 503
 
@@ -142,7 +148,7 @@ def test_migrate_route_returns_503_when_template_or_public_key_missing_or_invali
         migrate_template=tpl,
         config_public_key_path=corrupt_pub_path,
     )
-    with TestClient(create_app(settings_corrupt_pub), base_url="http://testserver") as client:
+    with TestClient(create_app(settings_corrupt_pub), base_url="http://127.0.0.1") as client:
         # Overwrite public key path with private key PEM after startup.
         corrupt_pub_path.write_bytes(center_settings.config_signing_private_key_path.read_bytes())
         resp = client.get("/codex-deploy/migrate-v3.sh")
@@ -153,20 +159,19 @@ def test_migrate_route_returns_503_when_template_or_public_key_missing_or_invali
     settings_residual = dataclasses.replace(
         center_settings,
         migrate_template=tpl,
-        public_base_url="http://testserver/__PUBLIC_BASE_URL__",
+        public_base_url="http://127.0.0.1/__PUBLIC_BASE_URL__",
     )
-    with TestClient(create_app(settings_residual), base_url="http://testserver") as client:
+    with TestClient(create_app(settings_residual), base_url="http://127.0.0.1") as client:
         resp_res = client.get("/codex-deploy/migrate-v3.sh")
         assert resp_res.status_code == 503
 
 
 def test_migrate_route_renders_real_repo_migrate_template(center_settings: Settings) -> None:
     real_template = ROOT / "installer" / "migrate-v3.sh"
-    if not real_template.is_file():
-        pytest.skip("installer/migrate-v3.sh not yet present during parallel wave")
+    assert real_template.is_file(), "The legacy migration endpoint requires its installer template"
 
     settings = dataclasses.replace(center_settings, migrate_template=real_template)
-    with TestClient(create_app(settings), base_url="http://testserver") as client:
+    with TestClient(create_app(settings), base_url="http://127.0.0.1") as client:
         resp = client.get("/codex-deploy/migrate-v3.sh")
         assert resp.status_code == 200, resp.text
         assert "text/x-shellscript" in resp.headers.get("content-type", "")

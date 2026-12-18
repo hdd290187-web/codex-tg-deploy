@@ -24,7 +24,7 @@ def test_credential_headers_are_rejected_without_blocking_actor_flag(header: str
     template += 'x-openai-actor-authorization = "true"\n'
     assert template_service_mod.validate_template_content("codex", template) == []
     errors = template_service_mod.validate_template_content("codex", template + f'"{header}" = "opaque"\n')
-    assert any("API Key" in error for error in errors)
+    assert any("credentials" in error for error in errors)
 
 
 def test_get_endpoints_never_touch_private_key_and_self_verify(
@@ -79,7 +79,7 @@ def test_restart_hydrates_valid_snapshot_from_sqlite_without_private_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When DB already holds a valid matching snapshot, startup hydrates without private key."""
-    with TestClient(create_app(center_settings), base_url="http://testserver") as first:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as first:
         first_manifest = first.get("/codex-deploy/config-templates/latest.json").content
         first_sig = first.get("/codex-deploy/config-templates/latest.json.sig").content
 
@@ -91,7 +91,7 @@ def test_restart_hydrates_valid_snapshot_from_sqlite_without_private_key(
 
     monkeypatch.setattr(template_service_mod, "load_ed25519_private_key", forbid_private_key)
 
-    with TestClient(create_app(center_settings), base_url="http://testserver") as second:
+    with TestClient(create_app(center_settings), base_url="http://127.0.0.1") as second:
         assert second.get("/codex-deploy/config-templates/latest.json").content == first_manifest
         assert second.get("/codex-deploy/config-templates/latest.json.sig").content == first_sig
 
@@ -179,7 +179,7 @@ def test_validate_endpoint_v3_rules_positive_and_negative(center_client: TestCli
             "model": "opus",
             "effortLevel": "max",
             "language": "chinese",
-            "permissions": {"defaultMode": "bypassPermissions"},
+            "permissions": {"defaultMode": "dontAsk"},
             "modelSettings": {"opus": {"effortLevel": "max"}},
             "mcpServers": {},
         }
@@ -246,7 +246,7 @@ def test_validate_endpoint_v3_rules_positive_and_negative(center_client: TestCli
     )
     assert res_cred.status_code == 200
     assert res_cred.json()["valid"] is False
-    assert any("凭据" in err or "API Key" in err for err in res_cred.json()["errors"])
+    assert res_cred.json()["issues"][0] == {"code": "config.invalidSecret", "params": {}}
 
     bad_claude_cred = json.dumps(
         {
@@ -379,11 +379,11 @@ def test_config_defaults_official_default_legacy_detail_and_home_ssr_prefill(
     assert defaults_resp.status_code == 200
     defaults_data = defaults_resp.json()
     assert defaults_data["manifest_version"] == "0"
-    assert defaults_data["codex"]["model"] == "gpt-6.3-astra"
-    assert defaults_data["codex"]["reasoning_effort"] == "xhigh"
-    assert defaults_data["codex"]["plan_reasoning_effort"] == "xhigh"
+    assert defaults_data["codex"]["model"] == "default"
+    assert defaults_data["codex"]["reasoning_effort"] == "medium"
+    assert defaults_data["codex"]["plan_reasoning_effort"] == "medium"
     assert defaults_data["codex"]["verbosity"] == "medium"
-    assert defaults_data["codex"]["baseline_version"] == "0.174.0"
+    assert defaults_data["codex"]["baseline_version"] == config_defaults.CODEX_BASELINE_VERSION
     assert defaults_data["codex"]["efforts"] == list(config_defaults.CODEX_REASONING_EFFORTS)
     assert "none" in defaults_data["codex"]["efforts"]
     assert "ultra" in defaults_data["codex"]["efforts"]
@@ -398,7 +398,7 @@ def test_config_defaults_official_default_legacy_detail_and_home_ssr_prefill(
 
     # /api/config/templates exposes managed_fields and baseline alongside existing fields.
     tpl_list = center_client.get("/codex-deploy/api/config/templates").json()
-    assert tpl_list["baseline"] == {"codex": "0.174.0", "claude": "2.1.332"}
+    assert tpl_list["baseline"] == {"codex": config_defaults.CODEX_BASELINE_VERSION, "claude": "2.1.332"}
     assert tpl_list["managed_fields"] == defaults_data["managed_fields"]
 
     # Official default endpoints for codex/claude + 404 on unknown engine.
@@ -406,7 +406,7 @@ def test_config_defaults_official_default_legacy_detail_and_home_ssr_prefill(
     assert off_codex.status_code == 200
     assert off_codex.json()["content"] == config_defaults.render_codex_config()
     assert off_codex.json()["schema_era"] == "v3.1"
-    assert off_codex.json()["baseline_version"] == "0.174.0"
+    assert off_codex.json()["baseline_version"] == config_defaults.CODEX_BASELINE_VERSION
 
     off_claude = center_client.get("/codex-deploy/api/config/templates/default/claude")
     assert off_claude.status_code == 200

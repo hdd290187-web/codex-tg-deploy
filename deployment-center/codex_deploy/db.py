@@ -11,6 +11,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Final
 
+from .security import redact
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # pragma: no cover - Python 3.10 compatibility (Ubuntu 22.04)
@@ -32,6 +34,12 @@ _LEGACY_CODEX_DEFAULT_HASHES: Final[frozenset[str]] = frozenset(
 _MANIFEST_VERSION_META_KEY: Final[str] = "config_manifest_version"
 # Exact v3.1.3 rendered text, including comments; preserve edited templates.
 _V313_CODEX_TEXT_SHA256: Final[str] = "1ee07ae7b35327304bc5cf2e07e9dc12233fa13bf6ec22e16b1743b06f07ff36"
+
+# Exact LF-normalized release templates. Even a comment is an administrator edit.
+_V320_DEFAULTS: Final[dict[str, str]] = {
+    "codex": "c20251db60cd4c21552f1b0aa73e43b74d3f6c80785546874e961fb708fe5afb",
+    "claude": "b0fb6fc34d08288621e96be59e193f99ba7c3117ad6dde2a4cd4e43a89c57357",
+}
 
 CORE_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS sessions (
@@ -185,9 +193,21 @@ def _safe_json_list(raw: object) -> list[dict[str, Any]]:
     return [item for item in parsed if isinstance(item, dict)]
 
 
+def _safe_checks(checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {key: redact(value) if isinstance(value, str) else value for key, value in item.items()
+         if key in {"name", "passed", "detail", "duration_ms"}}
+        for item in checks
+    ]
+
+
 def _decode_job_row(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
-    item["checks"] = _safe_json_list(item.get("checks_json"))
+    for key in ("error_summary", "log_summary"):
+        if item.get(key):
+            item[key] = redact(str(item[key]))
+    item["checks"] = _safe_checks(_safe_json_list(item.get("checks_json")))
+    item["checks_json"] = json.dumps(item["checks"], ensure_ascii=False, separators=(",", ":"))
     return item
 
 
@@ -233,6 +253,7 @@ class Database:
                         self._migration_004_v310_defaults_and_manifest_counter,
                     ),
                     (5, "005_codex_astra_defaults", self._migration_005_codex_astra_defaults),
+                    (6, "006_binding_confirmation_and_safe_defaults", self._migration_006_safe_defaults),
                 )
                 applied_rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
                 applied = {int(row["version"]) for row in applied_rows}
@@ -241,6 +262,10 @@ class Database:
                         continue
                     conn.execute("BEGIN IMMEDIATE")
                     try:
+                        # Another worker may have migrated while we waited for the writer lock.
+                        if conn.execute("SELECT 1 FROM schema_migrations WHERE version=?", (version,)).fetchone():
+                            conn.rollback()
+                            continue
                         func(conn)
                         conn.execute(
                             "INSERT INTO schema_migrations(version, name, applied_at) VALUES(?, ?, ?)",
@@ -495,12 +520,47 @@ class Database:
             """INSERT INTO config_templates(engine, version, content, sha256, created_at, schema_era, note)
                VALUES('codex', ?, ?, ?, ?, 'v3.1', ?)""",
             (int(row["version"]) + 1, content, hashlib.sha256(content.encode()).hexdigest(), now,
-             "Codex 默认模板（Astra / 872K）"),
+             "Updated stock Codex template"),
         )
         conn.execute(
             "UPDATE center_meta SET value=CAST(value AS INTEGER)+1, updated_at=? WHERE key=?",
             (now, _MANIFEST_VERSION_META_KEY),
         )
+
+    @staticmethod
+    def _migration_006_safe_defaults(conn: sqlite3.Connection) -> None:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(bot_bindings)")}
+        if "confirmation_hash" not in columns:
+            conn.execute("ALTER TABLE bot_bindings ADD COLUMN confirmation_hash TEXT")
+        if "confirmation_expires_at" not in columns:
+            conn.execute("ALTER TABLE bot_bindings ADD COLUMN confirmation_expires_at INTEGER")
+
+        changed = False
+        now = int(time.time())
+        for engine, fingerprint in _V320_DEFAULTS.items():
+            row = conn.execute(
+                "SELECT version,content FROM config_templates WHERE engine=? ORDER BY version DESC LIMIT 1",
+                (engine,),
+            ).fetchone()
+            if row is None:  # Virtual v0 is rendered from the current gateway defaults.
+                continue
+            previous = str(row["content"]).replace("\r\n", "\n")
+            if hashlib.sha256(previous.encode()).hexdigest() != fingerprint:
+                continue
+            content = str(_import_config_defaults().render_default_template(engine))
+            if previous == content:
+                continue
+            conn.execute(
+                """INSERT INTO config_templates(engine, version, content, sha256, created_at, schema_era, note)
+                   VALUES(?, ?, ?, ?, ?, 'v3.1', 'Updated stock template for workspace isolation')""",
+                (engine, int(row["version"]) + 1, content, hashlib.sha256(content.encode()).hexdigest(), now),
+            )
+            changed = True
+        if changed:
+            conn.execute(
+                "UPDATE center_meta SET value=CAST(value AS INTEGER)+1,updated_at=? WHERE key=?",
+                (now, _MANIFEST_VERSION_META_KEY),
+            )
 
     def schema_version(self) -> int:
         conn = self.connect()
@@ -521,17 +581,17 @@ class Database:
             conn.close()
 
     def cleanup(self, now: int | None = None) -> None:
-        now = now or int(time.time())
+        now = int(time.time()) if now is None else now
         with self._lock:
             conn = self.connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
-                conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+                conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
                 conn.execute("DELETE FROM login_attempts WHERE attempted_at < ?", (now - 86400,))
-                conn.execute("DELETE FROM bot_bindings WHERE expires_at < ?", (now,))
+                conn.execute("DELETE FROM bot_bindings WHERE expires_at <= ?", (now,))
                 conn.execute(
                     "UPDATE deployments SET status='EXPIRED', secret_encrypted=NULL "
-                    "WHERE status='WAITING' AND expires_at < ?",
+                    "WHERE status='WAITING' AND expires_at <= ?",
                     (now,),
                 )
                 conn.execute(
@@ -539,12 +599,12 @@ class Database:
                        install_session_hash=NULL,install_session_expires_at=NULL,
                        error_summary=COALESCE(error_summary,'installation session expired')
                        WHERE status='CLAIMED' AND install_session_expires_at IS NOT NULL
-                         AND install_session_expires_at < ?""",
+                         AND install_session_expires_at <= ?""",
                     (now, now),
                 )
                 conn.execute(
                     "UPDATE deployments SET install_session_hash=NULL, install_session_expires_at=NULL "
-                    "WHERE install_session_expires_at IS NOT NULL AND install_session_expires_at < ?",
+                    "WHERE install_session_expires_at IS NOT NULL AND install_session_expires_at <= ?",
                     (now,),
                 )
                 conn.commit()
@@ -570,7 +630,7 @@ class Database:
         try:
             return _as_row(
                 conn.execute(
-                    "SELECT * FROM sessions WHERE id_hash=? AND expires_at>=?",
+                    "SELECT * FROM sessions WHERE id_hash=? AND expires_at>?",
                     (sid_hash, int(time.time())),
                 ).fetchone()
             )
@@ -596,20 +656,25 @@ class Database:
         finally:
             conn.close()
 
-    def failed_login_count(self, ip: str, since: int) -> int:
+    def reserve_login_attempt(self, ip: str, *, limit: int, window: int) -> int | None:
+        """Rate-limit concurrent password checks across workers before starting Argon2."""
         conn = self.connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
             row = conn.execute(
-                "SELECT count(*) AS n FROM login_attempts WHERE ip=? AND attempted_at>=?", (ip, since)
+                "SELECT count(*) AS n FROM login_attempts WHERE ip=? AND attempted_at>?", (ip, now - window),
             ).fetchone()
-            return int(row["n"]) if row else 0
-        finally:
-            conn.close()
-
-    def record_failed_login(self, ip: str) -> None:
-        conn = self.connect()
-        try:
-            conn.execute("INSERT INTO login_attempts(ip,attempted_at) VALUES(?,?)", (ip, int(time.time())))
+            count = int(row["n"])
+            if count >= limit:
+                conn.rollback()
+                return None
+            conn.execute("INSERT INTO login_attempts(ip,attempted_at) VALUES(?,?)", (ip, now))
+            conn.commit()
+            return count
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -620,20 +685,25 @@ class Database:
         finally:
             conn.close()
 
-    def put_binding(self, values: dict[str, Any]) -> None:
+    def put_binding(self, values: dict[str, Any]) -> bool:
         conn = self.connect()
         try:
-            conn.execute(
+            result = conn.execute(
                 """INSERT INTO bot_bindings(
-                    session_hash,token_encrypted,bot_id,username,display_name,update_offset,expires_at
-                ) VALUES(:session_hash,:token_encrypted,:bot_id,:username,:display_name,:update_offset,:expires_at)
+                    session_hash,token_encrypted,bot_id,username,display_name,update_offset,expires_at,
+                    confirmation_hash,confirmation_expires_at
+                ) SELECT :session_hash,:token_encrypted,:bot_id,:username,:display_name,:update_offset,:expires_at,
+                         :confirmation_hash,:confirmation_expires_at
+                  WHERE EXISTS (SELECT 1 FROM sessions WHERE id_hash=:session_hash AND expires_at>:now)
                 ON CONFLICT(session_hash) DO UPDATE SET
                     token_encrypted=excluded.token_encrypted, bot_id=excluded.bot_id,
                     username=excluded.username, display_name=excluded.display_name,
                     update_offset=excluded.update_offset, user_id=NULL, chat_id=NULL,
+                    confirmation_hash=excluded.confirmation_hash, confirmation_expires_at=excluded.confirmation_expires_at,
                     expires_at=excluded.expires_at""",
-                values,
+                {"confirmation_hash": None, "confirmation_expires_at": None, **values, "now": int(time.time())},
             )
+            return result.rowcount == 1
         finally:
             conn.close()
 
@@ -642,39 +712,76 @@ class Database:
         try:
             return _as_row(
                 conn.execute(
-                    "SELECT * FROM bot_bindings WHERE session_hash=? AND expires_at>=?",
+                    "SELECT * FROM bot_bindings WHERE session_hash=? AND expires_at>?",
                     (session_hash, int(time.time())),
                 ).fetchone()
             )
         finally:
             conn.close()
 
-    def update_binding_poll(
-        self, session_hash: str, offset: int, user_id: int | None = None, chat_id: int | None = None
-    ) -> None:
+    def consume_webhook_confirmation(self, session_hash: str, bot_id: int, digest: str, encrypted: str) -> bool:
+        """Atomically spend approval before the irreversible call, including on network failure."""
         conn = self.connect()
         try:
-            if user_id is None:
-                conn.execute(
-                    "UPDATE bot_bindings SET update_offset=? WHERE session_hash=?", (offset, session_hash)
-                )
-            else:
-                conn.execute(
-                    "UPDATE bot_bindings SET update_offset=?,user_id=?,chat_id=? WHERE session_hash=?",
-                    (offset, user_id, chat_id, session_hash),
-                )
+            now = int(time.time())
+            result = conn.execute(
+                """UPDATE bot_bindings SET confirmation_hash=NULL
+                   WHERE session_hash=? AND bot_id=? AND token_encrypted=? AND confirmation_hash=?
+                     AND confirmation_expires_at>? AND expires_at>? AND user_id IS NULL
+                     AND EXISTS (SELECT 1 FROM sessions WHERE id_hash=session_hash AND expires_at>?)""",
+                (session_hash, bot_id, encrypted, digest, now, now, now),
+            )
+            return result.rowcount == 1
         finally:
             conn.close()
 
-    def create_deployment(self, values: dict[str, Any]) -> None:
+    def activate_binding(self, session_hash: str, previous: str, encrypted: str, expires_at: int) -> bool:
         conn = self.connect()
         try:
-            conn.execute(
+            now = int(time.time())
+            result = conn.execute(
+                """UPDATE bot_bindings SET token_encrypted=?, confirmation_expires_at=NULL, expires_at=?
+                   WHERE session_hash=? AND token_encrypted=? AND confirmation_hash IS NULL
+                     AND confirmation_expires_at>? AND expires_at>?
+                     AND EXISTS (SELECT 1 FROM sessions WHERE id_hash=session_hash AND expires_at>?)""",
+                (encrypted, expires_at, session_hash, previous, now, now, now),
+            )
+            return result.rowcount == 1
+        finally:
+            conn.close()
+
+    def update_binding_poll(
+        self, session_hash: str, previous: str, offset: int, user_id: int | None, chat_id: int | None,
+        encrypted: str,
+    ) -> bool:
+        """A delayed poll must never bind a replacement bot or overwrite the first owner."""
+        conn = self.connect()
+        try:
+            now = int(time.time())
+            result = conn.execute(
+                """UPDATE bot_bindings SET update_offset=MAX(update_offset, ?),user_id=?,chat_id=?,token_encrypted=?
+                   WHERE session_hash=? AND token_encrypted=? AND user_id IS NULL AND expires_at>?
+                     AND confirmation_expires_at IS NULL
+                     AND EXISTS (SELECT 1 FROM sessions WHERE id_hash=session_hash AND expires_at>?)""",
+                (offset, user_id, chat_id, encrypted, session_hash, previous, now, now),
+            )
+            return result.rowcount == 1
+        finally:
+            conn.close()
+
+    def create_deployment(self, values: dict[str, Any], session_hash: str, binding: str) -> bool:
+        conn = self.connect()
+        try:
+            result = conn.execute(
                 """INSERT INTO deployments(
                     id,token_hash,secret_encrypted,status,gateway_version,created_at,expires_at,progress_json
-                ) VALUES(:id,:token_hash,:secret_encrypted,'WAITING',:gateway_version,:created_at,:expires_at,'[]')""",
-                values,
+                ) SELECT :id,:token_hash,:secret_encrypted,'WAITING',:gateway_version,:created_at,:expires_at,'[]'
+                  WHERE EXISTS (SELECT 1 FROM bot_bindings b JOIN sessions s ON s.id_hash=b.session_hash
+                      WHERE b.session_hash=:session AND b.token_encrypted=:binding AND b.user_id=b.chat_id
+                        AND b.user_id>0 AND b.confirmation_expires_at IS NULL AND b.expires_at>:now AND s.expires_at>:now)""",
+                {**values, "session": session_hash, "binding": binding, "now": int(time.time())},
             )
+            return result.rowcount == 1
         finally:
             conn.close()
 
@@ -693,17 +800,21 @@ class Database:
             conn.close()
 
     def claim(self, hashed: str, session_hash: str, session_expires: int) -> sqlite3.Row | None:
-        now = int(time.time())
         with self._lock:
             conn = self.connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                now = int(time.time())
                 row = _as_row(conn.execute("SELECT * FROM deployments WHERE token_hash=?", (hashed,)).fetchone())
-                if not row or row["status"] != "WAITING" or row["expires_at"] < now or not row["secret_encrypted"]:
+                if not row or row["status"] != "WAITING" or not row["secret_encrypted"]:
                     conn.rollback()
                     return None
+                if row["expires_at"] <= now:
+                    conn.execute("UPDATE deployments SET status='EXPIRED',secret_encrypted=NULL WHERE id=?", (row["id"],))
+                    conn.commit()
+                    return None
                 updated = conn.execute(
-                    """UPDATE deployments SET status='CLAIMED',claimed_at=?,install_session_hash=?,
+                    """UPDATE deployments SET status='CLAIMED',secret_encrypted=NULL,claimed_at=?,install_session_hash=?,
                        install_session_expires_at=?,progress_json=?
                        WHERE id=? AND status='WAITING'""",
                     (
@@ -725,51 +836,51 @@ class Database:
             finally:
                 conn.close()
 
-    def destroy_claimed_secret(self, deployment_id: str) -> None:
-        conn = self.connect()
-        try:
-            conn.execute("UPDATE deployments SET secret_encrypted=NULL WHERE id=?", (deployment_id,))
-        finally:
-            conn.close()
-
     def install_session(self, deployment_id: str, session_hash: str) -> sqlite3.Row | None:
         conn = self.connect()
         try:
             return _as_row(
                 conn.execute(
                     """SELECT * FROM deployments WHERE id=? AND install_session_hash=?
-                       AND install_session_expires_at>=?""",
+                       AND status='CLAIMED' AND install_session_expires_at>?""",
                     (deployment_id, session_hash, int(time.time())),
                 ).fetchone()
             )
         finally:
             conn.close()
 
-    def add_progress(self, deployment_id: str, stage: str, detail: str = "") -> None:
-        with self._lock:
-            conn = self.connect()
-            try:
-                row = conn.execute("SELECT progress_json FROM deployments WHERE id=?", (deployment_id,)).fetchone()
-                if not row:
-                    return
-                progress = _safe_json_list(row["progress_json"])
-                progress.append({"stage": stage[:48], "detail": detail[:240], "at": int(time.time())})
-                conn.execute(
-                    "UPDATE deployments SET progress_json=? WHERE id=?",
-                    (json.dumps(progress[-80:], separators=(",", ":"), ensure_ascii=False), deployment_id),
-                )
-            finally:
-                conn.close()
-
-    def finish(self, deployment_id: str, success: bool, error: str | None = None) -> None:
+    def record_install_event(
+        self, deployment_id: str, install_hash: str, stage: str, detail: str = "", *, finished: bool = False,
+    ) -> bool:
+        """Check authorization and append or finalize under the same cross-process writer lock."""
         conn = self.connect()
         try:
-            conn.execute(
-                """UPDATE deployments SET status=?,completed_at=?,error_summary=?,
-                   install_session_hash=NULL,install_session_expires_at=NULL,secret_encrypted=NULL
-                   WHERE id=?""",
-                ("SUCCESS" if success else "FAILED", int(time.time()), (error or "")[:500] or None, deployment_id),
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            now = int(time.time())
+            row = conn.execute(
+                """SELECT progress_json FROM deployments WHERE id=? AND status='CLAIMED'
+                   AND install_session_hash=? AND install_session_expires_at>?""",
+                (deployment_id, install_hash, now),
+            ).fetchone()
+            if not row:
+                conn.rollback()
+                return False
+            progress = _safe_json_list(row["progress_json"])
+            progress.append({"stage": stage[:48], "detail": detail[:240], "at": now})
+            encoded = json.dumps(progress[-80:], separators=(",", ":"), ensure_ascii=False)
+            if finished:
+                conn.execute(
+                    """UPDATE deployments SET progress_json=?,status=?,completed_at=?,error_summary=?,
+                       install_session_hash=NULL,install_session_expires_at=NULL,secret_encrypted=NULL WHERE id=?""",
+                    (encoded, stage, now, detail[:500] or None, deployment_id),
+                )
+            else:
+                conn.execute("UPDATE deployments SET progress_json=? WHERE id=?", (encoded, deployment_id))
+            conn.commit()
+            return True
+        except BaseException:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -1142,7 +1253,7 @@ class Database:
                         archive_path,
                         status,
                         source,
-                        verification_summary,
+                        redact(verification_summary),
                         now,
                         active_ts,
                     ),
@@ -1332,7 +1443,7 @@ class Database:
         checks: list[dict[str, Any]] | None = None,
     ) -> None:
         now = int(time.time())
-        checks_json = json.dumps(checks or [], ensure_ascii=False, separators=(",", ":"))
+        checks_json = json.dumps(_safe_checks(checks or []), ensure_ascii=False, separators=(",", ":"))
         with self._lock:
             conn = self.connect()
             try:
@@ -1353,8 +1464,8 @@ class Database:
                         candidate_codex_version,
                         candidate_claude_version,
                         published_release_id,
-                        (error_summary or "")[:1000] or None,
-                        log_summary[:4000],
+                        redact(error_summary or "")[:1000] or None,
+                        redact(log_summary)[:4000],
                         checks_json,
                         now,
                         now,

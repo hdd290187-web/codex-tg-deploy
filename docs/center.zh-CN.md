@@ -1,0 +1,173 @@
+# 自建多机部署中心（可选）
+
+[English](center.md) · [项目主页](../README.zh-CN.md) · [文档导航](README.zh-CN.md)
+
+如果你需要向自己管理的多台 Linux 主机分发已签名的网关和配置模板，可以按此指南部署。只有一台网关时，使用[单机安装器](../installer/self_host.py)即可。每台网关独立运行。部署中心提供管理后台、一次性安装入口和公开下载目录。[本地演示](../scripts/demo.py)单独运行，生产环境不包含演示代码或路由。
+
+**4.0.0 尚未发布。** 请先在可丢弃的虚拟机中使用专用测试域名、合成数据和全新测试密钥演练。不要把演练签名用于生产。域名、证书和密钥均由你管理。迁移时，请让原部署中心停机并保留原机，以便回退。
+
+## 1. 准备主机
+
+准备一台全新的 x86-64 或 arm64 主机，使用 systemd 和 Python 3.10 或更新版本，提前配置自己的 DNS 和 TLS 证书。以下命令面向 Ubuntu 22.04、24.04 和 Debian 12。请在已审阅的本地源码根目录执行。使用 `sudo` 就是授予这份源码管理员权限，先审阅两份文件清单，并在独立开发环境中完成[质量检查](../CONTRIBUTING.zh-CN.md)。
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl nginx passwd python3 python3-venv
+BASE=https://center.example.org/codex-deploy
+D=/opt/codex-deploy
+sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight --public-base-url "$BASE"
+sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-url "$BASE"
+curl -fsS http://127.0.0.1:8787/codex-deploy/health
+```
+
+执行前把 `center.example.org` 改成自己的域名，保留 `/codex-deploy` 路径。预检检查系统、工具、服务账户、目录、源码清单和回环端口，不创建文件，也不会连接上游。DNS、证书、上游连通性、依赖兼容性和可用磁盘空间需另行核实。遇到非本工具管理的已有安装、自定义服务覆盖配置或端口冲突，脚本会拒绝安装。已有部署中心请先看[旧版迁移](#迁移-v3-部署中心)。Nginx 配置由管理员单独接入。
+
+在隐藏输入提示下，两次输入 12 至 256 个字符的独立强密码。隔离的自动配置程序也可以仅为本次调用设置 `CODEX_DEPLOY_BOOTSTRAP_PASSWORD`。不要将明文密码写入命令行或 Shell 历史。`install` 将生成 Argon2id 密码哈希、随机主密钥、令牌保护密钥和两对独立的 Ed25519 密钥，并启动一个只监听回环的 Web 进程。首次检查应返回 `status=ok` 和 `database=true`，发布字段此时仍为空。对健康的受管实例重复执行 `install` 会保留已有数据、配置和密钥。依赖安装失败时，修复后重试，脚本会在最终目录新建独立虚拟环境。
+
+安装器仅读取 [requirements-center.lock](../requirements-center.lock)，使用二进制 wheel。需要离线安装时，在 `preflight`、`install` 或 `upgrade` 中加上 `--wheelhouse /absolute/wheels`，预先备齐目标 Python 版本和架构所需的直接与间接依赖。这个目录仅供部署中心安装使用，后面的组件检查仍需连接上游。
+
+| 账户或角色 | 权限范围 |
+| --- | --- |
+| root | 持有 `versions/`、`current` 链接、服务单元、`/etc/codex-deploy.env`（0600）、`keys/` 和 `backups/`。不要用 `source` 执行环境文件。 |
+| `codex-deploy` | 通过专用组读取模板签名私钥，运行 Web 并写入 `data/`。无法读取发布私钥或写入 `releases/`。 |
+| `codex-deploy-sync` | 通过独立组读取发布私钥并写入 `releases/`。服务无法访问 Web 环境文件和模板私钥。 |
+| 临时探测账户 | 在私有临时目录执行兼容性检查。只有签名账户可连接其套接字。 |
+| `codex-deploy-data` | 两个 systemd 服务的附加组，用于共享 SQLite 数据库、WAL 和队列触发文件。不要加入日常登录账户。 |
+| Nginx | 通过静态下载路径读取公开制品，其余请求反代到 `127.0.0.1:8787`。 |
+
+将环境文件、两对密钥、数据库与签名制品一起保存在加密且访问受限的备份中。主密钥用于保护已有凭据，已安装客户端依靠公钥建立信任。常规升级不能重新生成这些密钥。
+
+## 2. 本地签名与验证
+
+以下命令适用于已独立验收的同一份源码。生产副本只包含运行文件，因此这里使用 `--skip-tests` 跳过开发测试。文件清单、翻译资源、签名、哈希和体积校验仍会执行。使用独立签名账户操作。第一次安装取 `VERSION` 中的版本号。
+
+```bash
+D=/opt/codex-deploy
+PY="$D/current/.venv/bin/python"
+TOOLS="$D/current/release-tools"
+VERSION=$(cat "$D/current/VERSION")
+sudo -u codex-deploy-sync "$PY" -I -B "$TOOLS/release.py" release --version "$VERSION" \
+  --keys-dir "$D/keys" --release-dir "$D/releases" --skip-tests
+"$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases"
+sudo -u codex-deploy test ! -r "$D/keys/release-private.pem"
+sudo -u codex-deploy test ! -w "$D/releases"
+sudo -u codex-deploy-sync test ! -r "$D/keys/config-template-private.pem"
+```
+
+同一版本不可覆盖。版本已存在时请验签核对，代码变化后使用新版本。`release.py` 只在本地产生网关源码包和签名，不上传文件，也不会创建公开发布。[网关白名单](../release-tools/gateway-files.txt)包含所有入口脚本和中英文资源，包内唯一的密钥文件是模板公钥。白名单外文件、链接、疑似敏感内容、Python 语法错误、依赖版本或资源不匹配，以及超过 **500 KiB（512,000 字节）** 的压缩包都会阻止签名。复现实验可设置 `SOURCE_DATE_EPOCH` 固定清单时间戳。比较字节时应使用相同源码、公钥、Python 与 zlib 版本。
+
+随后显式初始化组件清单。该步骤访问 PyPI 和 Claude Code 分发站点，并执行 SDK 与 CLI 兼容性检查。目前的清单格式要求两种组件都通过验证，即使网关只使用 Codex。此过程无需真实 Bot、模型凭据或付费推理。systemd 签名进程通过私有 Unix 套接字传递候选版本信息。临时非特权账户负责执行上游代码，不能访问密钥、Web 环境文件、制品和数据库。探测服务不可用或结果不完整时，签名会被阻止。启用自动检查前请先审阅上游来源。旧版 CLI 在受管安装目录以外直接运行时仍使用本地探测，请仅在隔离测试环境使用此方式。
+
+```bash
+sudo systemctl start codex-deploy-component-bootstrap.service
+"$PY" -I -B "$TOOLS/component_sync_cli.py" verify --json
+sudo /usr/bin/python3 -I -B "$TOOLS/center_host.py" check
+```
+
+预期返回 `present=true`、`signature_valid=true` 和非空的组件版本 ID。`check` 还会核对数据库和网关签名包。首次检查失败或被阻止时，**不要开放安装**。查看 `sudo journalctl -u codex-deploy-component-bootstrap.service -n 60 --no-pager`，修复网络、磁盘空间或兼容性问题后再重试。禁止用未签名清单替代校验。需要在 Web 上触发组件检查和回退时启用 `.path`，每日定时检查可单独选择。
+
+```bash
+sudo systemctl enable --now codex-deploy-component-sync.path
+# Optional daily upstream checks, 04:15 UTC with up to 15 minutes of jitter
+sudo systemctl enable --now codex-deploy-component-sync.timer
+```
+
+## 3. 配置 HTTPS，验证公开路径
+
+使用独立的 HTTPS 虚拟主机。将后台访问限制在可信管理员范围内，不对公网开放 8787 端口。确保目标主机能访问安装、配置模板和发布文件。第一个 `include` 在 Nginx 的 `http` 中只配置一次，置于虚拟主机之前；第二个放入对应的 TLS `server` 中。替换证书路径。不要让 CDN、负载均衡、错误日志或访问日志记录一次性 URL。示例假定 Nginx 直接获取真实客户端 IP。如有前置反代，请独立配置可信代理地址。
+
+```nginx
+# Inside http, before server blocks
+include /opt/codex-deploy/current/release-tools/nginx-http.conf;
+
+server {
+    listen 443 ssl;
+    server_name center.example.org;
+    ssl_certificate /path/to/fullchain.pem;
+    ssl_certificate_key /path/to/privkey.pem;
+    include /opt/codex-deploy/current/deployment-center/nginx-location.conf;
+}
+```
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+curl -fsS "$BASE/health"
+curl -fsS "$BASE/releases/latest.json" | cmp - "$D/releases/latest.json"
+curl -fsS "$BASE/releases/components.json.sig" | cmp - "$D/releases/components.json.sig"
+curl -sS -o /dev/null -w '%{http_code}\n' "$BASE/releases/release-private.pem"  # 404
+```
+
+将两个公开响应与本机已验签的文件进行比对。不要用 `-k` 跳过证书验证。打开 `$BASE/` 登录，选择语言，核对签名版本和配置模板，再绑定专用 Bot 并生成一次性安装命令。验证 Bot 和接管已有 webhook 是两个独立操作。在目标机审阅脚本，核对界面显示的摘要。安装命令和链接都属于临时凭据，请遵守界面所示有效期，不要粘贴到公开问题中。部署中心离线后，已安装的网关仍可独立运行。
+
+[查看部署中心界面示例](assets/center-zh-CN.png)，了解 Bot 绑定入口和组件签名状态。截图使用本地 HTTP 连接和合成数据。远程访问时若看到 HTTP 警告，请先检查 HTTPS 配置，再输入凭据。
+
+## 4. 升级与恢复
+
+整个维护窗口内关闭公开访问，等现有安装与组件任务结束。操作前备份密钥、环境、签名制品和数据。在已审阅的新源码目录运行命令。源码摘要变化时，脚本会建立新版本目录，暂停已启用的触发器，遇到正在运行的签名进程会拒绝切换。随后停止 Web，将离线数据库及 WAL 存入 `backups/`，安装匹配的单元，切换 `current` 并等待本地健康检查。新服务启动失败时会恢复原代码和原数据库。切换或恢复成功后会重新启动先前处于活动状态的触发器。
+
+```bash
+sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight
+sudo /usr/bin/python3 -I -B release-tools/center_host.py upgrade
+sudo nginx -t && sudo systemctl reload nginx
+sudo /usr/bin/python3 -I -B release-tools/center_host.py check
+```
+
+`preflight` 和 `upgrade` 会按 `X.Y.Z` 的三个数字逐项比较已安装版本和候选源码的 `VERSION`。若版本较旧或无法识别，脚本会在创建新环境或停服前拒绝操作。同版本的源码摘要有变化时可以更新。恢复较早版本必须用 `rollback` 指定匹配的代码和数据库快照，并显式传入 `--accept-data-loss`。
+
+升级部署中心不会改变已发布的网关制品。需要分发新网关时单独执行第 2 步。如需在**重新开放流量前**撤销部署中心升级，使用 `upgrade` 输出的快照 ID。
+
+```bash
+sudo /usr/bin/python3 -I -B release-tools/center_host.py rollback \
+  --snapshot SNAPSHOT_ID --accept-data-loss
+sudo nginx -t && sudo systemctl reload nginx
+sudo /usr/bin/python3 -I -B release-tools/center_host.py check
+```
+
+还原数据库会丢失其后的写入，可能恢复已领取的令牌或旧会话。保持站点离线。如果已经接收过新请求，必须先核对这些记录。内置快照不包含密钥、环境、Nginx 和 `releases/`，务必另做加密备份。不要让旧代码直接打开已迁移的新数据库。
+
+`verify --require-runtime` 和 `activate --require-runtime` 会检查当前白名单、文件权限、Python 语法、双语资源、依赖版本和模板公钥。历史版本的白名单如有差异，可用普通 `verify` 核对签名和哈希。请为回退保留与之匹配的部署中心代码。
+
+如需切换网关下载版本，选择兼容且已签名的旧 **4.x** 版本。该操作只改变部署中心提供的版本，不会自动降级现有网关。组件版本可在启用 `.path` 后从 Web 历史记录单独回退。
+
+```bash
+sudo -u codex-deploy-sync "$PY" -I -B "$TOOLS/release.py" activate --require-runtime --version X.Y.Z \
+  --keys-dir "$D/keys" --release-dir "$D/releases"
+"$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+`latest.json` 与独立签名分别原子替换。切换时跨越两个版本的请求可能拿到不匹配的文件。应拒绝验签失败的结果，切换完成后重新获取整对文件。突然断电时，先保持站点离线，确认有无发布进程，再检查 `.gateway-release.lock` 和 `.gateway-*`。保留恢复文件，用 `verify --version X.Y.Z` 验证完整版本。只有确认发布进程已退出，才能清理遗留的空锁目录。用 `activate` 重建当前指针。先执行 `prune_releases.py --release-dir "$D/releases"` 预览清理范围，确认没有正在发布的制品，暂停触发器、定时器并等签名任务结束，再考虑 `--apply`。另行保留需要回退的历史版本。
+
+## 迁移 v3 部署中心
+
+请使用**另一台新主机**，保持原有 HTTPS 地址。将原虚拟机作为回退点，不要在旧的非受管目录上覆盖安装。关闭入口，等待已有安装和组件任务结束，记下原来启用的触发器，停止旧进程。导出一致的 SQLite 备份、原环境文件、四个 PEM 文件和签名制品。以下示例使用原有标准路径和 `sqlite3` 工具。每次使用新的私有目录。
+
+```bash
+sudo systemctl stop codex-deploy-component-sync.timer codex-deploy-component-sync.path
+sudo systemctl is-active codex-deploy-component-sync.service  # wait until inactive
+sudo systemctl stop codex-deploy.service
+B=/root/center-export
+sudo mkdir -m 0700 "$B"
+sudo install -m 0600 /etc/codex-deploy.env "$B/codex-deploy.env"
+sudo sqlite3 -readonly /opt/codex-deploy/data/deploy.db ".backup '$B/deploy.db'"
+sudo cp -a /opt/codex-deploy/keys /opt/codex-deploy/releases "$B/"
+```
+
+使用私密加密通道转移备份并独立校验完整性。新主机上的备份目录应归 root 所有，权限为 0700，不含链接。使用原来的 `BASE` 在新源码目录执行。
+
+```bash
+sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight --public-base-url "$BASE" --from-backup /root/center-export
+sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-url "$BASE" --from-backup /root/center-export
+```
+
+导入程序要求旧版双引号格式的环境文件、匹配的密钥对、独立完整的数据库及已签名的网关和组件清单。保留原密码哈希、主密钥、令牌保护密钥、数据库、可信密钥与验证通过的发布历史。服务路径按新布局重建，额外环境变量不会被带入，请独立审阅并重新应用自定义配置。首次 Web 启动时，正常数据库迁移只作用于新副本。生成新安装命令前，务必先发布匹配的 4.x 网关，重复上述校验，并检查一份旧模板与一个已有客户端。迁移失败时隔离新主机，恢复旧机的服务、原触发器和流量。不能让两套数据库同时对外服务。
+
+## 排障与停用
+
+- 登录失败时核对 HTTPS 域名和路径、Cookie 与反向代理头。出现 502 时检查 `sudo journalctl -u codex-deploy.service -n 60 --no-pager` 和回环健康接口。不要分享未经脱敏的日志。
+- 权限报错时用 `stat` 核对私钥和 SQLite 数据库，检查 `systemctl cat codex-deploy.service`。不要授权 Web 读取发布私钥或改成 root 运行。
+- 用 `--locale zh-CN --help` 或 `--locale en --help` 查看帮助。`CODEX_TG_LANGUAGE` 优先于系统语言，未知语言回退英文。`--json` 保留原有字段名和状态码。
+- 停用时先撤下 Nginx 的两个 `include`，验证并重新加载，禁用活动触发器，等签名进程结束，再执行 `sudo systemctl disable --now codex-deploy.service`。仅移除 `/etc/systemd/system/` 下已确认属于部署中心的服务单元，再运行 `sudo systemctl daemon-reload`。在确认备份和保留策略之前，保留 `/opt/codex-deploy`、`/etc/codex-deploy.env` 和禁止登录的服务账户。已安装的网关可以继续运行，但无法通过该中心下载版本或同步模板。
+
+## 官方参考
+
+2026-12-18 核对了 [Python venv](https://docs.python.org/3/library/venv.html)、[gzip](https://docs.python.org/3/library/gzip.html)、[tarfile](https://docs.python.org/3/library/tarfile.html)、[Ed25519](https://cryptography.io/en/latest/hazmat/primitives/asymmetric/ed25519/)、[systemd 套接字](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html)、[systemd 进程隔离](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)、[Uvicorn 设置](https://uvicorn.dev/settings/)、[Nginx 限流](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html)和[反向代理请求头](https://nginx.org/en/docs/http/ngx_http_proxy_module.html)。

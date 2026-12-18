@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased] — 4.0.0 candidate
+
+**Breaking change.** The Gateway now runs as `codex-tg` with a restricted workspace. Before upgrading, stop active tasks, take a protected backup and review existing paths, credentials, privileges and custom templates. Keep the previous release and matching data snapshot together for rollback.
+
+- Try a local Telegram maintenance task without a bot or model account. A simulated engine runs real Python tests before and after a sample fix and generates a downloadable report.
+- Install from reviewed source on one Linux host. Codex can use its own CLI login, an official API key or a custom endpoint. Claude Code is optional. Existing webhooks require separate confirmation.
+- Switch English and Simplified Chinese in Telegram and the deployment center. Each chat or topic keeps its own preference.
+- Harden signed updates, queued tasks, file delivery and template merges. Keep the existing Gateway database schema and migrate the deployment center with a backup.
+- Start polling after the private binding challenge. Reject commands addressed to a different Bot. Enforce per-Topic directory checks and avoid silently repeating work after a restart.
+- Decline Codex goals carrying an unenforceable USD budget, including previously queued goals. Claude checks reported costs between turns. Use provider limits to cap spend.
+- Check recovery files and database integrity before rolling back. Separate a signed release publisher from the Web service and from unprivileged upstream compatibility probes.
+
+### 中文摘要
+
+4.0.0 为未发布候选。Gateway 改用独立服务账号，默认限制工作区。升级前请停止任务，备份配置、数据库与旧版本，复核历史路径、凭据、权限和自定义模板。原有高权限不再默认为已授权。增加本地演示、单机源码安装、中英文切换与独立的 webhook 接管确认。Codex 可单独使用，Claude Code 可选。
+
+[English migration and recovery](docs/operations.md) · [中文迁移与恢复](docs/operations.zh-CN.md) · [Installation test matrix](tests/installer_matrix/README.md)
+
 ## [3.2.0] - 2026-12-12
 
 - 新装默认使用 gpt-6.3-astra，审查使用 gpt-6.2-sol。推理与计划为 xhigh，上下文窗口为 872,000，自动压缩阈值为 740,000。实际容量取决于中转站和模型。
@@ -47,7 +65,7 @@ All notable changes to this project are documented in this file.
 
 ### In-Place `v2.4.1` → `v3.1.1` Credential-Preserving Migration (`migrate-v3.sh`)
 - **Zero-Reentry In-Place Migration Script (`installer/migrate-v3.sh`) & Config Upgrade Engine (`gateway/codex_tg/updater/migrate_helper.py`)**:
-  - Added a standalone in-place migration script hosted publicly by Deployment Center (`curl -fsSL https://<domain>/codex-deploy/migrate-v3.sh | bash`) so existing overseas direct-connect `v2.4.x` VPS installations can upgrade directly to `v3.x` without rebinding the Telegram Bot or re-entering relay API keys.
+  - Added a standalone in-place migration script hosted publicly by Deployment Center (historical download-and-execute instructions retired, see the [reviewed migration procedure](installer/README.md)) so existing overseas direct-connect `v2.4.x` VPS installations can upgrade directly to `v3.x` without rebinding the Telegram Bot or re-entering relay API keys.
   - Added read-only pre-flight guards (root/arch/Python 3.10+, existing install verification, `v3.x` idempotency guard advising `/update` unless `--force`, and proxy-stripped direct reachability probes to Telegram API & `latest.json` that abort with zero disk mutations on unreachable networks).
   - Implemented `0700` pre-mutation cold backup (managed files, legacy proxy units/directories, SQLite online `.backup()` + post-stop byte-level snapshot), Ed25519 signature verification against the host's `/etc/codex-tg-release.pub`, SHA-256 verified Codex SDK/CLI & Claude Code CLI installation prior to selftest, `/etc/codex-tg-config.pub` provisioning, lossless config upgrades (`migrate_helper.py` preserving credentials while stripping proxy/Mihomo/Tavily/Adapter vars, recovering real upstream `base_url` from `credentials.json` when `config.toml` pointed at `127.0.0.1`, removing deprecated `multi_agent` / `1050000` / `850000` / `supports_websockets = false`, migrating `modelSettings.effortLevel`), and full byte-for-byte atomic rollback on any failure.
 - **Idempotent SQLite Schema Migration `v5` (`v5_backfill_legacy_chat_workspaces`)**:

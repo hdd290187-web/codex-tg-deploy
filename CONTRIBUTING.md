@@ -1,112 +1,145 @@
-# Contributing & Release Guide (v3.0)
+# Contributing to Codex TG
 
-本文档说明 Codex TG Deployment Center & Gateway v3.0 的本地开发环境、Python 3.10/3.12 兼容规范、全量质量门禁以及正式发布流程。
+[简体中文](CONTRIBUTING.zh-CN.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
----
+English and Chinese are both welcome. A small, reproducible bug report, a tested correction to a command example or a clearer translation is a useful first contribution. **4.0.0 is an unreleased candidate.** Identify the revision you tested with `git rev-parse HEAD` and mention any local changes.
 
-## 1. 环境初始化
+[Setup](#run-a-first-check) · [Tests by area](#match-the-change-to-the-tests) · [CI](#reproduce-the-quality-workflow) · [Review](#propose-and-review-a-change) · [Release rehearsal](#rehearse-a-gateway-release-locally)
 
-支持 **Python 3.10**（Ubuntu 22.04 基线）与 **Python 3.12**（开发与 CI 基线）：
+## Before sharing anything
+
+- For a public [bug report](.github/ISSUE_TEMPLATE/01-bug.yml), give the component, OS and architecture, Python and relevant engine or browser versions, language, installation or upgrade path, minimal steps, expected result and actual result. For a [feature request](.github/ISSUE_TEMPLATE/02-feature.yml), describe the blocked task and one observable acceptance check. Search existing reports first.
+- For a suspected vulnerability, follow [SECURITY.md](SECURITY.md). Keep details offline until a private channel is verified. Never put sensitive details in a public issue, pull request, commit or screenshot. Remove tokens, one-time commands, private URLs, cookies, user and chat IDs, prompts, personal paths and secrets. Share only short, redacted excerpts. Keep databases, uploads, backups, signing keys and release packages out of Git.
+- This checkout has **no project-wide `LICENSE`**. Public visibility and a proposed contribution do not establish terms for reuse, incorporation or redistribution. Clarify the applicable rights before submitting or merging material. Identify its origin, applicable terms and any required notices. Flag uncertain rights for review. Preserve upstream notices and distinguish calling a separately installed tool from distributing it.
+
+## Run a first check
+
+Use a clean checkout and a disposable environment without personal CLI logins, provider keys or service configuration. Work from the repository root. These Bash examples use Python 3.12. On Windows use `py -3.12 -m venv .venv` and `.venv\Scripts\python.exe` for the Python steps. Run the Linux checks in an isolated Linux environment.
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install \
-  -r requirements-center.lock \
-  -r gateway/requirements.lock \
-  -r requirements-dev.lock
+python3.12 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements-center.lock -r gateway/requirements.lock -r requirements-dev.lock
+.venv/bin/python -m pip check
+.venv/bin/python -m pytest tests/test_command_reference.py tests/demo/
 ```
 
-Windows PowerShell 下将 `.venv/bin/python` 替换为 `.venv\Scripts\python`。
+The first checks compare both quick references with the real command registry and exercise a simulated Bot and engine in both languages. The demo runs the sample tests before and after a fix in a temporary copy. Expect `test_blank_fields` to fail in that copy initially and all three sample tests to pass after the fix. The outer pytest run should succeed. To try the same exercise in a browser, run `.venv/bin/python scripts/demo.py`, open the printed loopback URL and use **Stop demo** or Ctrl+C to finish.
 
----
+Reuse the project’s fakes and pytest `tmp_path`. Use synthetic identities, fresh temporary test keys and isolated loopback ports. Never point tests at a real Bot, webhook, paid model endpoint, production database or running service. Package downloads, dependency audits and installer checks can require network access. Keep credentials and personal data out of those environments.
 
-## 2. 编码与 Python 3.10 / 3.12 兼容规范
+## Match the change to the tests
 
-1. **Python 3.10 严格兼容**：
-   - 所有模块顶部统一使用 `from __future__ import annotations`。
-   - **禁止**使用 Python 3.11+ 专属标准库/属性而无回退：
-     - 禁止 `from datetime import UTC` / `datetime.UTC`，请使用 `from datetime import datetime, timezone` 与 `timezone.utc`。
-     - 禁止 `from enum import StrEnum`，请使用 `str, Enum` 或 `Literal`。
-     - 读取 TOML 时必须按 `if sys.version_info >= (3, 11): import tomllib else: import tomli as tomllib` 做兼容回退（`gateway/requirements.lock` 已锁定 `tomli` 与 `exceptiongroup` 等 3.10 条件依赖）。
-2. **类型检查（`mypy --strict`）**：
-   - `pyproject.toml` 已对 `codex_tg.config_defaults`、`codex_tg.config_audit`、`codex_tg.engine.*`、`codex_tg.storage.*`、`codex_deploy.security`、`codex_deploy.config`、`codex_deploy.services.*` 开启 `strict = true` 与 `warn_unreachable = true`。
-   - 新增或拆分上述路径下的模块时，必须保持完整精确的类型标注。
-3. **单一权威配置与权限隔离原则**：
-   - Codex / Claude 默认模板与结构校验只能维护在 `gateway/codex_tg/config_defaults.py`，禁止在 `installer/install.sh` 或部署中心复制硬编码配置。
-   - Deployment Center Web 进程（`codex-deploy.service`）禁止读取 `release-private.pem` 或直接写入 `releases/`；一切 `releases/` 签名发布与回退均通过触发文件交由独立特权单元 `codex-deploy-component-sync.service` 完成。
-   - 规范 systemd 单元文件唯一存放于 `deployment-center/systemd/` 与 `gateway/systemd/`，不要在根目录维护重复副本。
-4. **严格防泄露**：
-   - 禁止向 Git 仓库提交 `.env`、API Key、Bot Token、SQLite 数据库、会话日志、上传文件、私钥文件（`*.pem`/`*.key`）或构建出的 Release 压缩包。
-   - 所有错误提示、告警摘要与日志输出在返回用户或持久化前必须经过脱敏（`redact` / `Sanitizer`）。
+### Telegram commands
 
----
-
-## 3. 全量本地质量门禁
-
-在提交 PR 或构建 Release 前，必须确保以下命令全部通过（0 错误）：
+Check [the registry](gateway/codex_tg/router/context.py), [routing](gateway/codex_tg/router/commands.py), [message handling](gateway/codex_tg/app.py) and callbacks. Update both help catalogs and the [English](docs/telegram.md) and [Chinese](docs/telegram.zh-CN.md) references. Give each supported command one table row and mark menu entries with ★. Include working examples of all four `/goal` options, `/update check` and each update mode. Exercise old buttons, owner checks, cross-topic isolation, expiry and repeat clicks.
 
 ```bash
-# 1. Lint & Import 排序（ruff target-version = py310）
+.venv/bin/python -m pytest tests/test_command_reference.py tests/gateway/test_commands_callbacks.py \
+  tests/gateway/test_telegram_workspaces.py tests/gateway/test_telegram_i18n.py \
+  tests/gateway/test_commander_flow.py tests/gateway/test_router_callbacks_and_ops.py
+```
+
+### Web and translations
+
+Update templates, static assets and both [Web catalogs](deployment-center/codex_deploy/locales). Match keys, named placeholders and formatting in `en` and `zh-CN`, including [Gateway](gateway/codex_tg/locales), [updater](gateway/codex_tg/updater/locales) and [release tool](release-tools/locales) messages where affected. Preserve user text, command names, `callback_data`, links, API codes and stored enum values. Check fallback, escaping and concurrent users. Keep Telegram callback payloads within 64 UTF-8 bytes and test long messages across chunk boundaries. Run `tests/center/` and `tests/e2e_web/`. Inspect both languages at 360, 390, 768 and 1440 px, keyboard navigation, themes, errors, unsaved changes and console output.
+
+### Storage and migration
+
+Review [Gateway migrations](gateway/codex_tg/storage/migrations.py) and the [center database](deployment-center/codex_deploy/db.py) separately. Use synthetic fresh and legacy fixtures. Test repeat startup, interrupted migration, rollback with matching code and data, permissions, credentials, history and locale retention. Run `tests/gateway/test_storage_migrations.py`, `tests/gateway/test_migrate_helper.py`, `tests/center/test_db_v241_migration.py` and the installer matrix. Document incompatible changes, backup requirements and recovery limits.
+
+### Engines and jobs
+
+Keep defaults and validators in [config_defaults.py](gateway/codex_tg/config_defaults.py). Test actual launch arguments and environment, Codex alone, optional Claude, custom endpoints, directory boundaries, file delivery, restart and explicit retry. Start with `tests/gateway/test_engine_policy.py` and `tests/gateway/test_task_recovery.py`. Never silently grant broader permissions, forward keys to a new endpoint or replay work with possible side effects.
+
+### Compatibility and dependencies
+
+Keep Python 3.10 compatibility. Follow [pyproject.toml](pyproject.toml) for Ruff’s `py310` target and module-specific strict mypy checks. Use `from __future__ import annotations` and `timezone.utc`. For string enums inherit from `str` and `Enum`. On 3.10 use `tomli` as a fallback for `tomllib`. Keep service definitions under `gateway/systemd/` and `deployment-center/systemd/`. The Web process must not read the release private key or write to the releases directory. Keep template signing separate from release signing. Exercise Bot verification and webhook takeover as separate actions with simulated Telegram responses.
+
+Update only relevant pins in [Gateway](gateway/requirements.lock), [center](requirements-center.lock) and [development](requirements-dev.lock) locks. `deployment-center/requirements.txt` includes the center lock. Pin `openai-codex` and `openai-codex-cli-bin` to the same version, review the baseline and update compatibility tests together. Explain dependency changes, review transitive changes and notices, then install all three locks together in fresh environments on both Python versions. Avoid replacing them with a workstation-wide freeze.
+
+## Reproduce the quality workflow
+
+[quality.yml](.github/workflows/quality.yml) runs on pushes and pull requests targeting `main` or `v3.0`, and on manual dispatch. Use a fresh environment per job. The following commands assume the three locks are installed. Stop on a failed check and record the failure.
+
+### Static checks and repository checks
+
+Use Python 3.12, Bash and ShellCheck. The mypy targets are Linux 3.12, Linux 3.10 and Windows 3.12. These are static checks run on Linux.
+
+```bash
 .venv/bin/ruff check .
+.venv/bin/mypy --platform linux gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
+.venv/bin/mypy --platform linux --python-version 3.10 gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
+.venv/bin/mypy --platform win32 gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
+.venv/bin/mypy --platform win32 --python-version 3.10 gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
+.venv/bin/python -m compileall -q gateway/ deployment-center/ release-tools/ scripts/ installer/ examples/
+shell_files=(installer/*.sh tests/installer_matrix/*.sh tests/installer_matrix/fake-systemctl)
+for script in "${shell_files[@]}"; do bash -n "$script" || exit 1; done
+shellcheck "${shell_files[@]}"
+.venv/bin/python scripts/secret_scan.py --tracked
+.venv/bin/python scripts/check_project.py
+```
 
-# 2. 类型检查（Python 3.12 + Python 3.10 双版本核验；裸命令 .venv/bin/mypy 亦默认覆盖三部分）
-.venv/bin/mypy gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
-.venv/bin/mypy --python-version 3.10 gateway/codex_tg/ deployment-center/codex_deploy/ release-tools/
+The tracked scan misses new files until Git tracks them. Use `scripts/secret_scan.py --working` with the same interpreter to include non-ignored new files and `--staged` to check the index. Review the diff and images manually too. `scripts/check_project.py` checks project resources, metadata and documentation.
 
-# 3. 全量字节码编译
-.venv/bin/python -m compileall -q gateway/ deployment-center/ release-tools/ scripts/
+Run `pip-audit` in a separate temporary environment. Audit both runtime locks and the installed project environment before adding browser tools. Dispose of the audit environment afterwards.
 
-# 4. Shell 脚本语法与静态检查（全部 4 个脚本）
-bash -n installer/install.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
-shellcheck installer/install.sh tests/installer_matrix/run_matrix.sh tests/installer_matrix/run_scenario.sh tests/installer_matrix/fake-systemctl
+```bash
+audit_dir=$(mktemp -d) || exit 1
+python3.12 -m venv "$audit_dir"
+"$audit_dir/bin/python" -m pip install --upgrade pip pip-audit
+"$audit_dir/bin/pip-audit" -r gateway/requirements.lock --no-deps
+"$audit_dir/bin/pip-audit" -r requirements-center.lock --no-deps
+site_pkgs=$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+"$audit_dir/bin/pip-audit" --path "$site_pkgs"
+```
 
-# 5. 依赖漏洞审计（独立隔离 venv 安装 pip-audit，与 CI 保持一致）与仓库密钥扫描
-python3 -m venv /tmp/codex-tg-audit-venv
-/tmp/codex-tg-audit-venv/bin/python -m pip install --upgrade pip pip-audit
-/tmp/codex-tg-audit-venv/bin/pip-audit -r gateway/requirements.lock --no-deps
-/tmp/codex-tg-audit-venv/bin/pip-audit -r requirements-center.lock --no-deps
-SITE_PKGS="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
-/tmp/codex-tg-audit-venv/bin/pip-audit --path "$SITE_PKGS"
-.venv/bin/python scripts/secret_scan.py
+### Runtime and browser checks
 
-# 6. 全量单元测试与分支覆盖率门槛（>= 80%）
+Repeat setup and `pip check` with Python **3.10 and 3.12** in separate clean checkouts or jobs. Use `python3.10 -m venv .venv` for the 3.10 job. Run this command in each. The 80% coverage gate includes branches across the Gateway and Deployment Center. Keep the threshold and existing assertions intact.
+
+```bash
 .venv/bin/python -m pytest --ignore=tests/e2e_web --cov --cov-report=term-missing --cov-fail-under=80
 ```
 
-如涉及 Deployment Center UI、API 或安装器变更，还需执行：
+For browser tests, CI adds Playwright on Python 3.12 and installs Chromium with OS dependencies. Use a disposable Linux runner because `--with-deps` can install system packages. Check that the browser cases actually ran.
 
 ```bash
-# Playwright 浏览器端到端冒烟
-.venv/bin/python -m pytest tests/e2e_web/test_playwright_smoke.py -v
-
-# Docker 3 发行版（Ubuntu 22.04 / 24.04 / Debian 12）× 4 场景安装器验证矩阵
-bash tests/installer_matrix/run_matrix.sh --os ubuntu:22.04
+.venv/bin/python -m pip install playwright==1.65.3
+.venv/bin/playwright install --with-deps chromium
+.venv/bin/python -m pytest tests/e2e_web/ -v
 ```
 
----
+### Installer checks
 
-## 4. 正式发布流程
+Use a disposable Docker runner with full Git history for the pinned 3.2.0 fixture. Run the repository harness. Never run `run_scenario.sh` directly on a workstation. The cases write system paths and create service accounts in the guest.
 
-1. 确认工作区干净、所有本地质量门禁及 CI（`.github/workflows/quality.yml`）全部通过。
-2. 更新 `VERSION` 与 `CHANGELOG.md`。
-3. 使用 `release-tools/release.py` 构建并自验 Ed25519 签名轻量源码包（内置质量检查与 ≤ 500 KB 体积护栏）：
+```bash
+bash tests/installer_matrix/run_matrix.sh --os ubuntu:22.04,ubuntu:24.04,debian:12 --scenarios A,B,C,D,E,F,G,H
+```
 
-   ```bash
-   # 显式指定版本号或使用 --bump patch|minor|major
-   ./.venv/bin/python release-tools/release.py release --version X.Y.Z
-   ```
+CI splits those **24 cases** by distribution. A covers fresh installation, B legacy overwrite, C integrity rejection, D automatic rollback, E in-place migration from 2.4.1, F upgrade from 3.2.0, G standalone installation with an API key and H interactive source installation with a private Bot challenge. Docker uses `fake-systemctl`. Report real systemd runs separately using the [disposable guest procedure](tests/installer_matrix/README.md).
 
-4. 如需同步刷新上游 Codex / Claude 组件清单，运行并验证签名：
+## Propose and review a change
 
-   ```bash
-   ./.venv/bin/python release-tools/component_sync_cli.py check
-   ./.venv/bin/python release-tools/component_sync_cli.py --json verify
-   ```
+1. When authorized to make changes, work on a focused branch from the intended base. For a fix, reproduce the failure on that base with a small test or documented sequence. Keep the change focused, repeat the same check and run the affected suites. Preserve the previous behavior in regression tests where compatibility matters.
+2. Check the target branch and review `git diff --check` and the complete diff, including new files. Follow the [pull request template](.github/PULL_REQUEST_TEMPLATE.md). Include the rationale, base revision, environment, exact steps, expected and observed results, commands and outcomes. Mark skipped, blocked or unrun checks with reasons. For UI changes include redacted examples in both languages. Explain migration, privilege changes, rollback and any data that recovery cannot restore. Update both language versions of affected docs and the [Unreleased notes](CHANGELOG.md) for user-visible changes.
+3. Maintainers should reproduce the report independently on the base, inspect the diff before executing it and repeat the reproduction on the proposed revision in a fresh, unprivileged sandbox. Use no signing or deployment secrets. Check negative cases, legacy data, both languages, packaging, attribution and recovery. Compare logs and CI results with the exact revision under review. Record remaining risks and request missing evidence before merging.
 
-5. 使用保守清理工具演练并按需清理历史过期包（保护 `latest.json(.sig)`、`components.json(.sig)` 及活跃历史快照）：
+## Rehearse a Gateway release locally
 
-   ```bash
-   ./.venv/bin/python release-tools/prune_releases.py --keep 5 --keep-components 10
-   ```
+Release preparation is a separate maintainer task. Reconcile `VERSION`, `pyproject.toml`, both package `__version__` values, installer assumptions and the changelog. Keep the candidate under **Unreleased**. Update [Gateway](release-tools/gateway-files.txt) and [center](release-tools/center-files.txt) file lists when runtime files change. Check that extracted artifacts load both catalogs. A missing, unexpected or sensitive file warrants investigation.
 
-6. 确认签名清单无误后，创建带附注的标签 `git tag -a vX.Y.Z -m "Release vX.Y.Z"`，在不使用 `--force` 的情况下推送分支与标签。
+After the full checks above, use a clean disposable checkout with browser dependencies installed. This Bash example keeps two disposable Ed25519 key pairs, output and version metadata outside the checkout. Stop on error. Never use live keys, upload rehearsal artifacts or make clients trust these keys.
+
+```bash
+scratch=$(mktemp -d) || exit 1
+version=$(cat VERSION)
+.venv/bin/python release-tools/bootstrap_keys.py --keys-dir "$scratch/keys"
+.venv/bin/python release-tools/release.py release --version "$version" \
+  --version-file "$scratch/VERSION" --keys-dir "$scratch/keys" --release-dir "$scratch/output"
+.venv/bin/python release-tools/release.py verify --require-runtime --keys-dir "$scratch/keys" --release-dir "$scratch/output"
+.venv/bin/python scripts/secret_scan.py --archive "$scratch/output/codex-tg-$version.tar.gz"
+```
+
+`release` runs its own checks and writes local files. `verify` checks the signed `latest.json`, its versioned counterpart, the archive name, size and SHA-256 digest. `--require-runtime` also checks installer entry points, package versions, catalogs, SDK and CLI pins and the template public key. The Gateway archive limit is 500 KiB. Record the version, revision, digest and test results, then dispose of the rehearsal environment. Treat a version as immutable. `activate` changes local release pointers and is unnecessary for verification. Component manifests have a separate workflow. Keep publication on hold until rights, review, migration and verification are resolved and release authorization is explicit.

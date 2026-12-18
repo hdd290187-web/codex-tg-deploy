@@ -14,6 +14,7 @@ import sys
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
@@ -21,6 +22,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from center_source import center_url
+from center_wal import verify_wal
 from release_fs import check_path, read_file, sync_directory, write_exclusive
 from release_i18n import Parser, ToolError, arguments, run, text
 
@@ -30,6 +32,9 @@ if TYPE_CHECKING:
 # These helpers also run under the host's isolated interpreter, before the venv exists.
 DATABASE_FILES = ("deploy.db", "deploy.db-wal", "deploy.db-journal")
 SHM = "deploy.db-shm"
+COMPONENT_FILES = ("components.json", "components.json.sig")
+_SWITCH_FILES = (".component-sync.pending", ".components.previous.json", ".components.previous.json.sig")
+_COMPONENT_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
 RECEIPT = "snapshot.json"
 FileSet = dict[str, dict[str, int | str] | None]
 
@@ -90,12 +95,108 @@ def copy_database(source: Path, dest: Path, files: FileSet) -> None:
         raise ToolError("host.snapshot_invalid", path=source)
 
 
-def check_database(directory: Path, files: FileSet, *, scratch: Path | None = None, export: Path | None = None) -> None:
+@dataclass(frozen=True)
+class ComponentPair:
+    raw: bytes
+    signature: bytes
+    release_id: str
+    codex: str
+    cli: str
+    claude: str
+
+    @property
+    def archive_name(self) -> str:
+        return f"components-{self.release_id}.json"
+
+    def files(self) -> dict[str, bytes]:
+        return {COMPONENT_FILES[0]: self.raw, COMPONENT_FILES[1]: self.signature}
+
+
+def check_switch(directory: Path) -> None:
+    # Never discard recovery state by copying only the public files of an interrupted switch.
+    if any(check_path(directory / name) for name in _SWITCH_FILES):
+        raise ToolError("host.snapshot_invalid", path=directory)
+
+
+def read_components(directory: Path) -> ComponentPair | None:
+    check_switch(directory)
+    manifest, signature = (directory / name for name in COMPONENT_FILES)
+    present = check_path(manifest), check_path(signature)
+    if not any(present):
+        return None
+    if not all(present):
+        raise ToolError("host.snapshot_invalid", path=directory)
+    raw, sig = read_file(manifest), read_file(signature, 64)
+    try:
+        item = json.loads(raw.decode("utf-8"))
+        rid = item["release_id"]
+        versions = item["codex"]["version"], item["codex"]["cli_version"], item["claude"]["version"]
+        if len(sig) != 64 or not _COMPONENT_ID.fullmatch(rid) or not all(isinstance(v, str) and v for v in versions):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ToolError("release.invalid", path=manifest) from None
+    return ComponentPair(raw, sig, rid, *versions)
+
+
+def missing_archive(releases: Path, pair: ComponentPair) -> dict[Path, bytes]:
+    """A verified live pair can replenish its own pruned archive, never replace a conflicting one."""
+    archive = releases / "history" / pair.archive_name
+    missing = {}
+    for path, content in ((archive, pair.raw), (archive.with_suffix(".json.sig"), pair.signature)):
+        if not check_path(path):
+            missing[path] = content
+        elif read_file(path) != content:
+            raise ToolError("host.conflict", path=path)
+    return missing
+
+
+def _check_active(conn: sqlite3.Connection, tables: set[str], pair: ComponentPair | None, directory: Path) -> None:
+    """Match the signer's exact row on the recovered SQLite view, including WAL-only commits."""
+    rows = []
+    if "component_releases" in tables:
+        rows = conn.execute(
+            """SELECT id, codex_version, codex_cli_version, claude_version, manifest_json,
+                      manifest_sha256, signature_b64, archive_path
+               FROM component_releases WHERE status='ACTIVE' LIMIT 2"""
+        ).fetchall()
+    if pair is None:
+        if rows:
+            raise ToolError("host.snapshot_invalid", path=directory)
+        return
+    expected = (
+        pair.release_id,
+        pair.codex,
+        pair.cli,
+        pair.claude,
+        pair.raw.decode("utf-8"),
+        hashlib.sha256(pair.raw).hexdigest(),
+        base64.b64encode(pair.signature).decode("ascii"),
+        "history/" + pair.archive_name,
+    )
+    if rows != [expected]:
+        raise ToolError("host.snapshot_invalid", path=directory)
+
+
+def check_database(
+    directory: Path,
+    files: FileSet,
+    *,
+    scratch: Path | None = None,
+    export: Path | None = None,
+    components: ComponentPair | None = None,
+) -> None:
     """Allow SQLite to rebuild SHM and recover journals only in a disposable, byte-checked copy."""
     try:
         with tempfile.TemporaryDirectory(prefix=".sqlite-", dir=scratch) as tmp:
             work = Path(tmp)
             copy_database(directory, work, files)
+            # SQLite may silently stop at a damaged frame and report an intact older database.
+            wal = files["deploy.db-wal"]
+            if wal is not None and wal["size"]:
+                try:
+                    verify_wal(work / "deploy.db-wal")
+                except (ValueError, OSError):
+                    raise ToolError("host.sqlite_invalid", path=directory) from None
             # immutable=1 would silently ignore committed frames that only exist in the WAL.
             uri = (work / "deploy.db").absolute().as_uri() + "?mode=rw"
             with closing(sqlite3.connect(uri, uri=True)) as conn:
@@ -109,6 +210,7 @@ def check_database(directory: Path, files: FileSet, *, scratch: Path | None = No
                 version = conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]
                 if not isinstance(version, int) or version < 1:
                     raise ToolError("host.sqlite_invalid", path=directory)
+                _check_active(conn, tables, components, directory)
                 if export is not None:
                     write_exclusive(export, b"", 0o600)
                     with closing(sqlite3.connect(export)) as dest:
@@ -153,6 +255,7 @@ def _export_files(backup: Path, *, sealed: bool) -> FileSet:
         names.update((RECEIPT, "deploy.db"))
     if {item.name for item in backup.iterdir()} != names:
         raise ToolError("host.snapshot_invalid", path=backup)
+    check_switch(backup / "releases")
     files = _asset_files(backup)
     files["codex-deploy.env"] = file_record(backup / "codex-deploy.env")
     required = {
@@ -163,8 +266,6 @@ def _export_files(backup: Path, *, sealed: bool) -> FileSet:
         "keys/release-private.pem",
         "releases/latest.json",
         "releases/latest.json.sig",
-        "releases/components.json",
-        "releases/components.json.sig",
     }
     if not required <= files.keys() or None in files.values():
         raise ToolError("host.snapshot_invalid", path=backup)
@@ -174,15 +275,16 @@ def _export_files(backup: Path, *, sealed: bool) -> FileSet:
 def export_snapshot(data: Path, backup: Path) -> None:
     """Produce a fresh standalone SQLite backup on the stopped source. Never seal a supplied DB."""
     assets = _export_files(backup, sealed=False)
+    components = read_components(backup / "releases")
     source = database_files(data)
     check_path(data / SHM)
     with tempfile.TemporaryDirectory(prefix=".export-", dir=backup.parent) as tmp:
         stage = Path(tmp)
-        check_database(data, source, scratch=stage, export=stage / "deploy.db")
+        check_database(data, source, scratch=stage, export=stage / "deploy.db", components=components)
         files = database_files(stage)
         if any(files[name] is not None for name in DATABASE_FILES[1:]) or check_path(stage / SHM):
             raise ToolError("host.snapshot_invalid", path=data)
-        check_database(stage, files, scratch=stage)
+        check_database(stage, files, scratch=stage, components=components)
         if database_files(data) != source or _export_files(backup, sealed=False) != assets:
             raise ToolError("host.snapshot_invalid", path=data)
         copy_database(stage, backup, files)
@@ -201,7 +303,7 @@ def _verified_export(backup: Path) -> tuple[FileSet, FileSet]:
 
 def verify_export(backup: Path) -> None:
     files, _ = _verified_export(backup)
-    check_database(backup, files)
+    check_database(backup, files, components=read_components(backup / "releases"))
 
 
 def _settings(source: Path, url: str) -> dict[str, str]:
@@ -249,7 +351,7 @@ def _copy_releases(source: Path, dest: Path, public: Ed25519PublicKey) -> set[st
         copy(name, read_file(source / name))
     verify_release(dest, public)
     history = source / "history"
-    paths = [source / "components.json"]
+    paths = [source / "components.json"] if read_components(source) else []
     if check_path(history, directory=True):
         (dest / "history").mkdir(mode=0o755)
         paths.extend(history.glob("components-*.json"))
@@ -259,9 +361,7 @@ def _copy_releases(source: Path, dest: Path, public: Ed25519PublicKey) -> set[st
         try:
             public.verify(sig, raw)
             rid = json.loads(raw)["release_id"]
-            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", rid) or (
-                path.parent == history and path.name != f"components-{rid}.json"
-            ):
+            if not _COMPONENT_ID.fullmatch(rid) or (path.parent == history and path.name != f"components-{rid}.json"):
                 raise ValueError
         except (InvalidSignature, KeyError, TypeError, ValueError):
             raise ToolError("release.invalid", path=path) from None
@@ -324,7 +424,15 @@ def restore_snapshot(backup: Path, root: Path, target: Path, url: str) -> None:
             name: assets.get(name) for name in expected
         }:
             raise ToolError("host.snapshot_invalid", path=backup)
-        check_database(stage / "data", files, scratch=stage)
+        components = read_components(stage / "releases")
+        check_database(stage / "data", files, scratch=stage, components=components)
+        if components:
+            # Only duplicate bytes authenticated by _copy_releases and matched to the recovered ACTIVE row.
+            for path, content in missing_archive(stage / "releases", components).items():
+                path.parent.mkdir(mode=0o755, exist_ok=True)
+                write_exclusive(path, content, 0o644)
+                if read_file(path) != content:
+                    raise ToolError("host.snapshot_invalid", path=backup)
         for folder in ("data", "keys", "releases/history", "releases"):
             if check_path(stage / folder, directory=True):
                 sync_directory(stage / folder)

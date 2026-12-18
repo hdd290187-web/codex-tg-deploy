@@ -57,6 +57,7 @@ release-tools/center-files.txt
 release-tools/center_host.py
 release-tools/center_restore.py
 release-tools/center_source.py
+release-tools/center_wal.py
 release-tools/component_probe.py
 release-tools/component_sync_cli.py
 release-tools/gateway-files.txt

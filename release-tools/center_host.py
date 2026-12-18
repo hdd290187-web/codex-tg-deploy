@@ -16,8 +16,8 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Sequence
-from contextlib import suppress
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,15 +26,20 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from center_restore import (  # noqa: E402
+    COMPONENT_FILES,
     DATABASE_FILES,
     RECEIPT,
     SHM,
+    ComponentPair,
     FileSet,
     check_database,
     check_recovery,
+    check_switch,
     copy_database,
     database_files,
     file_record,
+    missing_archive,
+    read_components,
     receipt,
     verify_export,
 )
@@ -409,6 +414,7 @@ def _switch(layout: Layout, target: Path) -> None:
     if target.parent != layout.root / "versions" or not check_path(target, directory=True):
         raise ToolError("host.conflict", path=target)
     _admin(target, directory=True)
+    components = read_components(layout.root / "releases")
     for name in UNITS:
         source = target / "deployment-center/systemd" / name
         if name in PROBES and not check_path(source):
@@ -425,10 +431,52 @@ def _switch(layout: Layout, target: Path) -> None:
         temp.unlink(missing_ok=True)
     execute(["systemctl", "daemon-reload"])
     execute(["systemctl", "start", WEB])
-    health()
+    status = health()
+    if status.get("components_release") != (components.release_id if components else None) or (
+        components is not None and status.get("components_signature_valid") is not True
+    ):
+        raise ToolError("host.health")
 
 
-def _snapshot_receipt(layout: Layout, backup: Path, target: Path, files: FileSet) -> bytes:
+def _verify_signature(layout: Layout, target: Path, pair: ComponentPair) -> None:
+    """Host Python may only have the standard library. Use the verified installation's venv in that case."""
+    key = layout.root / "keys/release-public.pem"
+    if importlib.util.find_spec("cryptography") is not None:
+        from cryptography.exceptions import InvalidSignature
+        from gateway_archive import public_key
+
+        try:
+            public_key(key).verify(pair.signature, pair.raw)
+        except InvalidSignature:
+            raise ToolError("release.invalid", path=key) from None
+        return
+    # Run only reviewed verification code. The snapshot supplies bytes, never a module or file name.
+    try:
+        result = subprocess.run(
+            [
+                str(target / ".venv/bin/python"),
+                "-I",
+                "-B",
+                "-c",
+                "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                "from gateway_archive import public_key; data = sys.stdin.buffer.read(); "
+                "public_key(Path(sys.argv[2])).verify(data[:64], data[64:])",
+                str(Path(__file__).resolve().parent),
+                str(key),
+            ],
+            input=pair.signature + pair.raw,
+            capture_output=True,
+            check=False,
+            timeout=30,
+            env={"PATH": SYSTEM_PATH, "LANG": "C.UTF-8", "HOME": "/nonexistent"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise ToolError("release.invalid", path=key) from None
+    if result.returncode:
+        raise ToolError("release.invalid", path=key)
+
+
+def _snapshot_receipt(layout: Layout, backup: Path, target: Path, files: FileSet, *, legacy: bool = False) -> bytes:
     if target.parent != layout.root / "versions" or not re.fullmatch(
         r"[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+", target.name
     ):
@@ -436,8 +484,9 @@ def _snapshot_receipt(layout: Layout, backup: Path, target: Path, files: FileSet
     digest = _verify_managed_source(target)
     if read_file(backup / "version", 128) != target.name.encode("ascii"):
         raise ToolError("host.snapshot_invalid", path=backup)
+    pair = {} if legacy else {name: file_record(backup / name) for name in COMPONENT_FILES}
     return receipt(
-        {**files, "version": file_record(backup / "version")},
+        {**files, **pair, "version": file_record(backup / "version")},
         kind="rollback",
         snapshot=backup.name,
         version=target.name,
@@ -453,23 +502,35 @@ def snapshot(layout: Layout, current: Path) -> Path:
     source = layout.root / "data"
     check_path(source / SHM)
     files = database_files(source)
+    releases = layout.root / "releases"
+    components = read_components(releases)
     destination = parent / name
     with tempfile.TemporaryDirectory(prefix=".capture-", dir=parent) as tmp:
         pending = Path(tmp) / name
         pending.mkdir(mode=0o700)
         copy_database(source, pending, files)
         write_exclusive(pending / "version", current.name.encode("ascii"), 0o600)
-        check_database(pending, files, scratch=parent)
-        if database_files(source) != files:
+        if components:
+            for filename, payload in components.files().items():
+                write_exclusive(pending / filename, payload, 0o600)
+        check_database(pending, files, scratch=parent, components=components)
+        sealed = _snapshot_receipt(layout, pending, current, files)
+        if components:
+            _verify_signature(layout, current, components)
+        if (
+            database_files(source) != files
+            or read_components(releases) != components
+            or read_components(pending) != components
+        ):
             raise ToolError("host.snapshot_invalid", path=source)
-        write_exclusive(pending / RECEIPT, _snapshot_receipt(layout, pending, current, files), 0o600)
+        write_exclusive(pending / RECEIPT, sealed, 0o600)
         sync_directory(pending)
         pending.rename(destination)
         sync_directory(parent)
     return destination
 
 
-def _verified_snapshot(layout: Layout, backup: Path) -> tuple[Path, FileSet]:
+def _verified_snapshot(layout: Layout, backup: Path) -> tuple[Path, FileSet, ComponentPair | None]:
     if backup.parent != layout.root / "backups" or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", backup.name):
         raise ToolError("host.conflict", path="--snapshot")
     _admin(backup.parent, directory=True, private=True)
@@ -477,7 +538,7 @@ def _verified_snapshot(layout: Layout, backup: Path) -> tuple[Path, FileSet]:
     if not check_path(backup, directory=True):
         raise ToolError("host.snapshot_invalid", path=backup)
     names = {item.name for item in backup.iterdir()}
-    if not {RECEIPT, "version", "deploy.db"} <= names <= {RECEIPT, "version", *DATABASE_FILES}:
+    if not {RECEIPT, "version", "deploy.db"} <= names <= {RECEIPT, "version", *DATABASE_FILES, *COMPONENT_FILES}:
         raise ToolError("host.snapshot_invalid", path=backup)
     for name in names:
         _admin(backup / name, private=True)
@@ -486,18 +547,29 @@ def _verified_snapshot(layout: Layout, backup: Path) -> tuple[Path, FileSet]:
         raise ToolError("host.snapshot_invalid", path=backup)
     target = layout.root / "versions" / raw.decode("ascii")
     files = database_files(backup)
-    if read_file(backup / RECEIPT, 4096) != _snapshot_receipt(layout, backup, target, files):
+    components = read_components(backup)
+    sealed = read_file(backup / RECEIPT, 4096)
+    # Older receipts had no component entries. Only a genuinely unpublished DB may use one.
+    if sealed != _snapshot_receipt(layout, backup, target, files) and (
+        components or sealed != _snapshot_receipt(layout, backup, target, files, legacy=True)
+    ):
         raise ToolError("host.snapshot_invalid", path=backup)
-    return target, files
+    if components:
+        _verify_signature(layout, target, components)
+    return target, files, components
 
 
 def snapshot_target(layout: Layout, name: str) -> tuple[Path, Path]:
     if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", name):
         raise ToolError("host.conflict", path="--snapshot")
     backup = layout.root / "backups" / name
-    target, files = _verified_snapshot(layout, backup)
-    check_database(backup, files, scratch=backup.parent)
+    target, files, components = _verified_snapshot(layout, backup)
+    check_database(backup, files, scratch=backup.parent, components=components)
     check_recovery(layout.root)
+    lock = layout.root / "releases/.gateway-release.lock"
+    if check_path(lock, directory=True):
+        raise ToolError("release.busy", path=lock)
+    _component_changes(layout, components)
     _live_database_files(layout)
     return backup, target
 
@@ -506,35 +578,108 @@ def _live_database_files(layout: Layout) -> set[str]:
     return {name for name in (*DATABASE_FILES, SHM) if check_path(layout.root / "data" / name)}
 
 
-def _install_database(layout: Layout, stage: Path, files: FileSet) -> None:
-    """Keep a mixed file set out of the service path, even if power fails between renames."""
+def _component_changes(layout: Layout, pair: ComponentPair | None) -> dict[Path, bytes | None]:
+    """Plan live replacement and replenish only missing archive files. Never rewrite other history."""
+    releases = layout.root / "releases"
+    check_switch(releases)
+    if not check_path(releases, directory=True):
+        if pair:
+            raise ToolError("file.missing", path=releases)
+        return {}
+    changes: dict[Path, bytes | None] = {}
+    wanted = pair.files() if pair else {}
+    for name in COMPONENT_FILES:
+        path = releases / name
+        previous = read_file(path) if check_path(path) else None
+        if previous != wanted.get(name):
+            changes[path] = wanted.get(name)
+    if pair:
+        changes.update(missing_archive(releases, pair))
+    return changes
+
+
+@contextmanager
+def _release_guard(releases: Path) -> Iterator[None]:
+    """Use the publisher's lock protocol without importing its non-stdlib signing dependencies."""
+    if not check_path(releases, directory=True):
+        yield  # No publication directory on an unpublished legacy installation.
+        return
+    lock = releases / ".gateway-release.lock"
+    try:
+        lock.mkdir(mode=0o700)
+    except FileExistsError:
+        raise ToolError("release.busy", path=lock) from None
+    try:
+        # The signer writes its intent before checking our lock. Check the intent while holding it.
+        check_switch(releases)
+        yield
+    finally:
+        lock.rmdir()
+
+
+def _install_database(layout: Layout, stage: Path, files: FileSet, components: ComponentPair | None) -> None:
+    """Keep data parked until SQLite, the live pair and the retained archive are all durable."""
     data = layout.root / "data"
+    releases = layout.root / "releases"
+    history = releases / "history"
+    changes = _component_changes(layout, components)
     present = _live_database_files(layout)
+    for path, payload in changes.items():
+        if check_path(path):
+            present.add(path.name)
+        if payload is not None:
+            owner = releases.lstat()
+            write_exclusive(stage / path.name, payload, 0o644)
+            _owner(stage / path.name, owner.st_uid, owner.st_gid, 0o644)
+            if read_file(stage / path.name) != payload:
+                raise ToolError("host.snapshot_invalid", path=stage)
     recovery = check_recovery(layout.root)
     recovery.mkdir(mode=0o700)
     parked = recovery / "data"
+    # Database, live and archive names are distinct. The originals all stay on this filesystem.
+    targets = {name: parked / name for name in (*DATABASE_FILES, SHM)}
+    targets.update({path.name: path for path in changes})
+    publish = [name for name in DATABASE_FILES if files[name] is not None]
+    publish.extend(path.name for path, payload in changes.items() if payload is not None)
+    folders = {path.parent for path in changes}
+    created_history = False
     published = False
     try:
         data.rename(parked)
         sync_directory(layout.root)
         sync_directory(recovery)
+        if history in folders and not check_path(history, directory=True):
+            history.mkdir(mode=0o755)
+            created_history = True
+            owner = releases.lstat()
+            _owner(history, owner.st_uid, owner.st_gid, 0o755)
+            sync_directory(releases)
         for name in present:
-            os.replace(parked / name, recovery / name)
+            os.replace(targets[name], recovery / name)
         sync_directory(recovery)
-        for name in DATABASE_FILES:
-            if files[name] is not None:
-                os.replace(stage / name, parked / name)
+        for name in publish:
+            os.replace(stage / name, targets[name])
+        for folder in folders:
+            sync_directory(folder)
+        if _component_changes(layout, components):
+            raise ToolError("host.snapshot_invalid", path=releases)
         sync_directory(parked)
         parked.rename(data)
         sync_directory(layout.root)
         published = True
     except BaseException:
         if check_path(parked, directory=True):
-            for name in (*DATABASE_FILES, SHM):
+            for name, target in targets.items():
                 if check_path(recovery / name):
-                    os.replace(recovery / name, parked / name)
+                    os.replace(recovery / name, target)
                 elif name not in present:
-                    (parked / name).unlink(missing_ok=True)
+                    target.unlink(missing_ok=True)
+            for folder in folders:
+                if check_path(folder, directory=True):
+                    sync_directory(folder)
+            if created_history:
+                history.rmdir()
+                sync_directory(releases)
             sync_directory(parked)
             parked.rename(data)
             sync_directory(layout.root)
@@ -555,7 +700,7 @@ def _install_database(layout: Layout, stage: Path, files: FileSet) -> None:
 
 def restore_database(layout: Layout, backup: Path, *, expected: Path | None = None) -> None:
     check_recovery(layout.root)
-    target, files = _verified_snapshot(layout, backup)
+    target, files, components = _verified_snapshot(layout, backup)
     if expected is not None and expected != target:
         raise ToolError("host.snapshot_invalid", path=backup)
     if not check_path(layout.root / "data", directory=True):
@@ -567,8 +712,9 @@ def restore_database(layout: Layout, backup: Path, *, expected: Path | None = No
         for name in DATABASE_FILES:
             if files[name] is not None:
                 _owner(stage / name, 0, shared_gid, 0o660)
-        check_database(stage, files, scratch=layout.root)
-        _install_database(layout, stage, files)
+        check_database(stage, files, scratch=layout.root, components=components)
+        with _release_guard(layout.root / "releases"):
+            _install_database(layout, stage, files, components)
 
 
 def activate(layout: Layout, current: Path | None, target: Path, locale: str, restore: Path | None = None) -> None:

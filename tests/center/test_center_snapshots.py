@@ -10,8 +10,10 @@ from contextlib import closing
 from pathlib import Path
 
 import center_host as host
+import center_restore
 import center_source
 import pytest
+from release_fs import check_path, write_exclusive
 from release_i18n import ToolError
 
 from codex_deploy.db import Database
@@ -21,19 +23,21 @@ from .test_release_upgrade import _args, _source
 
 @pytest.fixture
 def center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[host.Layout, Path]:
+    monkeypatch.setattr(host, "_switch", lambda *a: pytest.fail("Unexpected switch"))
+    return make_center(tmp_path, monkeypatch)
+
+
+def make_center(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[host.Layout, Path]:
     layout = host.Layout(tmp_path / "center", tmp_path / "env", tmp_path / "units")
     code = layout.root / "versions/4.0.0-first"
     files = _source(code, b"4.0.0", b"first")
     (code / "source.sha256").write_text(center_source.source_digest(files), encoding="ascii")
     (layout.root / "backups").mkdir(mode=0o700)
     Database(layout.root / "data/deploy.db")
-    monkeypatch.setattr(
-        host, "_admin", lambda path, *, directory=False, **kw: host.check_path(path, directory=directory)
-    )
+    monkeypatch.setattr(host, "_admin", lambda path, *, directory=False, **kw: check_path(path, directory=directory))
     monkeypatch.setattr(host, "_owner", lambda *a: None)
     monkeypatch.setattr(host, "_active", lambda unit: False)
     monkeypatch.setattr(host, "execute", lambda *a, **kw: pytest.fail("Unexpected service operation"))
-    monkeypatch.setattr(host, "_switch", lambda *a: pytest.fail("Unexpected switch"))
     return layout, code
 
 
@@ -159,8 +163,6 @@ def _export_tree(directory: Path) -> None:
         "keys/release-public.pem",
         "releases/latest.json",
         "releases/latest.json.sig",
-        "releases/components.json",
-        "releases/components.json.sig",
         "releases/history/components-synthetic.json",
         "releases/history/components-synthetic.json.sig",
     ):
@@ -209,8 +211,6 @@ def test_old_main_only_export_fails_before_staging_or_creating_identities(
 def test_sealed_export_checked_again_before_import(
     center: tuple[host.Layout, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    import center_restore
-
     layout, _ = center
     backup = tmp_path / "export"
     _export_tree(backup)
@@ -282,25 +282,24 @@ def test_capture_interrupted_before_publication_restarts_original_web_only(
     center: tuple[host.Layout, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     layout, code = center
-    calls = []
-    write = host.write_exclusive
+    calls: list[list[str]] = []
 
-    def interrupted(path: Path, *args: object) -> None:
-        write(path, *args)
+    def interrupted(path: Path, data: bytes, mode: int) -> None:
+        write_exclusive(path, data, mode)
         if path.name == "snapshot.json":
             raise KeyboardInterrupt
 
     monkeypatch.setattr(host, "write_exclusive", interrupted)
     monkeypatch.setattr(host, "execute", calls.append)
-    monkeypatch.setattr(host, "_active", lambda unit: unit == host.TRIGGERS[1])
+    monkeypatch.setattr(host, "_active", lambda unit: unit == center_source.TRIGGERS[1])
     with pytest.raises(KeyboardInterrupt):
         host.activate(layout, code, layout.root / "versions/4.0.1-next", "en")
     assert not list((layout.root / "backups").iterdir())
     assert calls == [
-        ["systemctl", "stop", host.TRIGGERS[1]],
-        ["systemctl", "stop", host.WEB],
-        ["systemctl", "start", host.WEB],
-        ["systemctl", "start", host.TRIGGERS[1]],
+        ["systemctl", "stop", center_source.TRIGGERS[1]],
+        ["systemctl", "stop", center_source.WEB],
+        ["systemctl", "start", center_source.WEB],
+        ["systemctl", "start", center_source.TRIGGERS[1]],
     ]
 
 
@@ -323,7 +322,7 @@ def test_interrupted_restore_puts_every_original_back_before_retry(
             raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr(host.os, "replace", interrupt_after_wal)
+        patch.setattr(os, "replace", interrupt_after_wal)
         with pytest.raises(KeyboardInterrupt):
             host.restore_database(layout, backup)
     assert _state(data) == before
@@ -338,7 +337,7 @@ def test_failed_recovery_keeps_triggers_offline(
 ) -> None:
     layout, code = center
     calls = []
-    stop = ["systemctl", "stop", host.WEB]
+    stop = ["systemctl", "stop", center_source.WEB]
     switched = []
 
     def execute(args: list[str]) -> None:
@@ -352,7 +351,7 @@ def test_failed_recovery_keeps_triggers_offline(
             next((layout.root / "backups").iterdir()).joinpath("deploy.db").unlink()
         raise ToolError("host.health")
 
-    monkeypatch.setattr(host, "_active", lambda unit: unit in host.TRIGGERS)
+    monkeypatch.setattr(host, "_active", lambda unit: unit in center_source.TRIGGERS)
     monkeypatch.setattr(host, "execute", execute)
     monkeypatch.setattr(host, "_switch", fail_switch)
     with pytest.raises(ToolError) as error:
@@ -435,8 +434,6 @@ def test_export_cli_in_isolated_interpreter_never_seals_a_preexisting_database(
 ) -> None:
     import subprocess
     import sys
-
-    import center_restore
 
     layout, _ = center
     backup = tmp_path / "export"
@@ -557,22 +554,22 @@ def test_successful_explicit_rollback_restores_exact_job_code_permissions_and_tr
     Database(data / "deploy.db").create_component_sync_job("check", requested_by="later", job_id="later")
     before = _state(backup)
     owners = {}
-    calls = []
+    calls: list[object] = []
     monkeypatch.setattr(host, "preflight", lambda *a: current)
     monkeypatch.setattr(host, "_identity", lambda **kw: (1, 2, 3, 4))
     monkeypatch.setattr(host, "_permissions", lambda *a, **kw: None)
     monkeypatch.setattr(host, "_owner", lambda path, uid, gid, mode: owners.update({path.name: (uid, gid, mode)}))
-    monkeypatch.setattr(host, "_active", lambda unit: unit == host.TRIGGERS[0])
+    monkeypatch.setattr(host, "_active", lambda unit: unit == center_source.TRIGGERS[0])
     monkeypatch.setattr(host, "execute", calls.append)
     monkeypatch.setattr(host, "_switch", lambda layout, target: calls.append(target))
     args = _args("rollback")
     args.snapshot = backup.name
     host.maintain(layout, args, None)
     assert calls == [
-        ["systemctl", "stop", host.TRIGGERS[0]],
-        ["systemctl", "stop", host.WEB],
+        ["systemctl", "stop", center_source.TRIGGERS[0]],
+        ["systemctl", "stop", center_source.WEB],
         code,
-        ["systemctl", "start", host.TRIGGERS[0]],
+        ["systemctl", "start", center_source.TRIGGERS[0]],
     ]
     assert owners == {name: (0, data.stat().st_gid, 0o660) for name in ("deploy.db", "deploy.db-wal")}
     assert [row["id"] for row in Database(data / "deploy.db").list_component_sync_jobs()] == ["committed"]
@@ -605,3 +602,49 @@ def test_existing_rollback_journal_is_required_even_if_it_holds_no_pending_trans
     with pytest.raises(ToolError):
         host.restore_database(layout, backup)
     assert _state(data) == before
+
+
+@pytest.mark.parametrize("action", ["capture", "export", "preflight", "restore"])
+def test_wal_damage_before_sealing_or_with_matching_receipt_is_rejected(
+    center: tuple[host.Layout, Path], tmp_path: Path, action: str
+) -> None:
+    layout, code = center
+    data = layout.root / "data"
+    backup = _capture_wal(layout, code)
+    wal = backup / "deploy.db-wal"
+    raw = wal.read_bytes()
+    wal.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    if action in {"capture", "export"}:
+        for name in ("deploy.db", "deploy.db-wal"):
+            shutil.copyfile(backup / name, data / name)
+    else:
+        receipt = backup / "snapshot.json"
+        info = json.loads(receipt.read_bytes())
+        del info["checksum"]
+        info["files"][wal.name]["sha256"] = hashlib.sha256(wal.read_bytes()).hexdigest()
+        info["checksum"] = hashlib.sha256(json.dumps(info, sort_keys=True).encode()).hexdigest()
+        receipt.write_bytes(json.dumps(info, sort_keys=True).encode())
+    export = tmp_path / "export"
+    _export_tree(export)
+    before = _state(data)
+    with pytest.raises(ToolError) as error:
+        if action == "capture":
+            host.snapshot(layout, code)
+        elif action == "export":
+            center_restore.export_snapshot(data, export)
+        elif action == "preflight":
+            host.snapshot_target(layout, backup.name)
+        else:
+            host.restore_database(layout, backup)
+    assert error.value.key == "host.sqlite_invalid"
+    assert _state(data) == before and list(backup.parent.iterdir()) == [backup]
+    assert not (export / "snapshot.json").exists() and not (export / "deploy.db").exists()
+
+
+def test_empty_wal_stays_empty_and_does_not_require_a_header(center: tuple[host.Layout, Path]) -> None:
+    layout, code = center
+    wal = layout.root / "data/deploy.db-wal"
+    wal.write_bytes(b"")
+    backup = host.snapshot(layout, code)
+    host.restore_database(layout, backup)
+    assert wal.read_bytes() == b""

@@ -476,10 +476,14 @@ def test_offline_import_preserves_keys_and_database_and_refuses_tampering(
     shutil.copytree(keys, invalid / "keys")
     shutil.copytree(releases, invalid / "releases")
     shutil.copyfile(env, invalid / env.name)
-    center_restore.export_snapshot(db.path.parent, invalid)
+    # Mismatched metadata must fail before an export can be sealed. The separate
+    # matching-row test also exercises the independent signature check on import.
     with pytest.raises(i18n.ToolError) as error:
+        center_restore.export_snapshot(db.path.parent, invalid)
+    assert error.value.key == "host.snapshot_invalid"
+    assert not (invalid / "snapshot.json").exists() and not (invalid / "deploy.db").exists()
+    with pytest.raises(i18n.ToolError):
         center_restore.restore_snapshot(invalid, target, new_env, URL)
-    assert error.value.key == "release.invalid"
     assert not list(target.iterdir()) and not new_env.exists()
     signature.write_bytes(original)
 

@@ -423,7 +423,9 @@ def handle_user_event(
 
         tool = parser.active_tools.get(tool_use_id)
         if tool is not None:
-            exit_code = opt_int(block.get("exit_code") or block.get("exitCode"))
+            exit_code = opt_int(block.get("exit_code"))
+            if exit_code is None:
+                exit_code = opt_int(block.get("exitCode"))
             emitted.append(
                 ToolActivityEvent(
                     session_id=parser.session_id,

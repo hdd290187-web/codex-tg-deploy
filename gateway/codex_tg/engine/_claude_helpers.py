@@ -32,6 +32,12 @@ _CHECKLIST_TOOLS: Final[frozenset[str]] = frozenset(
 _COMPACT_SYSTEM_SUBTYPES: Final[frozenset[str]] = frozenset(
     {"compact_boundary", "compacted", "auto_compact"}
 )
+_RESULT_ERROR_MESSAGES: Final[dict[str, str]] = {
+    "error_during_execution": "Claude Code execution failed",
+    "error_max_turns": "Claude Code reached the turn limit",
+    "error_max_budget_usd": "Claude Code reached the budget limit",
+    "error_max_structured_output_retries": "Claude Code exhausted structured output retries",
+}
 
 
 def opt_str(value: object) -> str | None:
@@ -344,8 +350,10 @@ def handle_result_event(
         parser.returned_session_id = sid
 
     parser.result_subtype = opt_str(event.get("subtype"))
-    parser.result_text = str(event.get("result") or "")
+    result_text = str(event.get("result") or "")
     parser.is_error = bool(event.get("is_error", False))
+    # A failed result can contain a diagnostic instead of assistant output.
+    parser.result_text = "" if parser.is_error else result_text
     if parser.is_error:
         raw_errors = event.get("errors")
         if isinstance(raw_errors, list) and raw_errors:
@@ -353,7 +361,7 @@ def handle_result_event(
         else:
             joined = ""
         parser.error_message = (
-            joined or parser.result_text or parser.result_subtype or "Claude Code error"
+            joined or result_text or parser.result_subtype or "Claude Code error"
         )
 
     cost = opt_float(event.get("total_cost_usd"))
@@ -393,13 +401,16 @@ def handle_result_event(
         parser.final_usage = parser.latest_usage
 
     if parser.is_error:
+        # Only the turn runner knows the endpoint secrets needed to scrub the
+        # diagnostic. Keep it for TurnResult.error and emit only known categories here.
+        code = parser.result_subtype if parser.result_subtype in _RESULT_ERROR_MESSAGES else None
         emitted.append(
             ErrorEvent(
                 session_id=parser.session_id,
-                message=parser.error_message,
+                message=_RESULT_ERROR_MESSAGES[code] if code else "Claude Code error",
                 turn_id=parser.turn_id,
                 severity=ErrorSeverity.ERROR,
-                code=parser.result_subtype,
+                code=code,
                 recoverable=False,
             )
         )

@@ -211,12 +211,17 @@ async def interrupt_active_work(
 
     for goal_ctx in list(state.active_goals.values()):
         if session_id is not None:
-            if goal_ctx.session_id == session_id:
-                goal_ctx.request_pause()
-                interrupted_any = True
-        elif goal_ctx.workspace_key == workspace_key:
-            goal_ctx.request_pause()
-            interrupted_any = True
+            if goal_ctx.session_id != session_id:
+                continue
+        elif goal_ctx.workspace_key != workspace_key:
+            continue
+        # last_turn_id belongs to the previous step while the next one is running.
+        if turn_id is not None:
+            current = state.active_turns.get(goal_ctx.session_id)
+            if current is None or current.turn_id != turn_id:
+                continue
+        goal_ctx.request_pause()
+        interrupted_any = True
 
     targets: list[ActiveTurn] = []
     if session_id is not None:

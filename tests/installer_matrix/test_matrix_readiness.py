@@ -24,6 +24,14 @@ def readiness_code() -> dict[str, Any]:
     return scope
 
 
+def test_post_install_guard_waits_for_the_host_commit(readiness_code: dict[str, Any]) -> None:
+    ready = readiness_code["readiness"]
+    proposed = dict(HEALTHY, version="4.0.0", activation_pending=True)
+    assert ready(proposed, "4.0.0", "dual") is not None
+    assert ready(dict(proposed, activation_pending=False), "4.0.0", "dual") is None
+    assert ready(HEALTHY, "3.2.0", "dual") is None
+
+
 class FakeClock:
     now = 0.0
 

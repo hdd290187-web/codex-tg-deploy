@@ -228,6 +228,8 @@ def readiness(data, version, mode):
         return 'version=' + (actual if re.fullmatch(r'[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}', actual) else 'invalid')
     if data.get('gateway') != 'ok':
         return 'gateway not ready'
+    if data.get('activation_pending') is True:
+        return 'waiting for host commit'
     if data.get('db') is not True:
         return 'database not ready'
     if version == '2.4.1' and mode == 'legacy':
@@ -900,23 +902,50 @@ PY
     assert_health "${CANDIDATE}"
     run_real_selftest
     log 'D2a verified rejection before switching. D2b will reject a ready candidate after switching.'
-    if /opt/codex-tg/current/.venv/bin/python -I -B - "$PATCH_VERSION" "$CANDIDATE" >/tmp/scenario-d2b.log 2>&1 <<'PY'
-import sys
+    if /opt/codex-tg/current/.venv/bin/python -I -B - "$PATCH_VERSION" "$CANDIDATE" "$CENTER_PORT" >/tmp/scenario-d2b.log 2>&1 <<'PY'
+import http.client, json, sqlite3, sys, time
+from contextlib import closing
 from pathlib import Path
 base = Path('/opt/codex-tg')
 sys.path.insert(0, str((base / 'current').resolve()))
 from codex_tg.updater.cli import main
 from codex_tg.updater.workflows import UpdaterService
 original = UpdaterService._default_wait_healthy
+poll_count = None
+
+
+def matrix(action=None):
+    with closing(http.client.HTTPConnection('127.0.0.1', int(sys.argv[3]), timeout=10)) as client:
+        if action:
+            client.request('POST', '/_matrix/telegram/update', json.dumps({'action': action}),
+                           {'Content-Type': 'application/json'})
+        else:
+            client.request('GET', '/_matrix/telegram/calls')
+        response = client.getresponse()
+        assert response.status == 200
+        return json.loads(response.read())
+
 
 def probe(self, version):
+    global poll_count
     payload = original(self, version)
     assert (base / 'current/VERSION').read_text().strip() == version == payload['version']
     assert (base / 'pending.json').is_file()
+    assert payload.get('activation_pending') is True
     if version == sys.argv[1]:
         print('MATRIX_NEW_RELEASE_READY', flush=True)
+        poll_count = matrix()['counts'].get('getUpdates', 0)
+        assert matrix('status')['ok'] is True
+        # More than two mock long-poll windows. Neither generation can confirm
+        # the message until the manager has finished restoring the snapshot.
+        time.sleep(1.5)
+        assert matrix()['counts'].get('getUpdates', 0) == poll_count
+        with closing(sqlite3.connect('file:/opt/codex-tg/data/gateway.db?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT count(*) FROM inbound_updates WHERE update_id=100001').fetchone() == (0,)
+        print('MATRIX_INBOX_DEFERRED', flush=True)
         raise RuntimeError('MATRIX_REJECT_AFTER_SWITCH')
-    assert version == sys.argv[2]
+    assert version == sys.argv[2] and poll_count is not None
+    assert matrix()['counts'].get('getUpdates', 0) == poll_count
     print('MATRIX_OLD_RELEASE_READY', flush=True)
     return payload
 
@@ -927,13 +956,27 @@ PY
         fail 'D2b accepted a forced post-switch probe failure'
     fi
     grep -qx MATRIX_NEW_RELEASE_READY /tmp/scenario-d2b.log || fail 'D2b never reached the ready patch'
+    grep -qx MATRIX_INBOX_DEFERRED /tmp/scenario-d2b.log || fail 'D2b consumed input before commit'
     grep -qx MATRIX_OLD_RELEASE_READY /tmp/scenario-d2b.log || fail 'D2b never verified the recovered release'
     [ ! -e /opt/codex-tg/pending.json ] || fail 'D2b recovery still pending'
     [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] || fail 'D2b pointer changed'
     python3 -I - <<'PY'
-import json, pathlib
+import json, pathlib, sqlite3, time
+from contextlib import closing
 status = json.loads(pathlib.Path('/opt/codex-tg/data/update-status.json').read_bytes())
 assert status['state'] == 'FAILED' and 'MATRIX_REJECT_AFTER_SWITCH' in status['detail']
+deadline = time.monotonic() + 90
+with closing(sqlite3.connect('file:/opt/codex-tg/data/gateway.db?mode=ro', uri=True)) as db:
+    while time.monotonic() < deadline:
+        item = db.execute('SELECT state FROM inbound_updates WHERE update_id=100001').fetchall()
+        if item == [('DONE',)]:
+            assert db.execute("SELECT value FROM meta WHERE key='telegram_offset'").fetchone() == ('100002',)
+            assert db.execute('SELECT count(*) FROM tasks').fetchone() == (0,)
+            print('Restored service handled the pending /status with offset 100002 and zero tasks')
+            break
+        time.sleep(.25)
+    else:
+        raise RuntimeError('Restored service did not finish the pending status command')
 PY
     verify_hashes /tmp/scenario-d-baseline.json
     assert_health "${CANDIDATE}"
@@ -1660,41 +1703,51 @@ run_scenario_f() {
     install_from_center 3.2.0 /tmp/scenario-f-legacy.log || { diagnostic_tail /tmp/scenario-f-legacy.log 30 >&2; fail 'F historical install failed'; }
     assert_health 3.2.0
     systemctl stop codex-tg.service
-    python3 - <<'PY'
-import json, pathlib, sqlite3, time
-root = pathlib.Path('/opt/codex-tg/data')
-now = int(time.time())
-project = pathlib.Path('/srv/v320-maintainer')
-project.mkdir()
-(project / 'README.md').write_text('legacy worktree\n')
-with sqlite3.connect(root / 'gateway.db') as conn:
-    assert conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone() == (6,)
-    conn.execute("UPDATE workspaces SET cwd=?,session_id='thread-v320' WHERE workspace_key='dm:10001'", (str(project),))
-    conn.execute("INSERT OR REPLACE INTO dm_cwd_sessions(chat_id,engine,cwd,session_id,updated_at) VALUES(10001,'codex',?,'thread-v320',?)", (str(project), now))
-    conn.execute("INSERT INTO tasks(chat_id,user_id,workspace_key,text,status,created_at,completed_at,final_response,cwd) VALUES(10001,10001,'dm:10001','legacy task','DONE',?,?,'preserved output',?)",(now,now,str(project)))
-    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('matrix-v320','retained')")
-(root / 'credentials.json').write_text(json.dumps({'active':{'codex':'legacy'},'versions':{'legacy':{
-        'api_key':'matrix-synthetic-v320','base_url':'https://api.example.invalid/v1','engine':'codex','auth':'api_key'}}}))
-(root / 'credentials.json').chmod(0o600)
-(root / 'uploads').mkdir(exist_ok=True)
-(root / 'uploads/v320.txt').write_text('legacy upload\n')
-pathlib.Path('/root/.codex/auth.json').write_text('{"test":"owner-only-matrix-v320"}')
-PY
     /opt/codex-tg/current/.venv/bin/python -I -B - <<'PY'
-import sys
+import sys, time
 from pathlib import Path
 sys.path.insert(0, '/opt/codex-tg/current')
 import codex_tg
 from codex_tg.backups import Backups
+from codex_tg.credentials import Credentials
+from codex_tg.storage import UnifiedStorage, make_topic_workspace_key
 assert codex_tg.__version__ == '3.2.0'
-old = Backups(Path('/opt/codex-tg/data'), codex_home=Path('/root/.codex'))
+root = Path('/opt/codex-tg/data')
+now = int(time.time())
+project = Path('/srv/v320-maintainer')
+project.mkdir()
+(project / 'previous').mkdir()
+(project / 'topic').mkdir()
+(project / 'README.md').write_text('legacy worktree\n')
+with UnifiedStorage(root / 'gateway.db') as storage:
+    sessions = storage.sessions
+    sessions.upsert_workspace('dm:10001', chat_id=10001, cwd=str(project), session_id='thread-v320')
+    sessions.set_dm_cwd_session(10001, 'codex', str(project), 'thread-v320')
+    sessions.set_dm_cwd_session(10001, 'codex', str(project / 'previous'), 'previous-v320')
+    sessions.bind_group(-10007, 10001, 'Matrix group')
+    sessions.upsert_workspace(make_topic_workspace_key(-10007, 12), chat_id=-10007, topic_id=12,
+                              engine='claude', cwd=str(project / 'topic'), session_id='topic-v320')
+    with storage.db.transaction() as conn:
+        assert conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone()[0] == 6
+        conn.execute("INSERT INTO tasks(chat_id,user_id,workspace_key,text,status,created_at,completed_at,final_response,cwd) VALUES(10001,10001,'dm:10001','legacy task','DONE',?,?,'preserved output',?)",(now,now,str(project)))
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('matrix-v320','retained')")
+vault = Credentials(root / 'credentials.json')
+previous = vault.save('codex', 'https://previous.example.invalid/v1', 'matrix-synthetic-v320-previous')
+active = vault.save('codex', 'https://api.example.invalid/v1', 'matrix-synthetic-v320')
+assert previous != active and set(vault.data['versions']) == {previous, active}
+assert vault.current_ref('codex') == active and not vault.current_ref('claude')
+(root / 'uploads').mkdir(exist_ok=True)
+(root / 'uploads/v320.txt').write_text('legacy upload\n')
+Path('/root/.codex/auth.json').write_text('{"test":"owner-only-matrix-v320"}')
+old = Backups(root, codex_home=Path('/root/.codex'))
 item = old.create('matrix-before-migration')
 assert old.read(item.name)['files']['environment']
 Path('/tmp/f-old-backup').write_text(item.name)
 Path('/tmp/f-old-backup').chmod(0o644)
 PY
     snapshot_hashes /tmp/f-user.json /root/.codex/auth.json /root/.codex/config.toml /srv/v320-maintainer/README.md \
-        /opt/codex-tg/data/credentials.json /opt/codex-tg/data/uploads/v320.txt
+        /opt/codex-tg/data/uploads/v320.txt /opt/codex-tg/data/inbox.key /opt/codex-tg/data/codex-pre-instructions.txt
+    snapshot_hashes /tmp/f-credentials.json /opt/codex-tg/data/credentials.json
     snapshot_hashes /tmp/f-before.json /etc/codex-tg.env /opt/codex-tg/data/gateway.db \
         /opt/codex-tg/data/backup.key "/opt/codex-tg/data/backups/$(cat /tmp/f-old-backup)" \
         /etc/systemd/system/codex-tg.service /etc/systemd/system/codex-tg-update@.service /usr/local/bin/codex-tg-updater
@@ -1705,6 +1758,7 @@ PY
     fi
     grep -q 'CODEX_TG_FORCE_SELFTEST_FAIL' /tmp/scenario-f-fail.log || fail 'F did not reach injected failure'
     verify_hashes /tmp/f-user.json
+    verify_hashes /tmp/f-credentials.json
     verify_hashes /tmp/f-before.json
     [ "$(readlink -f /opt/codex-tg/current)" = /opt/codex-tg/releases/3.2.0 ] || fail 'F rollback target mismatch'
     if systemctl is-active --quiet codex-tg.service; then fail 'F rollback enabled an inactive service'; fi
@@ -1712,9 +1766,12 @@ PY
     bash /tmp/f-migrate.sh >/tmp/scenario-f-upgrade.log 2>&1 || { diagnostic_tail /tmp/scenario-f-upgrade.log 40 >&2; fail 'F migration failed'; }
     assert_health "$CANDIDATE"
     verify_hashes /tmp/f-user.json
+    verify_hashes /tmp/f-credentials.json
     [ ! -e /var/lib/codex-tg/.codex/auth.json ] || fail 'Personal root login was copied to the service'
-    python3 - <<'PY'
-import pathlib, shlex, sqlite3
+    python3 -I -B - <<'PY'
+import pathlib, shlex, sqlite3, sys
+sys.path.insert(0, '/matrix-bin')
+from check_legacy_restore import verify_history
 config = dict(shlex.split(line)[0].split('=',1) for line in pathlib.Path('/etc/codex-tg.env').read_text().splitlines() if '=' in line)
 for name, expected in [('CODEX_TG_BOT_LANGUAGE','zh-CN'), ('CODEX_TG_TIMEZONE','Asia/Shanghai'),
                        ('CODEX_TG_EXECUTION_MODE','workspace'),('ALLOWED_USER_ID','10001'),('ALLOWED_CHAT_ID','10001')]:
@@ -1722,45 +1779,47 @@ for name, expected in [('CODEX_TG_BOT_LANGUAGE','zh-CN'), ('CODEX_TG_TIMEZONE','
 assert 'danger-full-access' not in pathlib.Path('/var/lib/codex-tg/.codex/config.toml').read_text()
 assert 'bypassPermissions' not in pathlib.Path('/opt/codex-tg/data/claude/settings.json').read_text()
 with sqlite3.connect('/opt/codex-tg/data/gateway.db') as db:
-    assert db.execute('PRAGMA integrity_check').fetchone()==('ok',)
-    assert db.execute("SELECT value FROM meta WHERE key='matrix-v320'").fetchone()==('retained',)
-    assert db.execute("SELECT final_response FROM tasks WHERE text='legacy task'").fetchone()==('preserved output',)
-    assert db.execute("SELECT session_id FROM dm_cwd_sessions WHERE cwd='/srv/v320-maintainer'").fetchone()==('thread-v320',)
+    verify_history(db, pathlib.Path('/srv/v320-maintainer'))
 PY
     real_check listener
     systemctl stop codex-tg.service
-    snapshot_hashes /tmp/f-admin.json /etc/codex-tg.env /opt/codex-tg/data/inbox.key
+    verify_hashes /tmp/f-credentials.json
+    snapshot_hashes /tmp/f-admin.json /etc/codex-tg.env /opt/codex-tg/data/inbox.key \
+        /var/lib/codex-tg/.codex/config.toml /opt/codex-tg/data/claude/settings.json
     setpriv --reuid=codex-tg --regid=codex-tg --clear-groups env HOME=/var/lib/codex-tg \
         CODEX_HOME=/var/lib/codex-tg/.codex /opt/codex-tg/current/.venv/bin/python -I -B - <<'PY'
-import json, os, pwd, sqlite3, sys
+import base64, json, os, pwd, sqlite3, sys
 from pathlib import Path
-sys.path.insert(0, '/opt/codex-tg/current')
+sys.path[:0] = ['/opt/codex-tg/current', '/matrix-bin']
+from check_legacy_restore import verify_history, verify_restored_credentials
 from codex_tg.backups import Backups
+from codex_tg.credentials import Credentials
 assert os.geteuid() == pwd.getpwnam('codex-tg').pw_uid != 0
 assert not os.access('/etc/codex-tg.env', os.R_OK) and not os.access('/opt/codex-tg/backups', os.R_OK)
 data = Path('/opt/codex-tg/data')
 home = Path('/var/lib/codex-tg')
 backup = Backups(data, codex_home=home / '.codex', workspace_root=home / 'workspaces', managed_environment=True)
 assert not (data / 'backups' / Path('/tmp/f-old-backup').read_text()).exists()
-with sqlite3.connect(data / 'gateway.db') as db:
-    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('locale:dm:10001','zh-CN')")
+credentials = data / 'credentials.json'
+old = credentials.read_bytes()
 item = backup.create('matrix-managed')
 assert item.stat().st_uid == os.geteuid() and not item.stat().st_mode & 0o077
 files = backup.read(item.name)['files']
-assert files['credentials'] and 'environment' not in files and 'inbox-key' not in files
+assert 'environment' not in files and 'inbox-key' not in files
+assert base64.b64decode(files['credentials'], validate=True) == old
 with sqlite3.connect(data / 'gateway.db') as db:
-    db.execute("UPDATE meta SET value='en' WHERE key='locale:dm:10001'")
-credentials = data / 'credentials.json'
-old = credentials.read_bytes()
+    db.execute("UPDATE meta SET value='en' WHERE key LIKE 'locale:%'")
+    db.execute("UPDATE meta SET value='UTC' WHERE key LIKE 'timezone:%'")
+    db.execute("DELETE FROM dm_cwd_sessions WHERE chat_id=10001")
+    db.execute("UPDATE authorized_groups SET active=0 WHERE chat_id=-10007")
 credentials.write_bytes(b'{"versions":{},"active":{}}')
 before = backup.restore(item.name, 10001, 10001)
-assert before.is_file() and before != item and credentials.read_bytes() == old
+assert before.is_file() and before != item
+verify_restored_credentials(old, credentials.read_bytes())
+assert Credentials(credentials).get('claude') == {}
 assert json.loads((data / 'restore-status.json').read_bytes())['state'] == 'RESTORED'
 with sqlite3.connect(data / 'gateway.db') as db:
-    assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
-    assert db.execute("SELECT value FROM meta WHERE key='locale:dm:10001'").fetchone() == ('zh-CN',)
-    assert db.execute("SELECT session_id FROM dm_cwd_sessions WHERE cwd='/srv/v320-maintainer'").fetchone() == ('thread-v320',)
-    assert db.execute("SELECT final_response FROM tasks WHERE text='legacy task'").fetchone() == ('preserved output',)
+    verify_history(db, Path('/srv/v320-maintainer'))
 PY
     python3 -I - <<'PY'
 import json, pathlib
@@ -1771,13 +1830,20 @@ assert (private / 'data/backup.key').read_bytes() != (root / 'data/backup.key').
 PY
     verify_hashes /tmp/f-admin.json
     verify_hashes /tmp/f-user.json
-    log 'F encrypted managed backup restored as service user, root environment and live inbox key unchanged'
+    snapshot_hashes /tmp/f-restored.json /opt/codex-tg/data/credentials.json
+    log 'F managed restore verified Codex history, disabled Claude, DM, Topic, preferences, environment and inbox key'
     systemctl restart codex-tg.service
     assert_health "$CANDIDATE"
+    verify_hashes /tmp/f-restored.json
+    verify_hashes /tmp/f-admin.json
+    verify_hashes /tmp/f-user.json
     python3 -I /matrix-src/installer/self_host.py rollback --accept-rollback
     assert_no_request_files
     verify_hashes /tmp/f-user.json
+    verify_hashes /tmp/f-credentials.json
     verify_hashes /tmp/f-before.json
+    [ "$(readlink -f /opt/codex-tg/current)" = /opt/codex-tg/releases/3.2.0 ] || fail 'F explicit rollback target mismatch'
+    if systemctl is-active --quiet codex-tg.service; then fail 'F explicit rollback started an inactive service'; fi
     systemctl restart codex-tg.service
     assert_legacy_health 3.2.0
     assert_no_secrets_leaked "$LAST_DEPLOY_ID" "$LAST_CLAIM_TOKEN" /tmp/scenario-f-*.log
@@ -1899,12 +1965,22 @@ run_scenario_h() {
     python3 -I -B /matrix-bin/check_source_binding.py
     assert_health "$CANDIDATE" codex
     assert_no_request_files
-    systemctl restart codex-tg.service
+    local old_pid new_pid
+    old_pid=$(systemctl show --value --property=MainPID codex-tg.service)
+    # Stop first so a final poll from the old process cannot consume update 504.
+    systemctl stop codex-tg.service
+    if systemctl is-active --quiet codex-tg.service; then fail 'H old gateway still active'; fi
+    python3 -I -B /matrix-bin/check_source_binding.py --arm-restart
+    systemctl start codex-tg.service
     assert_health "$CANDIDATE" codex
+    new_pid=$(systemctl show --value --property=MainPID codex-tg.service)
+    [[ "$old_pid" -gt 1 && "$new_pid" -gt 1 && "$new_pid" != "$old_pid" ]] || fail 'H gateway did not restart'
     python3 -I -B /matrix-bin/check_source_binding.py --verify-restart
     python3 -I /matrix-src/installer/self_host.py check
     python3 -I /matrix-src/installer/self_host.py uninstall
     if systemctl is-active --quiet codex-tg.service; then fail 'H service still active'; fi
+    # Recheck the closed window to catch late duplicates after the first successful observation.
+    python3 -I -B /matrix-bin/check_source_binding.py --verify-restart
     real_check journal
     log 'Scenario H PASSED'
 }

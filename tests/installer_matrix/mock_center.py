@@ -10,6 +10,7 @@ import secrets
 import signal
 import threading
 import time
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,6 +27,15 @@ def _corrupt_bytes(data: bytes) -> bytes:
     if not data:
         return b"\xff"
     return data[:-1] + bytes([data[-1] ^ 0xFF])
+
+
+@dataclass
+class BindingRestart:
+    first_offset: int | None = None
+    wrong_offset: bool = False
+    deliveries: int = 0
+    acknowledged: bool = False
+    message_start: int = 0
 
 
 class MatrixState:
@@ -82,6 +92,7 @@ class MatrixState:
         self.webhook_active = False
         self.takeovers: list[bool] = []
         self.updates: list[dict[str, Any]] = []
+        self.binding_restart: BindingRestart | None = None
         self.confirmation: tuple[int, str] | None = None
         self.callback_alerts: dict[str, bool] = {}
         self.latest_signatures = 0
@@ -288,6 +299,15 @@ class MatrixState:
             return None
         return candidate if candidate.is_file() else None
 
+    @staticmethod
+    def _binding_update(index: int, text: str) -> dict[str, Any]:
+        return {
+            "update_id": index,
+            "message": {"message_id": index, "date": int(time.time()), "text": text,
+                        "from": {"id": 10001, "is_bot": False, "language_code": "en"},
+                        "chat": {"id": 10001, "type": "private"}},
+        }
+
     def queue_binding(self, challenge: str) -> tuple[int, dict[str, Any]]:
         """Only emit a fixed, local owner sequence. No caller-supplied instructions."""
         if not re.fullmatch(r"[A-Za-z0-9_-]{24}", challenge):
@@ -296,13 +316,29 @@ class MatrixState:
             if self.updates:
                 return HTTPStatus.CONFLICT, {"ok": False}
             for index, text in enumerate(("/batch", "/start " + challenge, "/status"), start=501):
-                self.updates.append({
-                    "update_id": index,
-                    "message": {"message_id": index, "date": int(time.time()), "text": text,
-                                "from": {"id": 10001, "is_bot": False, "language_code": "en"},
-                                "chat": {"id": 10001, "type": "private"}},
-                })
+                self.updates.append(self._binding_update(index, text))
             return HTTPStatus.OK, {"ok": True}
+
+    def arm_binding_restart(self) -> tuple[int, dict[str, Any]]:
+        """Only H's stopped, already bound gateway can start this observation window."""
+        with self.lock:
+            if self.binding_restart is not None or [u["update_id"] for u in self.updates] != [501, 502, 503]:
+                return HTTPStatus.CONFLICT, {"ok": False}
+            self.binding_restart = BindingRestart()
+            return HTTPStatus.OK, {"ok": True}
+
+    def binding_restart_summary(self) -> tuple[int, dict[str, Any]]:
+        with self.lock:
+            probe = self.binding_restart
+            if probe is None:
+                return HTTPStatus.CONFLICT, {"ok": False}
+            return HTTPStatus.OK, {
+                "first_offset": probe.first_offset,
+                "wrong_offset": probe.wrong_offset,
+                "deliveries": probe.deliveries,
+                "acknowledged": probe.acknowledged,
+                "send_messages": self.telegram_messages[probe.message_start:],
+            }
 
     def queue_update(self, action: str) -> tuple[int, dict[str, Any]]:
         """The isolated guest may only enqueue a fixed owner command and its original button."""
@@ -311,9 +347,10 @@ class MatrixState:
             owner = {"id": 10001, "first_name": "Matrix", "is_bot": False, "language_code": "en"}
             chat = {"id": owner["id"], "type": "private"}
             update: dict[str, Any] = {"update_id": 100000 + serial}
-            if action == "request" and serial == 1:
+            if action in ("request", "status") and serial == 1:
+                text = "/status" if action == "status" else "/update normal"
                 update["message"] = {"message_id": 90, "date": int(time.time()), "from": owner, "chat": chat,
-                                     "text": "/update normal", "entities": [{"offset": 0, "length": 7, "type": "bot_command"}]}
+                                     "text": text, "entities": [{"offset": 0, "length": 7, "type": "bot_command"}]}
             elif (action, serial) in (("confirm", 2), ("replay", 3)) and self.confirmation:
                 message_id, data = self.confirmation
                 update["callback_query"] = {
@@ -339,7 +376,22 @@ class MatrixState:
                 self.webhook_active = False
             if method == "getUpdates":
                 offset = int(payload.get("offset") or 0)
+                probe = self.binding_restart
+                if probe is not None:
+                    # An earlier empty long poll already waiting outside the lock cannot
+                    # consume this update. Keep the first offset even if a later poll recovers.
+                    if probe.first_offset is None:
+                        probe.first_offset = offset
+                        probe.message_start = len(self.telegram_messages)
+                        if offset == 504:
+                            self.updates.append(self._binding_update(504, "/queue"))
+                    elif offset == 505:
+                        probe.acknowledged = True
+                    else:
+                        probe.wrong_offset = True
                 updates = [item for item in self.updates if item["update_id"] >= offset]
+                if probe is not None:
+                    probe.deliveries += sum(item["update_id"] == 504 for item in updates)
                 if updates:
                     return HTTPStatus.OK, {"ok": True, "result": updates}
             if method == "answerCallbackQuery":
@@ -469,6 +521,10 @@ def _make_handler(state: MatrixState) -> type[BaseHTTPRequestHandler]:
             if path == "/_matrix/health":
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
+            if path == "/_matrix/telegram/binding-restart":
+                status, resp = state.binding_restart_summary()
+                self._send_json(status, resp)
+                return
             if path == "/_matrix/telegram/calls":
                 self._send_json(HTTPStatus.OK, state.telegram_summary())
                 return
@@ -524,6 +580,10 @@ def _make_handler(state: MatrixState) -> type[BaseHTTPRequestHandler]:
             body = self._read_json_body()
             if path == "/_matrix/telegram/binding":
                 status, resp = state.queue_binding(str(body.get("challenge", "")))
+                self._send_json(status, resp)
+                return
+            if path == "/_matrix/telegram/binding-restart":
+                status, resp = state.arm_binding_restart()
                 self._send_json(status, resp)
                 return
             if path == "/_matrix/telegram/update":

@@ -9,7 +9,7 @@
 | A | Fresh signed install, direct upstream, one-use claim, CLI login mode, both engines retained without new credentials, webhook unchanged, uninstall and resume. Real systemd also checks the update socket and replay rejection / 签名首装、直连上游、单次领取、CLI 登录模式、空凭据重装保留双引擎、保留 webhook、卸载与恢复。真实 systemd 另测更新套接字和重放拒绝 |
 | B | Legacy overwrite, same-Bot token rotation, proxy retirement, personal file digests and strict access rules / 遗留覆盖、同一 Bot 轮换令牌、移除旧代理、个人文件摘要、只读和拒绝规则 |
 | C | Reject altered Gateway and component signatures or archive digest. Real systemd also exercises the update socket / 拒绝被修改的网关签名、组件签名或包摘要。真实 systemd 另测套接字触发 |
-| D | Fail both self-tests and reject a ready patch after switching / 双自检故障和补丁实际切换后故障回退 |
+| D | Fail both self-tests, reject a ready patch, then verify only the restored service consumes a pending command / 双自检故障、切换后拒绝补丁，验证仅恢复后的服务消费待处理指令 |
 | E | 2.4.1 fixture, offline abort, rollback, schema 6 and workspace history / 旧库样本、断网、回退、工作区历史 |
 | F | Historical 3.2.0 installer and Gateway, permission migration, separate old and managed backup keys, restore with legacy history, rollback / 真实历史版本升级、密钥隔离、新备份恢复、保留越界历史和回退 |
 | G | Source-only Codex installation with a synthetic key for the official endpoint, webhook consent, mode revocation, signed upgrade, rollback and reactivation. Real systemd also checks credential rotation on the host / 源码单机、官方端点配置与合成密钥、接管确认、撤权、签名升级、回退与重新启用。真实 systemd 另测本机换绑 |

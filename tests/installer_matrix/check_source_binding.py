@@ -13,10 +13,13 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 FIXTURES = Path("/matrix-data/fixtures")
 SOURCE = Path("/matrix-src/installer/self_host.py")
 DB = Path("/opt/codex-tg/data/gateway.db")
+ENV_FILE = Path("/etc/codex-tg.env")
+ENGLISH = SOURCE.parents[1] / "gateway/codex_tg/locales/en.json"
 
 
 def require_isolated_gateway() -> int:
@@ -32,13 +35,24 @@ def require_isolated_gateway() -> int:
     return int(match[1])
 
 
-def submit_challenge(port: int, challenge: bytes) -> None:
+def fixture_request(port: int, endpoint: str, body: dict[str, str] | None = None) -> dict[str, Any]:
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as client:
-        client.request("POST", "/_matrix/telegram/binding", json.dumps({"challenge": challenge.decode("ascii")}),
-                     {"Content-Type": "application/json"})
+        route = "/_matrix/telegram/" + endpoint
+        if body is None:
+            client.request("GET", route)
+        else:
+            client.request("POST", route, json.dumps(body), {"Content-Type": "application/json"})
         response = client.getresponse()
-        if response.status != 200 or json.loads(response.read(512)).get("ok") is not True:
+        if response.status != 200:
             raise RuntimeError("Local binding fixture refused the request")
+        result = json.loads(response.read(65536))
+        if not isinstance(result, dict) or (body is not None and result.get("ok") is not True):
+            raise RuntimeError("Invalid binding fixture response")
+        return result
+
+
+def submit_challenge(port: int, challenge: bytes) -> None:
+    fixture_request(port, "binding", {"challenge": challenge.decode("ascii")})
 
 
 def read_challenge(transcript: bytes) -> bytes | None:
@@ -91,33 +105,73 @@ def interactive_install(port: int) -> None:
         os.close(master)
 
 
-def verify_result() -> None:
-    settings = dict(shlex.split(line)[0].split("=", 1) for line in Path("/etc/codex-tg.env").read_text().splitlines())
+def restart_observed(summary: dict[str, Any], expected_reply: str) -> bool:
+    if summary["first_offset"] is None:
+        return False
+    if summary["first_offset"] != 504 or summary["wrong_offset"]:
+        raise RuntimeError("Expected first restart poll at 504 and only 505 thereafter")
+    if summary["deliveries"] != 1:
+        raise RuntimeError("Expected exactly one delivery of update 504")
+    # The gateway can also send a startup notification. Only count the new /queue reply.
+    replies = [msg for msg in summary["send_messages"] if msg["text"] == expected_reply]
+    if len(replies) > 1 or any(str(msg["chat_id"]) != "10001" for msg in replies):
+        raise RuntimeError("Duplicate or misdirected /queue reply")
+    return summary["acknowledged"] is True and len(replies) == 1
+
+
+def inbox_ready(db: sqlite3.Connection, *, restart: bool) -> bool:
+    expected = [503, 504] if restart else [503]
+    rows = db.execute("SELECT update_id,state FROM inbound_updates ORDER BY update_id").fetchall()
+    if [uid for uid, _ in rows] != expected[:len(rows)] or (restart and rows[:1] != [(503, "DONE")]):
+        raise RuntimeError("Unexpected inbox history or binding replay")
+    if any(state not in {"RECEIVED", "PROCESSING", "DONE"} for _, state in rows):
+        raise RuntimeError("Post-binding command failed")
+    if db.execute("SELECT count(*) FROM tasks").fetchone() != (0,):
+        raise RuntimeError("An unsolicited task was submitted")
+    if rows != [(uid, "DONE") for uid in expected]:
+        return False
+    if db.execute("SELECT value FROM meta WHERE key='telegram_offset'").fetchone() != (str(expected[-1] + 1),):
+        raise RuntimeError("Polling cursor not persisted")
+    return True
+
+
+def verify_result(port: int, *, restart: bool = False) -> None:
+    settings = dict(shlex.split(line)[0].split("=", 1) for line in ENV_FILE.read_text().splitlines())
     if (settings["ALLOWED_USER_ID"] != "10001" or settings["ALLOWED_CHAT_ID"] != "10001"
             or settings["CODEX_TG_AUTH"] != "login" or settings["CODEX_TG_ENABLE_CLAUDE"] != "0"
             or settings.get("CODEX_TG_API_KEY")):
         raise RuntimeError("Unexpected owner, engine or auth mode")
+    reply = json.loads(ENGLISH.read_bytes())["queue.empty"] if restart else ""
     deadline = time.monotonic() + 90
     with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as db:
         while time.monotonic() < deadline:
-            rows = db.execute("SELECT update_id,state FROM inbound_updates ORDER BY update_id").fetchall()
-            if any(row[0] <= 502 for row in rows):
-                raise RuntimeError("An update preceding or containing the binding challenge reached the inbox")
-            if rows == [(503, "DONE")]:
-                if db.execute("SELECT value FROM meta WHERE key='telegram_offset'").fetchone() != ("504",):
-                    raise RuntimeError("Polling cursor not persisted")
-                if db.execute("SELECT count(*) FROM tasks").fetchone() != (0,):
-                    raise RuntimeError("An unsolicited task was submitted")
-                print("Verified interactive login mode, hidden token, private owner, /status and no pre-binding replay")
+            # The poller commits the cursor before the dispatcher sends its reply.
+            # Acknowledgement and dispatch can complete in either order.
+            done = inbox_ready(db, restart=restart)
+            observed = not restart or restart_observed(fixture_request(port, "binding-restart"), reply)
+            if done and observed:
+                if restart:
+                    print("Verified first restart poll 504, one /queue reply, DONE 503+504 and cursor/poll 505")
+                else:
+                    print("Verified interactive login mode, hidden token, private owner, /status and no pre-binding replay")
                 return
             time.sleep(0.25)
-    raise RuntimeError("The first post-binding status command was not processed")
+    raise RuntimeError("Timed out waiting for /queue and offset 505" if restart else "Timed out waiting for /status")
+
+
+def main(args: list[str]) -> None:
+    port = require_isolated_gateway()
+    if not args:
+        interactive_install(port)
+        verify_result(port)
+    elif args == ["--arm-restart"]:
+        # Do not open the stopped service's SQLite WAL as root between processes.
+        fixture_request(port, "binding-restart", {})
+    elif args == ["--verify-restart"]:
+        verify_result(port, restart=True)
+    else:
+        raise SystemExit("Unknown scenario check")
 
 
 if __name__ == "__main__":
-    fixture_port = require_isolated_gateway()
-    if not sys.argv[1:]:
-        interactive_install(fixture_port)
-    elif sys.argv[1:] != ["--verify-restart"]:
-        raise SystemExit("Unknown scenario check")
-    verify_result()
+    main(sys.argv[1:])

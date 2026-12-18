@@ -34,10 +34,16 @@ class BatchStore:
         """Resume only uncommitted submissions. Never replay the contents of a task."""
         with self.db.transaction() as conn:
             # Older workers could overwrite the state after enqueue, or lose the link.
+            # A v3.2 general-group batch could carry Telegram's missing thread id
+            # while the committed task already used its workspace's topic zero.
             committed = conn.execute(
                 """
                 SELECT t.id, b.id FROM upload_batches b JOIN tasks t
-                   ON t.chat_id=b.chat_id AND t.workspace_key IS b.workspace_key AND t.topic_id IS b.topic_id
+                   ON t.chat_id=b.chat_id AND t.workspace_key IS b.workspace_key
+                  AND (t.topic_id IS b.topic_id OR (
+                      b.topic_id IS NULL AND t.topic_id=0 AND b.chat_id<0
+                      AND b.workspace_key='topic:' || b.chat_id || ':0'
+                  ))
                   AND (t.id=b.task_id OR (b.task_id IS NULL AND t.source_ref='batch:' || b.id))
                 WHERE b.state IN ('SUBMITTING', 'SUBMIT', 'ERROR') AND t.status<>'RECEIVING'
                 """
@@ -72,6 +78,14 @@ class BatchStore:
                 "UPDATE upload_batches SET state='SUBMIT' WHERE id=?",
                 [(b["id"],) for b in interrupted if b["id"] not in self._processing],
             ).rowcount
+            # Repair only unfinished work, including any late members moved above.
+            conn.execute(
+                """
+                UPDATE upload_batches SET topic_id=0
+                WHERE chat_id<0 AND topic_id IS NULL AND workspace_key='topic:' || chat_id || ':0'
+                  AND state IN ('OPEN', 'ERROR', 'SUBMIT', 'SUBMITTING')
+                """
+            )
             return recovered
 
     async def arecover_submitting(self) -> int:

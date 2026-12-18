@@ -6,6 +6,7 @@ Delegates all default templates and structural validation directly to
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -41,7 +42,6 @@ from ..config_defaults import (
 from ..config_files import backup_original, backup_replaced_config, remove_legacy_dotenv_binding
 from ..credentials import (
     Credentials,
-    atomic_json,
     normalized_endpoint,
     official_base_url,
     unique_json_object,
@@ -313,6 +313,7 @@ def build_env_file_content(
     *,
     paths: UpdaterPaths,
     env: Mapping[str, str] | None = None,
+    upload_retention_days: int = 7,
 ) -> str:
     """Build `/etc/codex-tg.env` contents with zero proxy variables."""
     prompt_text = str(claim.get("codex_pre_instructions") or "")
@@ -373,10 +374,10 @@ def build_env_file_content(
         "CODEX_TG_RELEASE_BASE_URL=" + _quote_env_value(claim["release_base_url"]),
         f"CODEX_TG_RELEASE_PUBLIC_KEY={paths.release_public_key}",
         f"CODEX_TG_CONFIG_PUBLIC_KEY={paths.config_public_key}",
-        f"CODEX_TG_DATABASE={paths.database_path}",
-        f"CODEX_TG_UPLOAD_DIR={paths.uploads_dir}",
-        f"CODEX_TG_LOG_DIR={paths.logs_dir}",
-        "CODEX_TG_UPLOAD_RETENTION_DAYS=7",
+        "CODEX_TG_DATABASE=" + _quote_env_value(paths.database_path),
+        "CODEX_TG_UPLOAD_DIR=" + _quote_env_value(paths.uploads_dir),
+        "CODEX_TG_LOG_DIR=" + _quote_env_value(paths.logs_dir),
+        f"CODEX_TG_UPLOAD_RETENTION_DAYS={upload_retention_days}",
         f"CODEX_TG_HEALTH_PORT={health_port}",
         "CODEX_TG_VERSION=" + _quote_env_value(claim["gateway_version"]),
     ]
@@ -395,28 +396,37 @@ def build_env_file_content(
     return "\n".join(lines) + "\n"
 
 
-def _sync_template_state(claim: Mapping[str, Any], state_root: Path) -> None:
-    state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _template_updates(claim: Mapping[str, Any], state_root: Path) -> dict[Path, bytes]:
+    """Plan both bases before replacing local files. Omitted templates keep their history."""
+    updates: dict[Path, bytes] = {}
     state_file = state_root / "state.json"
     state: dict[str, Any] = {}
-    if state_file.is_file():
-        try:
-            loaded = json.loads(state_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                state = loaded
-        except ValueError:
-            state = {}
-
     for engine, suffix in (("codex", "toml"), ("claude", "json")):
         text = claim.get(f"{engine}_config_template")
-        if isinstance(text, str) and engine not in state:
-            target = state_root / f"{engine}.{suffix}"
-            atomic_write_bytes(target, text.encode("utf-8"), mode=0o600)
-            state[engine] = {
-                "version": str(claim.get(f"{engine}_config_template_version", 0)),
-                "conflicts": [],
-            }
-    atomic_json(state_file, state)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if not updates and state_file.is_file():
+            state = json.loads(state_file.read_bytes(), object_pairs_hook=unique_json_object)
+            if not isinstance(state, dict):
+                raise ValueError("Invalid configuration template state")
+        previous = state.get(engine, {})
+        if not isinstance(previous, dict):
+            raise ValueError("Invalid configuration template state")
+        current = int(previous.get("version") or 0)
+        version = str(claim.get(f"{engine}_config_template_version", current))
+        if not re.fullmatch(r"[0-9]+", version) or int(version) < current:
+            raise ValueError("Invalid or older configuration template version")
+        # Keep the original template as the base. Local model overrides and
+        # stricter permissions are not changes published by the center.
+        raw = text.encode("utf-8")
+        updates[state_root / f"{engine}.{suffix}"] = raw
+        state[engine] = {
+            "version": version, "conflicts": [], "base_hash": hashlib.sha256(raw).hexdigest(),
+            "requires_full_access_confirmation": previous.get("requires_full_access_confirmation", False),
+        }
+    if updates:
+        updates[state_file] = json.dumps(state, ensure_ascii=False).encode("utf-8")
+    return updates
 
 
 def _render_configurations(
@@ -494,7 +504,11 @@ def initialize_configurations(
             and codex["base_url"] != claude["base_url"]):
         raise ValueError("Use a different key for each endpoint")
     codex_rendered, claude_rendered = _render_configurations(claim, paths, endpoints)
-    env_content = build_env_file_content(claim, paths=paths, env=env)
+    # Startup cleanup runs immediately. Only the retained host may shorten its
+    # window, and an unreadable value must not silently become seven days.
+    retention = max(1, int(previous.get("CODEX_TG_UPLOAD_RETENTION_DAYS", "7")))
+    env_content = build_env_file_content(claim, paths=paths, env=env, upload_retention_days=retention)
+    template_updates = _template_updates(claim, paths.config_state_dir) if write_state else {}
 
     # 2. Atomically write validated configuration files.
     backups = {}
@@ -527,7 +541,10 @@ def initialize_configurations(
 
     # 3. Synchronize template state, versioned 0600 credentials file, and pre-instructions DB state.
     if write_state:
-        _sync_template_state(claim, paths.config_state_dir)
+        if template_updates:
+            paths.config_state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for target, raw in template_updates.items():
+                atomic_write_bytes(target, raw, mode=0o600)
         # A retained installation must also be resumable before any key is bound.
         if not any(endpoints.values()):
             vault.ensure_exists()

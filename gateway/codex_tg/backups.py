@@ -18,7 +18,7 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .boundaries import topic_root
-from .credentials import atomic_json
+from .credentials import Credentials, atomic_json
 from .i18n import t
 from .pre_instructions import PromptStore
 from .storage import (
@@ -273,7 +273,7 @@ class Backups:
         try:
             self._restore(saved)
         except Exception:
-            self._restore(self.read(before.name))
+            self._restore(self.read(before.name), undo=True)
             raise
         return before
 
@@ -340,7 +340,7 @@ class Backups:
                         historic.append(dict(row))
             tables["dm_cwd_sessions"] = historic
 
-    def _restore(self, saved: dict[str, Any]) -> None:
+    def _restore(self, saved: dict[str, Any], *, undo: bool = False) -> None:
         paths = self._config_paths()
         saved_files = saved.get("files")
         if not isinstance(saved_files, dict):
@@ -358,13 +358,21 @@ class Backups:
             path = paths[name]
             if path.is_symlink() or path.parent.is_symlink():
                 raise ValueError(t("runtime.restore_link"))
-            if encoded is None:
-                if not path.is_symlink():
-                    path.unlink(missing_ok=True)
-                continue
-            raw = base64.b64decode(encoded, validate=True)
-            if len(raw) > MAX_CONFIG_FILE_BYTES:
+            raw = None if encoded is None else base64.b64decode(encoded, validate=True)
+            if raw is not None and len(raw) > MAX_CONFIG_FILE_BYTES:
                 raise ValueError(t("runtime.config_size"))
+            if self.managed_environment and name == "credentials" and not undo:
+                if saved.get("complete_preferences") is True:
+                    raw = Credentials.managed_restore_bytes(raw)
+                    if len(raw) > MAX_CONFIG_FILE_BYTES:
+                        raise ValueError(t("runtime.config_size"))
+                elif raw is None:
+                    # An old export may have kept credentials only in the admin
+                    # environment. It cannot tell us to remove a live binding.
+                    continue
+            if raw is None:
+                path.unlink(missing_ok=True)
+                continue
             _atomic_replace_binary(path, raw)
 
         prompt = PromptStore(self.data / "codex-pre-instructions.txt")
@@ -437,6 +445,13 @@ class Backups:
                         "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                         (key, str(row["value"])),
                     )
+
+            if saved.get("complete_preferences") is not True and "workspaces" in saved_tables:
+                # The first-start migration may already have run before these
+                # v3 workspaces returned. Respect live and saved preferences.
+                for prefix, value in (("locale:", "zh-CN"), ("timezone:", "Asia/Shanghai")):
+                    conn.execute("INSERT OR IGNORE INTO meta(key,value) SELECT ? || workspace_key, ? FROM workspaces",
+                                 (prefix, value))
 
             conn.execute(
                 """

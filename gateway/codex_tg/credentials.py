@@ -195,13 +195,31 @@ class Credentials:
             return
         if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             raise ValueError("Credentials must be a private regular file")
-        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
+        self.data = self._decode(path.read_bytes())
+
+    @staticmethod
+    def _decode(raw: bytes) -> dict[str, Any]:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object)
         if (not isinstance(data, dict) or not isinstance(data.get("active"), dict)
                 or not isinstance(data.get("versions"), dict)
                 or any(not isinstance(ref, str) for ref in data["active"].values())
                 or any(not isinstance(entry, dict) for entry in data["versions"].values())):
             raise ValueError("Invalid credentials file structure")
-        self.data = data
+        return data
+
+    @classmethod
+    def managed_restore_bytes(cls, raw: bytes | None) -> bytes:
+        """Restore a complete binding snapshot independently of the newer host environment."""
+        data = cls._decode(raw) if raw is not None else {"active": {}, "versions": {}}
+        # An empty slot here is a saved decision, not a first boot. Pin it before
+        # publishing the file so a restart cannot seed it from the live env.
+        # Keep every existing reference, including unusable legacy revisions.
+        missing = [engine for engine in ("codex", "claude") if not data["active"].get(engine)]
+        if not missing and raw is not None:
+            return raw
+        for engine in missing:
+            data = cls._with_revision(data, engine, {"engine": engine, "auth": "unconfigured"})
+        return json.dumps(data, ensure_ascii=False).encode("utf-8")
 
     def ensure_exists(self) -> None:
         """Publish an empty vault only on a fresh install, without replacing existing evidence."""
@@ -258,16 +276,20 @@ class Credentials:
             return
         self._publish_revision(engine, {"engine": engine, "auth": "unconfigured"})
 
-    def _publish_revision(self, engine: str, entry: dict[str, str]) -> str:
+    @staticmethod
+    def _with_revision(data: dict[str, Any], engine: str, entry: dict[str, str]) -> dict[str, Any]:
         revision = uuid.uuid4().hex
-        data = {
-            **self.data,
-            "versions": {**self.data["versions"], revision: entry},
-            "active": {**self.data["active"], engine: revision},
+        return {
+            **data,
+            "versions": {**data["versions"], revision: entry},
+            "active": {**data["active"], engine: revision},
         }
+
+    def _publish_revision(self, engine: str, entry: dict[str, str]) -> str:
+        data = self._with_revision(self.data, engine, entry)
         atomic_json(self.path, data)
         self.data = data
-        return revision
+        return self.current_ref(engine)
 
     def secrets(self) -> list[str]:
         return [

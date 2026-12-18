@@ -155,10 +155,18 @@ class DeploymentRequest(BaseModel):
 
     @model_validator(mode="after")
     def valid_credential_pairs(self) -> DeploymentRequest:
-        self.codex_auth_mode, self.base_url = resolve_endpoint("codex", self.codex_auth_mode, self.base_url, self.api_key)
-        self.claude_auth_mode, self.claude_base_url = resolve_endpoint(
+        # No selection in an older API request means leave the host binding alone.
+        # Only an explicit "unconfigured" may deactivate a stored credential.
+        codex, self.base_url = resolve_endpoint("codex", self.codex_auth_mode, self.base_url, self.api_key)
+        claude, self.claude_base_url = resolve_endpoint(
             "claude", self.claude_auth_mode, self.claude_base_url, self.claude_api_key,
         )
+        if self.codex_auth_mode is not None or codex != "unconfigured":
+            self.codex_auth_mode = codex
+        if self.claude_auth_mode is not None or claude != "unconfigured":
+            self.claude_auth_mode = claude
+        if self.api_key and self.api_key == self.claude_api_key and self.base_url != self.claude_base_url:
+            raise ValueError("provider.claude_credentials")
         return self
 
 
@@ -237,7 +245,8 @@ class DeploymentService:
             raise DeployServiceError(503, "deploy.release_invalid")
 
         pending = self.template_service.review_required
-        if ("codex" in pending and body.codex_auth_mode != "unconfigured") or ("claude" in pending and body.claude_api_key):
+        if (("codex" in pending and body.codex_auth_mode not in (None, "unconfigured"))
+                or ("claude" in pending and body.claude_auth_mode not in (None, "unconfigured"))):
             raise DeployServiceError(409, "config.invalidGeneric")
         snapshot = self.template_service.get_cached_snapshot()
         templates = json.loads(snapshot.manifest_bytes.decode("utf-8"))
@@ -247,8 +256,6 @@ class DeploymentService:
         now = int(time.time())
         payload: dict[str, Any] = {
             "execution_mode": "workspace",
-            "codex_auth_mode": body.codex_auth_mode,
-            "claude_auth_mode": body.claude_auth_mode,
             "base_url": body.base_url,
             "api_key": body.api_key,
             "model": body.model or "",
@@ -272,6 +279,11 @@ class DeploymentService:
             "claude_config_template": str(templates["claude"]["content"]),
             "claude_config_template_version": int(templates["claude"]["version"]),
         }
+
+        if body.codex_auth_mode is not None:
+            payload["codex_auth_mode"] = body.codex_auth_mode
+        if body.claude_auth_mode is not None:
+            payload["claude_auth_mode"] = body.claude_auth_mode
 
         script_hash = hashlib.sha256(self._render_installer_body(raw_token).encode()).hexdigest()
         if not self.db.create_deployment(

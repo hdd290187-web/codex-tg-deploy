@@ -7,6 +7,7 @@
   "source.full": "Acknowledge that agents can act on every file and credential accessible to codex-tg.",
   "source.locale": "Language for this command only.",
   "source.port": "Loopback health port (default 17654).",
+  "source.sandbox_notice": "AppArmor restricts user namespaces on this host. A healthy Gateway can still be unable to run sandboxed commands. Verify the workspace with the offline tool check before relying on it. Keep host protections enabled.",
   "source.preflight": "Preflight passed for {version}. Health port {port}. Installation needs root. The service runs as codex-tg in workspace mode. No credentials checked.",
   "source.requirements": "Use Ubuntu 22.04/24.04 or Debian 12/13 with systemd, x86_64/arm64 and Python 3.10+. Install ca-certificates git openssl python3 python3-venv passwd util-linux.",
   "source.existing": "An installation already exists. No credentials were changed. Use check, upgrade or rollback.",
@@ -121,5 +122,10 @@
   "bind.reuse": "This key has a different or unknown destination. Rotate it and use a dedicated key.",
   "bind.saved": "Saved a new {engine} credential revision. No model request was made. Start the Gateway and check /status.",
   "bind.stopped": "Use an interactive terminal as codex-tg on an installed Linux host. Stop codex-tg.service first.",
-  "bind.failed": "Could not update the credential ({reason}). Check the engine, destination, storage and service state."
+  "bind.failed": "Could not update the credential ({reason}). Check the engine, destination, storage and service state.",
+  "source.busy": "Wait for active tasks, transfers and maintenance to finish, then retry. Revoking full access is always allowed.",
+  "source.pending_work": "Keep workspace mode. Finish or cancel outstanding tasks, uploads and active goals, then check the inbox before granting full access.",
+  "source.queue_failed": "The service user could not verify the local queue. Check the database and its permissions before granting full access.",
+  "source.bot_conflict": "The Bot ID changed. Use a separate installation for a new Bot. A rotated token must belong to the same Bot.",
+  "source.choose_credentials": "Cannot safely infer which credentials to keep. Choose the provider explicitly or rebind it locally."
 }

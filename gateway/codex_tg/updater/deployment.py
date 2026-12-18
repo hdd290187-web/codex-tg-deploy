@@ -13,9 +13,9 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..credentials import official_base_url, validate_key, validate_url
-from . import host, recovery, update_request
-from .config_init import initialize_configurations
+from ..credentials import official_base_url, unique_json_object, validate_key, validate_url
+from . import host, io_ops, recovery, update_request
+from .config_init import initialize_configurations, validate_bot_identity
 from .crypto import load_ed25519_public_key, verify_sha256_and_size
 from .io_ops import _fsync_dir, atomic_copy, atomic_write_bytes, switch_symlink
 from .messages import CommandParser, text
@@ -204,8 +204,10 @@ def verify_legacy_config(snapshot: Path, home: Path) -> None:
 def prepare_config(args: argparse.Namespace, paths: UpdaterPaths, snapshot: Path, stage: Path,
                    version: str, *, legacy: bool, claude: bool) -> dict[str, str]:
     recovery.validate_snapshot(paths, snapshot)
-    previous = parse_env_file(paths.env_file) if paths.env_file.is_file() else {}
-    work = UpdaterPaths(root=stage, codex_home=stage / "home", env_file=args.env_file)
+    # Use the sealed environment paired with the copied inbox for both owner
+    # and credential choices. Only the candidate env is writable here.
+    work = UpdaterPaths(root=stage, codex_home=stage / "home", env_file=snapshot / "environment")
+    previous = parse_env_file(work.env_file) if work.env_file.is_file() else {}
     recovery.copy_state(snapshot / "data", work.data_dir)
     work.data_dir.mkdir(mode=0o700, exist_ok=True)
     if sys.platform == "linux" and os.geteuid() == 0:
@@ -225,7 +227,7 @@ def prepare_config(args: argparse.Namespace, paths: UpdaterPaths, snapshot: Path
             verify_legacy_config(snapshot, Path("/root/.codex"))
         stage_legacy_restrictions(paths=work, root_codex=snapshot / "legacy-config.toml")
     if args.claim is not None:
-        claim = json.loads(args.claim.read_bytes())
+        claim = json.loads(args.claim.read_bytes(), object_pairs_hook=unique_json_object)
         if int(claim["allowed_user_id"]) <= 0 or int(claim["allowed_user_id"]) != int(claim["allowed_chat_id"]):
             raise ValueError("INVALID_PRIVATE_OWNER")
         if previous and int(previous["ALLOWED_USER_ID"]) != int(claim["allowed_user_id"]):
@@ -233,13 +235,14 @@ def prepare_config(args: argparse.Namespace, paths: UpdaterPaths, snapshot: Path
         claimed = claim.get("codex_auth") or claim.get("codex_auth_mode")
         if args.auth:
             use_login = args.auth == "login"
-            if use_login and claimed == "unconfigured" and not claim.get("api_key") and not claim.get("base_url"):
+            # A fresh host can explicitly opt in to CLI login. Never reinterpret a
+            # disconnect on a retained installation as consent to reuse its login.
+            if (not previous and use_login and claimed == "unconfigured"
+                    and not claim.get("api_key") and not claim.get("base_url")):
                 claim["codex_auth_mode"] = claimed = "login"
             if (claimed and (claimed == "login") != use_login) or use_login == bool(claim.get("api_key")):
                 raise RuntimeError("AUTH_CLAIM_CONFLICT")
             claim["codex_auth"] = "login" if use_login else "api_key"
-        elif not claimed and not claim.get("api_key") and not claim.get("base_url") and not previous:
-            claim["codex_auth"] = "login"
         for prefix in ("", "claude_"):
             base, key = claim.get(prefix + "base_url"), claim.get(prefix + "api_key")
             if base and not key:
@@ -502,6 +505,19 @@ def retained_release(paths: UpdaterPaths, version: str, settings: Mapping[str, s
     return release
 
 
+def require_idle_for_grant(paths: UpdaterPaths) -> None:
+    # Never open a service-controlled SQLite database as the root maintenance user.
+    result = subprocess.run(
+        [sys.executable, "-IBS", str(Path(__file__).with_name("mode_guard.py")), str(paths.database_path)],
+        env={"PATH": host.SYSTEM_PATH, "LANG": "C.UTF-8"}, cwd=paths.data_dir,
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=15, **host.service_identity(),
+    )
+    if result.returncode == 1:
+        raise RuntimeError("PENDING_GATEWAY_WORK")
+    if result.returncode:
+        raise RuntimeError("QUEUE_CHECK_FAILED")
+
+
 def change_mode(paths: UpdaterPaths, args: argparse.Namespace) -> None:
     config = parse_env_file(paths.env_file)
     current = config.get("CODEX_TG_EXECUTION_MODE", "workspace")
@@ -510,20 +526,41 @@ def change_mode(paths: UpdaterPaths, args: argparse.Namespace) -> None:
     if not args.mode or args.mode == current:
         print(text("source.mode", mode=current, workspace=host.HOME / "workspaces"))
         return
-    original = paths.env_file.read_bytes()
     config["CODEX_TG_EXECUTION_MODE"] = args.mode
-    write_env(paths.env_file, config)
-    try:
-        systemctl("restart", host.SERVICE)
-        check(paths)
-    except BaseException:
-        if args.mode == "full":
-            atomic_write_bytes(paths.env_file, original)
+    if args.mode != "full":
+        # Revocation must still work with an active task or an unreadable queue.
+        try:
+            write_env(paths.env_file, config)
             systemctl("restart", host.SERVICE)
-        else:
-            # A failed revocation must not reactivate the higher privilege mode.
+            check(paths)
+        except BaseException:
             systemctl("stop", host.SERVICE)
-        raise
+            raise
+        return
+    with io_ops.shared_state_lock(paths.data_dir / "activity.lock"):
+        original = paths.env_file.read_bytes()
+        active = systemctl("is-active", "--quiet", host.SERVICE, check=False)
+        if active:
+            systemctl("stop", host.SERVICE)
+        try:
+            # Read only after stop. A final inbox write can arrive during shutdown.
+            require_idle_for_grant(paths)
+        except BaseException:
+            if active:
+                systemctl("start", host.SERVICE)
+            raise
+        try:
+            write_env(paths.env_file, config)
+            systemctl("restart", host.SERVICE)
+            check(paths)
+        except BaseException:
+            try:
+                atomic_write_bytes(paths.env_file, original)
+                systemctl("restart", host.SERVICE)
+            except BaseException:
+                systemctl("stop", host.SERVICE)
+                raise
+            raise
 
 
 def rollback_target(args: argparse.Namespace, paths: UpdaterPaths, receipt: Mapping[str, object],
@@ -596,14 +633,15 @@ def perform(args: argparse.Namespace, paths: UpdaterPaths) -> None:
         return
     if args.action == "uninstall":
         if not removed:
-            sync_request_socket(paths, enabled=False)
-            if paths.service_unit.is_file():
-                systemctl("disable", "--now", host.SERVICE)
-            for path in (*managed_commands(paths), *request_files(paths)):
-                path.unlink(missing_ok=True)
-            systemctl("daemon-reload")
-            receipt["uninstalled"] = True
-            atomic_write_bytes(marker, json.dumps(receipt).encode())
+            with io_ops.shared_state_lock(paths.data_dir / "activity.lock"):
+                sync_request_socket(paths, enabled=False)
+                if paths.service_unit.is_file():
+                    systemctl("disable", "--now", host.SERVICE)
+                for path in (*managed_commands(paths), *request_files(paths)):
+                    path.unlink(missing_ok=True)
+                systemctl("daemon-reload")
+                receipt["uninstalled"] = True
+                atomic_write_bytes(marker, json.dumps(receipt).encode())
         print(text("source.uninstall"))
         return
     legacy = not marker.is_file() and paths.current.exists()
@@ -630,6 +668,10 @@ def perform(args: argparse.Namespace, paths: UpdaterPaths) -> None:
             raise RuntimeError("DOWNGRADE_REFUSED")
         if args.action == "install" and paths.current.exists():
             raise RuntimeError("INSTALL_CONFLICT")
+        if args.claim is not None:
+            # Refuse an identity change under the maintenance lock, before installing code or stopping the Gateway.
+            claim = json.loads(args.claim.read_bytes(), object_pairs_hook=unique_json_object)
+            validate_bot_identity(claim, old_settings, paths)
         if old and (old[0] >= 3 or args.action == "upgrade" or (paths.current / ".venv").exists()):
             host.require_codex_upgrade(paths.current, host.installed_codex_version(args.stage))
         if args.public_key and paths.release_public_key.exists() and (
@@ -647,9 +689,7 @@ def perform(args: argparse.Namespace, paths: UpdaterPaths) -> None:
         raise RuntimeError("INSTALL_CONFLICT")
     if active:
         if paths.data_dir.is_dir():
-            from .io_ops import shared_state_lock
-
-            with shared_state_lock(paths.data_dir / "activity.lock"):
+            with io_ops.shared_state_lock(paths.data_dir / "activity.lock"):
                 systemctl("stop", host.SERVICE)
         else:
             systemctl("stop", host.SERVICE)
@@ -737,5 +777,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         reason = str(exc) if isinstance(exc, RuntimeError) and str(exc).replace("_", "").isupper() else type(exc).__name__
         if isinstance(exc, subprocess.CalledProcessError):
             reason = f"{Path(exc.cmd[0]).name} ({exc.returncode})"
+        guidance = {
+            "GATEWAY_BUSY": "source.busy",
+            "PENDING_GATEWAY_WORK": "source.pending_work",
+            "QUEUE_CHECK_FAILED": "source.queue_failed",
+            "BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION": "source.bot_conflict",
+            "CREDENTIAL_CHOICE_REQUIRED": "source.choose_credentials",
+        }.get(reason)
+        if guidance:
+            print(text(guidance), file=sys.stderr)
         print(text("source.failure", reason=reason), file=sys.stderr)
         return 1

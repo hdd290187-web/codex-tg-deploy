@@ -137,8 +137,8 @@
   "provider.custom": "自定义端点",
   "provider.link": "服务地址（Base URL）",
   "provider.secret": "API Key",
-  "provider.noKey": "留空，稍后在目标主机配置",
-  "provider.charges": "API 调用可能产生费用。CLI 登录与 API 凭据相互独立。若跳过密钥，请在首次任务前到目标主机配置凭据。",
+  "provider.noKey": "留空以保留主机上的现有凭据",
+  "provider.charges": "API 调用可能产生费用。CLI 登录和 API 凭据相互独立。密钥留空会保留主机上的现有绑定。新装请在首次任务前配置。",
   "provider.customRisk": "请只使用可信端点。获取模型列表或运行任务时，密钥将发送到此地址。",
   "provider.cleared": "服务地址已更改。原密钥已清空，请为新地址填写密钥。",
   "provider.keyRequired": "请填写此端点的 {engine} API Key，或切回默认服务。",
@@ -394,7 +394,7 @@
   "common.review": "使用受影响的引擎前请先复核对应模板。其他引擎仍可配置。",
   "config.review": "{engines} 模板需要复核。请载入安全默认值或修正原有内容，校验通过后重新发布。",
   "home.manageTitle": "安装与维护",
-  "home.usingApi": "尚未填写 API Key。运行任务前，请在主机上配置凭据。",
+  "home.usingApi": "未为 {engines} 提供新凭据。重装时将保留现有绑定，新装请在使用前配置。",
   "home.historyLink": "部署记录",
   "component.versions": "Codex {codex} / Claude {claude}",
   "config.reviewLabel": "待复核",
@@ -418,5 +418,10 @@
   "config.redacted": "此版本可能含凭据或无效内容，已隐藏。请载入安全默认模板后继续。",
   "common.confirmExpired": "确认已超时，请重新核对目标后发起操作。",
   "home.templateChanged": "模板已更新。请复核新的默认设置后，再生成安装命令。",
-  "home.noComponents": "暂无已签名的组件清单，请先检查更新再安装。"
+  "home.noComponents": "暂无已签名的组件清单，请先检查更新再安装。",
+  "provider.disable": "在主机上停用此引擎",
+  "home.disable": "执行安装命令将停用主机上 {engines} 的凭据。",
+  "deploy.disableTitle": "在目标主机上停用 {engines}？",
+  "deploy.disableBody": "执行安装命令将停用所选引擎的现有绑定。有未完成的相关任务时，安装将中止。历史凭据版本仍保存在主机上。如需保留绑定，请选择官方服务并将密钥留空。",
+  "deploy.disableConfirm": "生成停用凭据的安装命令"
 }

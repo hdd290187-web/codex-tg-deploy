@@ -10,7 +10,7 @@ from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -18,6 +18,8 @@ import tomlkit
 from openai_codex import AsyncCodex, AsyncThread, InvalidRequestError, Sandbox
 from openai_codex.generated.v2_all import CommandExecResponse, ConfigReadResponse
 
+from codex_tg._bootstrap import seed_initial_credentials
+from codex_tg.config import Config
 from codex_tg.config_audit import audit_claude, audit_codex
 from codex_tg.config_defaults import CODEX_BASELINE_VERSION, render_codex_config
 from codex_tg.config_files import claude_snapshot
@@ -39,6 +41,7 @@ from codex_tg.engine.codex import CodexEngine, CodexEngineConfig
 from codex_tg.engine.protocol import SessionHandle, TurnRequest, TurnStatus
 from codex_tg.i18n import locale_scope
 from codex_tg.models import ModelCatalog, ModelDiscoveryError
+from codex_tg.storage import UnifiedStorage
 from codex_tg.updater.config_init import initialize_configurations
 from codex_tg.updater.migrate_helper import migrate_configurations, parse_env_file
 from codex_tg.updater.models import UpdaterPaths
@@ -67,6 +70,28 @@ def _claim(**extra: Any) -> dict[str, Any]:
         "telegram_bot_token": "synthetic-bot", "allowed_user_id": 101, "allowed_chat_id": 101,
         "release_base_url": "https://center.invalid/releases", "gateway_version": "3.2.0", **extra,
     }
+
+
+@pytest.mark.parametrize("old_token", ["123456789:synthetic", "unknown:synthetic", None])
+@pytest.mark.parametrize("write_state", [True, False])
+def test_initializer_guards_retained_inbox_even_with_a_separate_output(
+    tmp_path: Path, old_token: str | None, write_state: bool,
+) -> None:
+    paths = _paths(tmp_path)
+    claim = _claim(telegram_bot_token=old_token or "123456789:synthetic", telegram_offset=5000, codex_auth_mode="login")
+    initialize_configurations(claim, paths=paths, env={})
+    if old_token is None:
+        paths.env_file.unlink()
+    target = tmp_path / "next.env"
+    before = {p: p.read_bytes() for p in (paths.credentials_path, paths.database_path, paths.codex_home / "config.toml")}
+    with pytest.raises(RuntimeError, match="BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION"):
+        initialize_configurations(
+            {**claim, "telegram_bot_token": "987654321:other", "telegram_offset": 20},
+            paths=paths, env={}, target_env=target, write_state=write_state,
+        )
+    assert not target.exists() and all(p.read_bytes() == raw for p, raw in before.items())
+    with UnifiedStorage(paths.database_path) as store:
+        assert store.inbox.get_offset() == 5000
 
 
 @pytest.mark.parametrize("mode", ["", "full ", "FULL", "1", "danger-full-access", "workspace", "full"])
@@ -311,7 +336,125 @@ def test_endpoint_revisions_are_atomic_and_engine_bound(tmp_path: Path, monkeypa
     monkeypatch.setattr(os, "replace", fail_replace)
     with pytest.raises(OSError, match="disk failure"):
         vault.save("codex", "", "different-key")
+    with pytest.raises(OSError, match="disk failure"):
+        vault.deactivate("codex")
     assert vault.current_ref("codex") == login and vault.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("login", [True, False])
+@pytest.mark.parametrize("clear", ["codex", "claude", "both"])
+def test_explicit_unconfigured_blocks_old_seeds_but_omitted_engine_keeps_its_revision(
+    tmp_path: Path, login: bool, clear: str,
+) -> None:
+    paths = _paths(tmp_path)
+    previous = _claim(claude_auth="bearer", claude_base_url="https://claude.invalid", claude_api_key="fixture-bearer")
+    if login:
+        previous.update(codex_auth_mode="login")
+    else:
+        previous.update(codex_auth_mode="custom", base_url="https://codex.invalid/v1", api_key="fixture-codex")
+    initialize_configurations(previous, paths=paths, env={})
+    original = Credentials(paths.credentials_path)
+    stale = parse_env_file(paths.env_file)
+    engines = ("codex", "claude")
+    with UnifiedStorage(paths.database_path) as store:
+        store.db.set_meta_batch({f"endpoint_state:{engine}": "READY" for engine in engines})
+    # The frontend submits empty pairs plus a mode. Older claims can omit the mode and the pair.
+    selection = _claim()
+    for engine in engines:
+        if clear in (engine, "both"):
+            prefix = "" if engine == "codex" else "claude_"
+            selection.update({engine + "_auth_mode": "unconfigured", prefix + "api_key": "", prefix + "base_url": ""})
+    initialize_configurations(selection, paths=paths, env={})
+    saved = paths.credentials_path.read_bytes()
+    vault = Credentials(paths.credentials_path)
+    current = parse_env_file(paths.env_file)
+    if clear != "claude":
+        assert current["CODEX_TG_AUTH"] == "api_key" and not current.get("CODEX_TG_API_KEY") and not current.get("CODEX_TG_BASE_URL")
+        doc = tomlkit.loads((paths.codex_home / "config.toml").read_text("utf-8"))
+        assert doc["model_provider"] == "codex_tg" and "codex.invalid" not in tomlkit.dumps(doc)
+    if clear != "codex":
+        assert not any(current.get(k) for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"))
+    # Even a stale process environment on restart must not undo the user's choice.
+    for values in (current, stale):
+        with patch.dict(os.environ, {**values, "CODEX_TG_WORKSPACE_ROOT": str(tmp_path)}, clear=True):
+            seed_initial_credentials(Config.from_env(), vault)
+    with UnifiedStorage(paths.database_path) as store:
+        for engine in engines:
+            old_ref = original.current_ref(engine)
+            assert vault.get(engine, old_ref) == original.get(engine)
+            if clear in (engine, "both"):
+                assert not vault.get(engine) and not vault.get(engine, vault.current_ref(engine))
+                assert store.db.get_meta(f"endpoint_state:{engine}") == "UNCONFIGURED"
+            else:
+                assert vault.current_ref(engine) == old_ref and vault.get(engine) == original.get(engine)
+                assert store.db.get_meta(f"endpoint_state:{engine}") == "READY"
+    initialize_configurations(selection, paths=paths, env={})
+    initialize_configurations(_claim(), paths=paths, env={})
+    assert paths.credentials_path.read_bytes() == saved
+    initialize_configurations(previous, paths=paths, env={})
+    rebound = Credentials(paths.credentials_path)
+    assert all(rebound.get(engine) == original.get(engine) for engine in engines)
+    assert all(rebound.get(engine, original.current_ref(engine)) == original.get(engine) for engine in engines)
+    for engine in engines:
+        if clear in (engine, "both"):
+            # A task admitted during the disconnected interval cannot inherit the next binding.
+            assert vault.current_ref(engine) and not rebound.get(engine, vault.current_ref(engine))
+
+
+def test_legacy_environment_only_credentials_require_a_choice_and_stay_recoverable(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    raw = (b"TELEGRAM_BOT_TOKEN=123456789:synthetic\nALLOWED_USER_ID=101\nALLOWED_CHAT_ID=101\n"
+           b"CODEX_TG_AUTH=login\nANTHROPIC_AUTH_TOKEN=legacy-bearer\nANTHROPIC_BASE_URL=https://relay.invalid\n")
+    paths.env_file.write_bytes(raw)
+    claim = _claim(telegram_bot_token="123456789:rotated")
+    for write_state in (True, False):
+        with pytest.raises(RuntimeError, match="CREDENTIAL_CHOICE_REQUIRED"):
+            initialize_configurations(claim, paths=paths, env={}, write_state=write_state)
+    assert paths.env_file.read_bytes() == raw and not paths.credentials_path.exists()
+    stale = parse_env_file(paths.env_file)
+    claim.update(codex_auth_mode="unconfigured", claude_auth_mode="unconfigured")
+    initialize_configurations(claim, paths=paths, env={})
+    assert next((paths.root / "backups").glob("gateway.env.before-workspace-*")).read_bytes() == raw
+    current = parse_env_file(paths.env_file)
+    assert current["ANTHROPIC_AUTH_TOKEN"] == current["ANTHROPIC_API_KEY"] == ""
+    vault = Credentials(paths.credentials_path)
+    with patch.dict(os.environ, {**stale, "CODEX_TG_WORKSPACE_ROOT": str(tmp_path)}, clear=True):
+        seed_initial_credentials(Config.from_env(), vault)
+    assert not vault.secrets() and not vault.get("codex") and not vault.get("claude")
+
+
+def test_unconfigured_does_not_restore_historical_only_keys_from_a_stale_process(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    initialize_configurations(_claim(claude_api_key="fixture-previous"), paths=paths, env={})
+    stale = parse_env_file(paths.env_file)
+    history = json.loads(paths.credentials_path.read_bytes())
+    previous = history["active"].pop("claude")
+    paths.credentials_path.write_text(json.dumps(history), encoding="utf-8")
+    paths.env_file.write_text("TELEGRAM_BOT_TOKEN=synthetic-bot\nALLOWED_USER_ID=101\n", encoding="utf-8")
+    initialize_configurations(_claim(claude_auth_mode="unconfigured"), paths=paths, env={})
+    vault = Credentials(paths.credentials_path)
+    with patch.dict(os.environ, {**stale, "CODEX_TG_WORKSPACE_ROOT": str(tmp_path)}, clear=True):
+        seed_initial_credentials(Config.from_env(), vault)
+    assert not vault.get("claude") and vault.get("claude", previous)["api_key"] == "fixture-previous"
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "RUNNING", "STOPPING", "skip-state"])
+def test_unbinding_fails_before_writes_when_retained_work_or_skip_state_would_keep_auth(
+    tmp_path: Path, status: str,
+) -> None:
+    paths = _paths(tmp_path)
+    initialize_configurations(_claim(codex_auth_mode="login", telegram_offset=5000), paths=paths, env={})
+    ref = Credentials(paths.credentials_path).current_ref("codex")
+    if status != "skip-state":
+        with UnifiedStorage(paths.database_path) as store:
+            store.sessions.ensure_chat(101, 101)
+            store.tasks.enqueue(101, 101, "thread", "pending", [], engine="codex", status=status, endpoint_ref=ref)
+    before = {p: p.read_bytes() for p in (paths.env_file, paths.credentials_path, paths.database_path,
+                                          paths.codex_home / "config.toml", paths.claude_settings_path)}
+    with pytest.raises(RuntimeError, match="UNCONFIGURE_REQUIRES_STATE" if status == "skip-state" else "GATEWAY_BUSY"):
+        initialize_configurations(_claim(codex_auth_mode="unconfigured", telegram_offset=6000), paths=paths,
+                                  env={}, write_state=status != "skip-state")
+    assert all(p.read_bytes() == raw for p, raw in before.items())
 
 
 def test_invalid_override_never_inherits_another_endpoints_key(tmp_path: Path) -> None:

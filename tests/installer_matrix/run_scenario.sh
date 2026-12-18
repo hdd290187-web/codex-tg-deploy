@@ -1818,6 +1818,18 @@ PY
     verify_hashes /tmp/g-before.json
     python3 -I "$entry" check
     if python3 -I "$entry" mode full; then fail 'G granted full access without confirmation'; fi
+    local activity=/opt/codex-tg/data/activity.lock
+    [ -f "$activity" ] || fail 'Missing activity lock'
+    if flock --shared "$activity" python3 -I "$entry" mode full --accept-full-access >/tmp/g-grant.log 2>&1; then
+        fail 'G granted access during an active turn'
+    fi
+    grep -q 'GATEWAY_BUSY' /tmp/g-grant.log || fail 'Unexpected reason for rejecting the grant'
+    if flock --shared "$activity" python3 -I "$entry" uninstall >/tmp/g-uninstall.log 2>&1; then
+        fail 'G removed the service during an active turn'
+    fi
+    grep -q 'GATEWAY_BUSY' /tmp/g-uninstall.log || fail 'Unexpected reason for rejecting uninstall'
+    verify_hashes /tmp/g-before.json
+    assert_health "$CANDIDATE" codex
     python3 -I "$entry" mode full --accept-full-access
     grep -q 'CODEX_TG_EXECUTION_MODE="full"' /etc/codex-tg.env || fail 'G local opt-in did not persist'
     python3 -I "$entry" mode workspace

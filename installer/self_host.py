@@ -374,6 +374,8 @@ def run(args: argparse.Namespace) -> None:
     pending = host.ROOT / "pending.json"
     if args.action != "rollback" and pending.exists():
         raise RuntimeError("PENDING_RECOVERY")
+    if args.action in {"preflight", "install", "check"} and host.restricted_user_namespaces():
+        print(text("source.sandbox_notice"), file=sys.stderr)
     if args.action == "preflight":
         host.check_layout(fresh=fresh and not host.retryable_install())
         if fresh:

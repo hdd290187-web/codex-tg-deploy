@@ -8,8 +8,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +38,7 @@ from ..config_defaults import (
     validate_claude_settings,
     validate_codex_config,
 )
-from ..config_files import backup_replaced_config, remove_legacy_dotenv_binding
+from ..config_files import backup_original, backup_replaced_config, remove_legacy_dotenv_binding
 from ..credentials import (
     Credentials,
     atomic_json,
@@ -49,12 +52,36 @@ from ..storage import UnifiedStorage
 from .io_ops import atomic_write_bytes, sanitize_detail
 from .messages import CommandParser, language
 from .migrate_helper import (
+    parse_env_file,
     parse_legacy_config,
     read_config_text,
     upgrade_claude_settings_text,
     upgrade_codex_config_text,
 )
 from .models import UpdaterPaths
+
+
+def validate_bot_identity(claim: Mapping[str, Any], previous: Mapping[str, str], paths: UpdaterPaths) -> None:
+    """A different bot needs a separate installation or a controlled offline migration.
+
+    The cursor, inbound update IDs, tasks and replies all belong to the original bot.
+    Never reset just the cursor or let another bot deliver retained work.
+    """
+    old = previous.get("TELEGRAM_BOT_TOKEN")
+    new = claim.get("telegram_bot_token")
+    if old is None and "ALLOWED_USER_ID" not in previous and not paths.database_path.exists() and not paths.current.exists():
+        return
+    if old and old == new:
+        return
+
+    def bot_id(token: object) -> int | None:
+        if isinstance(token, str) and (match := re.fullmatch(r"([0-9]{1,16}):[A-Za-z0-9_-]+", token)):
+            return int(match[1]) or None
+        return None
+
+    # Token rotation is safe only when both numeric IDs are known and equal.
+    if not (installed := bot_id(old)) or installed != bot_id(new):
+        raise RuntimeError("BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION")
 
 
 def _quote_env_value(value: object) -> str:
@@ -101,6 +128,25 @@ def _claim_endpoint(claim: Mapping[str, Any], engine: str, *, preview: bool = Fa
         # Template previews may describe an endpoint before a key is entered.
         return {"auth": auth, "base_url": validate_url(base)}
     return normalized_endpoint(engine, base, key, auth)
+
+
+def _unconfigured(claim: Mapping[str, Any], engine: str) -> bool:
+    # An older protocol can omit an endpoint entirely, leaving its binding intact.
+    return str(claim.get(engine + "_auth_mode") or "").strip() == "unconfigured"
+
+
+def _check_pending_tasks(database: Path, engines: set[str]) -> None:
+    """Queued work can activate an old revision even after the default has been removed."""
+    if not engines or not database.exists():
+        return
+    # Do not migrate or rewrite a retained database while deciding whether to refuse.
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        for engine in engines:
+            if conn.execute(
+                "SELECT 1 FROM tasks WHERE status IN ('RECEIVING', 'QUEUED', 'RUNNING', 'STOPPING') "
+                "AND (engine=? OR engine IS NULL OR engine='') LIMIT 1", (engine,),
+            ).fetchone():
+                raise RuntimeError("GATEWAY_BUSY")
 
 
 def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
@@ -334,6 +380,9 @@ def build_env_file_content(
         f"CODEX_TG_HEALTH_PORT={health_port}",
         "CODEX_TG_VERSION=" + _quote_env_value(claim["gateway_version"]),
     ]
+    if _unconfigured(claim, "claude"):
+        # Mask both Claude authentication variables, including an inherited bearer token.
+        lines.append('ANTHROPIC_AUTH_TOKEN=""')
 
     # Allow isolated test suites (e.g. Docker matrix) to pass explicit test endpoints cleanly
     # while leaving production /etc/codex-tg.env completely clean.
@@ -376,7 +425,8 @@ def _render_configurations(
     """Validate both previous policies, including when a claim does not configure an engine."""
     codex_text = read_config_text(paths.codex_home / "config.toml")
     claude_text = read_config_text(paths.claude_settings_path)
-    if codex_text is None or endpoints["codex"] or str(claim.get("codex_config_template") or "").strip():
+    if (codex_text is None or endpoints["codex"] or _unconfigured(claim, "codex")
+            or str(claim.get("codex_config_template") or "").strip()):
         codex = render_and_merge_codex_config(claim)
         if codex_read_only(parse_legacy_config("codex", codex_text)):
             doc = tomlkit.loads(codex)
@@ -406,6 +456,8 @@ def initialize_configurations(
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically write all Gateway/Codex/Claude configs and initial DB state."""
+    previous = parse_env_file(paths.env_file) if paths.env_file.is_file() else {}
+    validate_bot_identity(claim, previous, paths)
     paths.codex_home.mkdir(parents=True, exist_ok=True)
     paths.data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -417,15 +469,30 @@ def initialize_configurations(
 
     # 1. Validate both templates BEFORE touching any target file on disk.
     endpoints = {engine: _claim_endpoint(claim, engine) for engine in ("codex", "claude")}
-    vault = Credentials(paths.credentials_path) if write_state else None
-    if vault is not None:
-        for endpoint in endpoints.values():
-            if endpoint is not None:
-                vault.check_binding(endpoint)
-        codex, claude = endpoints["codex"], endpoints["claude"]
-        if (codex and claude and codex["api_key"] == claude["api_key"]
-                and codex["base_url"] != claude["base_url"]):
-            raise ValueError("Use a different key for each endpoint")
+    unconfigure = {engine for engine in endpoints if _unconfigured(claim, engine)}
+    # Even --skip-state must check what the Gateway would load after the env is replaced.
+    vault = Credentials(paths.credentials_path)
+    old_seeds = {
+        "codex": previous.get("CODEX_TG_AUTH") == "login" or bool(previous.get("CODEX_TG_API_KEY")),
+        "claude": bool(previous.get("ANTHROPIC_API_KEY") or previous.get("ANTHROPIC_AUTH_TOKEN")),
+    }
+    deactivate = {engine for engine in unconfigure if old_seeds[engine] or vault.has_history(engine)}
+    if deactivate and not write_state:
+        raise RuntimeError("UNCONFIGURE_REQUIRES_STATE")
+    _check_pending_tasks(paths.database_path, deactivate)
+    for engine, endpoint in endpoints.items():
+        if endpoint is not None:
+            vault.check_binding(endpoint)
+        elif engine not in unconfigure:
+            # Preserve the vault decision, never copy a secret from the old env.
+            if old_seeds[engine] and not vault.current_ref(engine):
+                raise RuntimeError("CREDENTIAL_CHOICE_REQUIRED")
+            if engine == "codex" and vault.get(engine).get("auth") == "login":
+                claim = {**claim, "codex_auth": "login"}
+    codex, claude = endpoints["codex"], endpoints["claude"]
+    if (codex and claude and codex["api_key"] == claude["api_key"]
+            and codex["base_url"] != claude["base_url"]):
+        raise ValueError("Use a different key for each endpoint")
     codex_rendered, claude_rendered = _render_configurations(claim, paths, endpoints)
     env_content = build_env_file_content(claim, paths=paths, env=env)
 
@@ -438,6 +505,10 @@ def initialize_configurations(
         if backup := backup_replaced_config(engine, path, rendered, paths.root / "backups"):
             backups[engine] = str(backup)
     env_dest = target_env if target_env is not None else paths.env_file
+    # Staged installs have a sealed snapshot. Keep env-only legacy secrets recoverable
+    # for the standalone in-place initializer too, without importing them into the vault.
+    if env_dest == paths.env_file and any(old_seeds[engine] for engine in unconfigure):
+        backup_original(paths.root / "backups", env_dest.name, env_dest.read_bytes())
     atomic_write_bytes(env_dest, env_content.encode("utf-8"), mode=0o600)
 
     written: dict[str, Any] = {
@@ -455,14 +526,20 @@ def initialize_configurations(
     written["dotenv_written"] = remove_legacy_dotenv_binding(paths.codex_home, paths.root / "backups")
 
     # 3. Synchronize template state, versioned 0600 credentials file, and pre-instructions DB state.
-    if vault is not None:
+    if write_state:
         _sync_template_state(claim, paths.config_state_dir)
         # A retained installation must also be resumable before any key is bound.
         if not any(endpoints.values()):
             vault.ensure_exists()
+        states = {}
         for engine, endpoint in endpoints.items():
-            if endpoint is not None and endpoint != vault.get(engine):
+            if engine in unconfigure:
+                if engine in deactivate:
+                    vault.deactivate(engine)
+                states[f"endpoint_state:{engine}"] = "UNCONFIGURED"
+            elif endpoint is not None and endpoint != vault.get(engine):
                 vault.save(engine, endpoint["base_url"], endpoint["api_key"], endpoint["auth"])
+                states[f"endpoint_state:{engine}"] = "UNTESTED"
 
         prompt_store = PromptStore(paths.pre_instructions_path)
         prompt = str(claim.get("codex_pre_instructions") or "")
@@ -476,11 +553,13 @@ def initialize_configurations(
                     sha256=revision,
                 )
             written["prompt_updated"] = True
-        if offset:
-            # Existing installs may have advanced since a claim was issued.
-            # The shared inbox transaction never moves a cursor backwards.
+        if states or offset:
             with UnifiedStorage(paths.database_path) as storage:
-                storage.inbox.enqueue_batch([], offset)
+                storage.db.set_meta_batch(states)
+                if offset:
+                    # Existing installs may have advanced since a claim was issued.
+                    # The shared inbox transaction never moves a cursor backwards.
+                    storage.inbox.enqueue_batch([], offset)
 
     return written
 

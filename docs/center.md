@@ -20,7 +20,7 @@ sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-u
 curl -fsS http://127.0.0.1:8787/codex-deploy/health
 ```
 
-Replace `center.example.org` before running. Keep the `/codex-deploy` path. Preflight checks the platform, tools, service identities, paths, source manifest and local port without creating files or contacting providers. DNS, certificates, upstream availability, package compatibility and available disk space need separate checks. An existing unmanaged installation, unexpected unit override or occupied port blocks setup. For a previous installation see [migration](#migrate-a-v3-center). The script leaves Nginx configuration to the operator.
+Replace `center.example.org` before running. Keep the `/codex-deploy` path. Preflight checks the platform, tools, service identities, paths, source manifest and local port without changing the installation or contacting providers. With `--from-backup`, it also checks the export on a private temporary copy, then removes the copy. DNS, certificates, upstream availability, package compatibility and available disk space need separate checks. An existing unmanaged installation, unexpected unit override or occupied port blocks setup. For a previous installation see [migration](#migrate-a-v3-center). The script leaves Nginx configuration to the operator.
 
 At the hidden prompt enter and repeat a unique 12–256 character password. An isolated provisioner can set `CODEX_DEPLOY_BOOTSTRAP_PASSWORD` for this one invocation. Do not put the password in shell history or on the command line. `install` creates an Argon2id hash, random master key and token pepper, and separate Ed25519 pairs. It starts one loopback-only Web process. Expect `status=ok` and `database=true`. Release fields are initially empty. Repeating `install` on a healthy managed installation preserves data, configuration and keys. If dependency setup fails, fix the problem and retry. The next attempt builds a new venv at its permanent path.
 
@@ -99,11 +99,15 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$BASE/releases/release-private.pem"  
 
 Compare both public responses with the already verified local files. Check HTTPS without `-k`. Open `$BASE/`, sign in, select a language, review the signed versions and templates, and bind a dedicated Bot before issuing a one-time installer. Verifying a Bot and taking over an existing webhook are separate decisions. Review the script and its displayed digest on the target. Treat the command and URL as temporary credentials. Use the visible expiry and never paste them into an issue. A deployed Gateway continues running if the center goes offline.
 
+**Reinstalling a Gateway.** Back up the target first and use the same Bot and private owner. You can rotate its token if the numeric Bot ID stays the same. A different Bot needs its own installation and inbox. When the installer rejects a change with `BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION`, do not reset the cursor or edit the database.
+
+With the official provider selected, leaving its key blank preserves the current host binding, including a custom endpoint or a CLI login. On a new host that engine stays unconfigured. Select **Codex CLI sign-in** or provide a complete key and endpoint to change the binding. **Disable this engine on the host** requires confirmation before issuing the installer. It deactivates the binding, retains historical revisions and stops the installation if matching tasks remain. Older API clients can omit an engine’s `*_auth_mode`, endpoint and key to keep its binding. Explicit `unconfigured` disables it. Review the signed templates and model choices separately, since a reinstall can apply new settings.
+
 [View the Deployment Center dashboard](assets/center-en.png) for an example of the Bot setup and signed component versions. The screenshot uses synthetic data on a local HTTP connection. If you see the HTTP warning on a remote server, check your HTTPS configuration before entering credentials.
 
 ## 4. Upgrade and recover
 
-Close public access for the entire maintenance window. Drain installs and component jobs. Back up keys, environment, signed artifacts and data before changing anything. Run from the new reviewed checkout. A new source digest creates a new version directory. The helper stops active triggers, refuses a busy signer, stops the Web service, saves the offline database and WAL under `backups/`, replaces `current`, installs the matching units, then waits for local health. On startup failure it restores the prior code and database. Previously active triggers resume after a successful switch or recovery.
+Close public access for the entire maintenance window. Drain installs and component jobs. Back up keys, environment, signed artifacts and data before changing anything. Run from the new reviewed checkout. A new source digest creates a new version directory. The helper stops active triggers, refuses a busy signer, stops the Web service, saves the offline database and WAL under `backups/`, replaces `current`, installs the matching units, then waits for local health. On startup failure it attempts to restore the prior code and database. Previously active triggers resume after a successful switch or recovery.
 
 ```bash
 sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight
@@ -113,6 +117,10 @@ sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 ```
 
 `preflight` and `upgrade` compare the installed and candidate `VERSION` numerically as `X.Y.Z`. They reject older or unrecognized versions before staging or stopping services. A changed source digest may refresh the same version. To go back to an older version, use `rollback` with the matching code and database snapshot and `--accept-data-loss`.
+
+Each completed `backups/SNAPSHOT_ID/` contains `snapshot.json`, `version`, `deploy.db` and any captured `deploy.db-wal` or `deploy.db-journal`. The format 1 manifest binds the ID to the retained code directory and its verified source digest. It records each file’s size and SHA-256, with `null` for absent files. The temporary `deploy.db-shm` index is always excluded and rebuilt by SQLite. Keep the original directory name and the entire set together, root-owned and private. The checksums detect changes. Trust in the manifest depends on protecting the directory.
+
+`rollback` verifies the manifest, retained code and SQLite contents **before stopping services**. The restore path rechecks the files before replacing live data, including during automatic recovery. SQLite opens only disposable copies, with the captured journals, and checks integrity, core tables and the migration version. Allow space for staging and temporary copies. A main database can pass an integrity check and still lack committed rows held in the WAL. An unsealed legacy snapshot, a missing or extra file, or a digest mismatch blocks recovery. Retrieve the intact original or a separately verified backup. Never manufacture a manifest, drop a journal or mix files from different snapshots.
 
 Center upgrades preserve published releases. Sign a new Gateway separately in step 2. If you need to undo the center upgrade **before reopening traffic**, use the snapshot ID printed by `upgrade`.
 
@@ -139,7 +147,7 @@ sudo -u codex-deploy-sync "$PY" -I -B "$TOOLS/release.py" activate --require-run
 
 ## Migrate a v3 center
 
-Use a **fresh replacement host** with the same public HTTPS origin. Keep the old VM as the rollback point. Do not overlay the new helper on an unmanaged directory. Stop new requests, wait for existing claims and jobs to finish, note which triggers are enabled, then stop the old writers. Export a consistent SQLite backup plus the original environment, four PEM files and signed releases. The example assumes the original standard paths and the `sqlite3` utility. Use a new private directory each time.
+Use a **fresh replacement host** with the same public HTTPS origin. Keep the old VM as the rollback point. Do not overlay the new helper on an unmanaged directory. Stop new requests, wait for existing claims and jobs to finish, note which triggers are enabled, then stop the old writers. Export a consistent SQLite backup plus the original environment, four PEM files and signed releases. Run the exporter from the new reviewed checkout on the old host with Python 3.10+ and the original standard paths. Use a new private directory each time. Wait for both the sync worker and any bootstrap job to finish. Keep publishing and all writers stopped until the export is complete.
 
 ```bash
 sudo systemctl stop codex-deploy-component-sync.timer codex-deploy-component-sync.path
@@ -148,21 +156,27 @@ sudo systemctl stop codex-deploy.service
 B=/root/center-export
 sudo mkdir -m 0700 "$B"
 sudo install -m 0600 /etc/codex-deploy.env "$B/codex-deploy.env"
-sudo sqlite3 -readonly /opt/codex-deploy/data/deploy.db ".backup '$B/deploy.db'"
 sudo cp -a /opt/codex-deploy/keys /opt/codex-deploy/releases "$B/"
+sudo /usr/bin/python3 -I -B release-tools/center_restore.py \
+  --data-dir /opt/codex-deploy/data --output "$B"
+sudo sha256sum "$B/snapshot.json"
 ```
 
-Move the export through a private encrypted channel and verify its integrity independently. On the replacement VM keep the export root-owned, mode 0700, with no links. Run the following from the new source tree, using the original `BASE`.
+Point `--data-dir` at the original stopped data directory. `--output` must initially contain only `codex-deploy.env`, `keys/` and `releases/`. The exporter reads the database and any WAL or rollback journal on a private copy, uses SQLite’s backup API to produce a checked standalone `deploy.db`, then seals it with the environment, keys and release history in `snapshot.json`. It refuses to seal a pre-copied database. Keep this migration export separate from the upgrade snapshots.
+
+Transfer the entire export privately with encryption. Send the source manifest digest through a separate trusted channel. On the replacement host keep the export root-owned, mode 0700, with no links. Compare the first command’s output with the trusted digest before continuing. Run the checks from the reviewed checkout using the original `BASE`.
 
 ```bash
+sudo sha256sum /root/center-export/snapshot.json
 sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight --public-base-url "$BASE" --from-backup /root/center-export
 sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-url "$BASE" --from-backup /root/center-export
 ```
 
-The importer requires the original quoted environment format, matching keys, a standalone database and signed Gateway and component manifests. It preserves the password hash, encryption key, pepper, database, trusted keys and verified release history. It rebuilds service paths and ignores extra environment variables. Reapply reviewed customizations separately. The first Web startup performs the normal database migration on the new copy. Publish the matching 4.x Gateway before issuing new install commands. Repeat the checks above and verify a representative existing template and client. If migration fails, keep the new host isolated and restore routing to the intact old host and its previously enabled services. Never serve both databases simultaneously.
+`preflight` and `install` check the sealed inventory and SQLite copy before staging or creating accounts. Import checks the staged data again. An old unsealed export or an unexpected WAL, SHM or rollback journal requires a new export from the intact source. The importer requires the original quoted environment format, matching keys, a standalone database and signed Gateway and component manifests. It preserves the password hash, encryption key, pepper, database, trusted keys and verified release history. It rebuilds service paths and ignores extra environment variables. Reapply reviewed customizations separately. The first Web startup performs the normal database migration on the new copy. Publish the matching 4.x Gateway before issuing new install commands. Repeat the checks above and verify a representative existing template and client. If migration fails, keep the new host isolated and restore routing to the intact old host and its previously enabled services. Never serve both databases simultaneously.
 
 ## Troubleshooting and removal
 
+- After an interrupted restore or failed automatic recovery, keep traffic closed and verify that Web, workers and triggers are stopped. Preserve `backups/`, `.restore-data/`, any `.restore-*` staging directories, `data/` and the original export. The helper blocks further maintenance while `.restore-data/` exists. Do not clear it to force a retry. Recover a verified matching code and database set in isolation and reconcile writes before reopening. For an interrupted migration, use the intact source and a fresh target.
 - For login errors verify HTTPS origin and path, cookies and proxy headers. For 502 responses inspect `sudo journalctl -u codex-deploy.service -n 60 --no-pager` and loopback health. Avoid sharing raw logs.
 - For permissions errors check `stat` on the two key files and SQLite database and `systemctl cat codex-deploy.service`. Do not give the Web account access to the release key or run it as root.
 - Help is available with `--locale en --help` or `--locale zh-CN --help`. `CODEX_TG_LANGUAGE` overrides the system locale. Unknown languages fall back to English. `--json` retains the existing field names and status codes.

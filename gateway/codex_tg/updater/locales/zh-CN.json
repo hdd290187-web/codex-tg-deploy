@@ -7,6 +7,7 @@
   "source.full": "确认引擎可以操作 codex-tg 能访问的所有文件和凭据。",
   "source.locale": "仅设置当前命令的输出语言。",
   "source.port": "回环健康检查端口（默认 17654）。",
+  "source.sandbox_notice": "当前主机的 AppArmor 限制用户命名空间。即使网关健康，沙箱命令仍可能无法运行。请先按离线验收指南检查工作区工具，保留主机防护。",
   "source.preflight": "版本 {version} 预检通过，健康端口 {port}。安装需要 root，服务以 codex-tg 账户和工作区模式运行。尚未检查凭据。",
   "source.requirements": "请使用带 systemd 的 Ubuntu 22.04/24.04 或 Debian 12/13、x86_64 或 arm64 架构及 Python 3.10 以上版本。请安装 ca-certificates git openssl python3 python3-venv passwd util-linux。",
   "source.existing": "已存在安装，未更改凭据。请使用 check、upgrade 或 rollback。",
@@ -121,5 +122,10 @@
   "bind.reuse": "该密钥绑定了其他服务或来源不明。请轮换并使用专属密钥。",
   "bind.saved": "已保存新的 {engine} 凭据版本。未调用模型。请启动网关并用 /status 核对。",
   "bind.stopped": "请先停止 codex-tg.service，再在已安装的 Linux 主机上用 codex-tg 账号和交互式终端执行。",
-  "bind.failed": "无法更新凭据（{reason}）。请核对引擎、接入地址、存储与服务状态。"
+  "bind.failed": "无法更新凭据（{reason}）。请核对引擎、接入地址、存储与服务状态。",
+  "source.busy": "请等当前任务、传输和维护操作完成后重试。仍可立即撤销全权。",
+  "source.pending_work": "请保持工作区模式。完成或取消待处理的任务、上传批次和运行中的目标，再核对收件箱后开启全权。",
+  "source.queue_failed": "服务账户无法核验本机队列。开启全权前请先核对数据库及其权限。",
+  "source.bot_conflict": "Bot ID 已变更。新 Bot 请单独安装。更换令牌时必须使用原 Bot 的新令牌。",
+  "source.choose_credentials": "无法安全判断应保留哪些凭据。请明确指定服务商，或在主机上重新绑定。"
 }

@@ -31,6 +31,7 @@ from test_updater import (
 )
 
 from codex_tg.credentials import Credentials
+from codex_tg.storage import UnifiedStorage
 from codex_tg.updater import UpdaterPaths, UpdaterService, deployment, host, messages, recovery, workflows
 from codex_tg.updater.io_ops import resolve_link_target
 from codex_tg.updater.migrate_helper import parse_env_file
@@ -148,7 +149,6 @@ def test_private_owner_binding_rejects_foreign_chat_bot_and_expired_challenge(so
 def test_binding_consumes_only_through_challenge_and_never_rewinds_state(
     source: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, together: bool,
 ) -> None:
-    from codex_tg.storage import UnifiedStorage
     from codex_tg.updater.config_init import initialize_configurations
 
     monkeypatch.setattr(source.secrets, "token_urlsafe", lambda _: "local-proof")
@@ -312,6 +312,7 @@ def test_mode_fails_closed_on_enable_and_revocation(tmp_path: Path, monkeypatch:
     commands: list[str] = []
     monkeypatch.setattr(deployment, "systemctl", lambda cmd, *_a, **_kw: commands.append(cmd))
     monkeypatch.setattr(deployment, "check", lambda _: (_ for _ in ()).throw(RuntimeError("health failed")))
+    monkeypatch.setattr(deployment, "require_idle_for_grant", lambda _: None)
     args = argparse.Namespace(mode="full", accept_full_access=False)
     before = paths.env_file.read_bytes()
     with pytest.raises(RuntimeError, match="FULL_ACCESS_REQUIRES"):
@@ -320,13 +321,67 @@ def test_mode_fails_closed_on_enable_and_revocation(tmp_path: Path, monkeypatch:
     args.accept_full_access = True
     with pytest.raises(RuntimeError, match="health failed"):
         deployment.change_mode(paths, args)
-    assert commands == ["restart", "restart"] and paths.env_file.read_bytes() == before
+    assert commands == ["is-active", "restart", "restart"] and paths.env_file.read_bytes() == before
     deployment.write_env(paths.env_file, {"CODEX_TG_EXECUTION_MODE": "full"})
     args.mode = "workspace"
     with pytest.raises(RuntimeError, match="health failed"):
         deployment.change_mode(paths, args)
     assert commands[-1] == "stop"
     assert parse_env_file(paths.env_file)["CODEX_TG_EXECUTION_MODE"] == "workspace"
+
+
+@pytest.mark.parametrize("action", ["mode", "uninstall"])
+def test_live_gateway_blocks_grant_and_uninstall_before_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    from codex_tg.updater import io_ops
+
+    events = fake_host(monkeypatch)
+    paths = isolated_paths(tmp_path)
+    args = signed_unconfigured(tmp_path, paths)
+    args.action, args.mode, args.accept_full_access = action, "full", True
+    events.clear()
+    marker = paths.root / "installation.json"
+    before = {f: f.read_bytes() for f in (paths.env_file, paths.service_unit, marker)}
+
+    def blocked(path: Path) -> None:
+        assert path == paths.data_dir / "activity.lock"
+        raise RuntimeError("GATEWAY_BUSY")
+
+    monkeypatch.setattr(io_ops, "shared_state_lock", blocked)
+    with pytest.raises(RuntimeError, match="GATEWAY_BUSY"):
+        deployment.perform(args, paths)
+    assert not events and all(path.read_bytes() == data for path, data in before.items())
+    if action == "mode":
+        deployment.write_env(paths.env_file, {"CODEX_TG_EXECUTION_MODE": "full"})
+        args.mode = "workspace"
+        deployment.perform(args, paths)
+        assert parse_env_file(paths.env_file)["CODEX_TG_EXECUTION_MODE"] == "workspace"
+        assert events == ["restart", "health"]
+
+
+def test_full_access_aborts_if_work_is_queued_when_gateway_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from codex_tg.storage import UnifiedStorage
+
+    events = fake_host(monkeypatch)
+    paths = isolated_paths(tmp_path)
+    args = signed_unconfigured(tmp_path, paths)
+    args.action, args.mode, args.accept_full_access = "mode", "full", True
+    before = paths.env_file.read_bytes()
+    with UnifiedStorage(paths.database_path) as store:
+        store.inbox.enqueue_batch([(10001, b"synthetic pending update", True)], 10002)
+    events.clear()
+
+    def controls(action: str, *_args: str, **_kwargs: Any) -> bool:
+        events.append(action)
+        return True
+
+    monkeypatch.setattr(deployment, "systemctl", controls)
+    monkeypatch.setattr(host, "service_identity", lambda: {})
+    with pytest.raises(RuntimeError, match="PENDING_GATEWAY_WORK"):
+        deployment.change_mode(paths, args)
+    assert paths.env_file.read_bytes() == before
+    assert events == ["is-active", "stop", "start"]
 
 
 def test_signed_upgrade_restores_sqlite_vault_and_unit_after_startup_failure(tmp_path: Path) -> None:
@@ -472,6 +527,7 @@ def test_real_configuration_transaction_and_rollback_without_systemd(tmp_path: P
     preserved = {path: path.read_bytes() for path in (paths.env_file, paths.credentials_path, paths.database_path,
                                                      paths.codex_home / "config.toml", paths.service_unit, paths.update_unit)}
     if auth == "api":
+        monkeypatch.setattr(host, "service_identity", lambda: {})
         deployment.change_mode(paths, argparse.Namespace(mode="full", accept_full_access=True))
     args = deployment_args(tmp_path, "upgrade")
     make_stage(args.stage, "4.0.1")
@@ -929,6 +985,187 @@ def signed_unconfigured(tmp_path: Path, paths: UpdaterPaths) -> argparse.Namespa
         "gateway_version": "4.0.0", "release_base_url": "https://release.example.invalid/", "codex_auth_mode": "unconfigured"}), encoding="utf8")
     deployment.perform(args, paths)
     return args
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_redeploy_refuses_another_bot_before_install_or_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool,
+) -> None:
+    events = fake_host(monkeypatch)
+    if legacy:
+        _, pub = _gen_keypair(tmp_path)
+        paths = _build_paths(tmp_path, pub)
+        deployment.write_env(paths.env_file, {
+            "TELEGRAM_BOT_TOKEN": TOKEN, "ALLOWED_USER_ID": "10001", "ALLOWED_CHAT_ID": "10001",
+        })
+        args = deployment_args(tmp_path, "deploy")
+        make_stage(args.stage, "4.0.0")
+        args.claim = tmp_path / "claim.json"
+    else:
+        paths = isolated_paths(tmp_path)
+        args = signed_unconfigured(tmp_path, paths)
+    with UnifiedStorage(paths.database_path) as store:
+        store.inbox.enqueue_batch([(20, b"original pending message", True)], 5000)
+        store.sessions.ensure_chat(10001, 10001)
+        task, _, _ = store.tasks.enqueue(10001, 10001, "thread", "pending", [], workspace_key="dm:10001")
+    other = "987654321:synthetic-other"
+    args.claim.write_text(json.dumps({
+        "telegram_bot_token": other, "allowed_user_id": 10001, "allowed_chat_id": 10001,
+        "gateway_version": "4.0.0", "release_base_url": "", "telegram_offset": 20, "codex_auth_mode": "login",
+    }), encoding="utf-8")
+    before = {p: p.read_bytes() for p in (paths.env_file, paths.database_path, paths.credentials_path)}
+    releases = set(paths.releases.iterdir())
+    events.clear()
+    with pytest.raises(RuntimeError, match="BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION") as error:
+        deployment.perform(args, paths)
+    assert TOKEN not in str(error.value) and other not in str(error.value)
+    assert not events and set(paths.releases.iterdir()) == releases and not (paths.root / "pending.json").exists()
+    assert all(p.read_bytes() == raw for p, raw in before.items())
+    with UnifiedStorage(paths.database_path) as store:
+        assert store.inbox.get_offset() == 5000 and store.inbox.get_update(20).payload == b"original pending message"
+        assert store.tasks.task(task, 10001)["status"] == "QUEUED"
+
+
+def test_redeploy_accepts_rotated_token_for_same_bot_without_rewinding_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = isolated_paths(tmp_path)
+    fake_host(monkeypatch)
+    args = signed_unconfigured(tmp_path, paths)
+    claim = json.loads(args.claim.read_bytes())
+    with UnifiedStorage(paths.database_path) as store:
+        store.inbox.enqueue_batch([(20, None, False)], 5000)
+    claim.update(telegram_bot_token="123456789:synthetic-rotated", telegram_offset=20)
+    args.claim.write_text(json.dumps(claim), encoding="utf-8")
+    deployment.perform(args, paths)
+    assert parse_env_file(paths.env_file)["TELEGRAM_BOT_TOKEN"] == claim["telegram_bot_token"]
+    with UnifiedStorage(paths.database_path) as store:
+        assert store.inbox.get_offset() == 5000
+        assert store.inbox.enqueue_batch([(20, b"duplicate", True)], None) == 0
+
+
+def test_redeploy_rechecks_the_claim_against_the_snapshot_paired_with_the_inbox(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = isolated_paths(tmp_path)
+    fake_host(monkeypatch)
+    args = signed_unconfigured(tmp_path, paths)
+    snapshot = recovery.capture(paths, active=False, enabled=False, reason="deploy")
+    # Simulate a change after preflight. Neither the live env nor a candidate
+    # environment can authorize another bot to use the sealed database.
+    claim = json.loads(args.claim.read_bytes())
+    claim.update(telegram_bot_token="987654321:other", telegram_offset=20)
+    args.claim.write_text(json.dumps(claim), encoding="utf-8")
+    settings = {**parse_env_file(paths.env_file), "TELEGRAM_BOT_TOKEN": claim["telegram_bot_token"]}
+    deployment.write_env(paths.env_file, settings)
+    deployment.write_env(args.env_file, settings)
+    stage = tmp_path / "preparation"
+    stage.mkdir()
+    with pytest.raises(RuntimeError, match="BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION"):
+        deployment.prepare_config(args, paths, snapshot, stage, "4.0.0", legacy=False, claude=False)
+    assert parse_env_file(snapshot / "environment")["TELEGRAM_BOT_TOKEN"] == TOKEN
+    assert recovery.validate_snapshot(paths, snapshot)["reason"] == "deploy"
+
+
+@pytest.mark.parametrize("local_auth", [None, "login"])
+def test_fresh_deploy_without_credentials_requires_explicit_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local_auth: str | None,
+) -> None:
+    paths = isolated_paths(tmp_path)
+    fake_host(monkeypatch)
+    args = deployment_args(tmp_path, "deploy")
+    _, args.public_key = _gen_keypair(tmp_path)
+    make_stage(args.stage, "4.0.0")
+    args.claim = tmp_path / "claim.json"
+    args.claim.write_text(json.dumps({
+        "telegram_bot_token": TOKEN, "allowed_user_id": 10001, "allowed_chat_id": 10001,
+        "gateway_version": "4.0.0", "release_base_url": "https://example.invalid/releases",
+        "api_key": "", "base_url": "", "claude_api_key": "", "claude_base_url": "",
+    }), encoding="utf-8")
+    args.auth = local_auth
+    deployment.perform(args, paths)
+    vault = Credentials(paths.credentials_path)
+    assert parse_env_file(paths.env_file)["CODEX_TG_AUTH"] == (local_auth or "api_key")
+    assert not vault.current_ref("claude")
+    if local_auth:
+        assert vault.get("codex")["auth"] == "login"
+    else:
+        assert not vault.current_ref("codex")
+        assert not vault.get("codex").get("api_key")
+
+
+def test_redeploy_choice_distinguishes_omission_from_unconfigured_and_can_roll_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_tg.config_defaults import render_default_template
+
+    paths = isolated_paths(tmp_path)
+    fake_host(monkeypatch)
+    args = deployment_args(tmp_path, "deploy")
+    _, args.public_key = _gen_keypair(tmp_path)
+    make_stage(args.stage, "4.0.0")
+    args.claim = tmp_path / "claim.json"
+    claim = {
+        "telegram_bot_token": TOKEN, "allowed_user_id": 10001, "allowed_chat_id": 10001, "telegram_offset": 5000,
+        "gateway_version": "4.0.0", "release_base_url": "https://example.invalid/releases", "api_key": "", "base_url": "",
+        "codex_config_template": render_default_template("codex"), "claude_config_template": render_default_template("claude"),
+    }
+    args.claim.write_text(json.dumps({**claim, "codex_auth_mode": "login", "claude_auth_mode": "official",
+                                      "claude_api_key": SECRET}), encoding="utf-8")
+    deployment.perform(args, paths)
+    original = Credentials(paths.credentials_path)
+    login_file = paths.codex_home / "auth.json"
+    login_file.write_bytes(b'{"synthetic":"preserve offline"}')
+    # Old protocol: neither mode was supplied. The two existing revisions stay active.
+    args.claim.write_text(json.dumps(claim), encoding="utf-8")
+    deployment.perform(args, paths)
+    assert Credentials(paths.credentials_path).data == original.data
+    assert parse_env_file(paths.env_file)["CODEX_TG_AUTH"] == "login"
+    claim.update(codex_auth_mode="unconfigured", claude_auth_mode="unconfigured", claude_base_url="", claude_api_key="")
+    args.claim.write_text(json.dumps(claim), encoding="utf-8")
+    deployment.perform(args, paths)
+    vault = Credentials(paths.credentials_path)
+    settings = parse_env_file(paths.env_file)
+    assert login_file.read_bytes() == b'{"synthetic":"preserve offline"}'
+    assert settings["CODEX_TG_AUTH"] == "api_key" and SECRET not in settings.values()
+    for engine in ("codex", "claude"):
+        assert not vault.get(engine) and vault.get(engine, original.current_ref(engine)) == original.get(engine)
+    with UnifiedStorage(paths.database_path) as store:
+        assert store.inbox.get_offset() == 5000
+    args.action, args.accept_rollback = "rollback", True
+    deployment.perform(args, paths)
+    assert Credentials(paths.credentials_path).data == original.data
+
+
+def test_redeploy_choice_rejects_conflicting_login_override_without_losing_old_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = isolated_paths(tmp_path)
+    fake_host(monkeypatch)
+    args = signed_unconfigured(tmp_path, paths)
+    old_ref = Credentials(paths.credentials_path).save("codex", "", SECRET)
+    before = paths.env_file.read_bytes()
+    args.auth = "login"
+    with pytest.raises(RuntimeError, match="AUTH_CLAIM_CONFLICT"):
+        deployment.perform(args, paths)
+    assert paths.env_file.read_bytes() == before
+    assert Credentials(paths.credentials_path).current_ref("codex") == old_ref
+
+
+def test_redeploy_choice_cannot_treat_a_missing_live_env_as_a_fresh_login_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = isolated_paths(tmp_path)
+    fake_host(monkeypatch)
+    args = signed_unconfigured(tmp_path, paths)
+    snapshot = recovery.capture(paths, active=False, enabled=False, reason="deploy")
+    paths.env_file.unlink()
+    args.auth = "login"
+    stage = tmp_path / "preparation"
+    stage.mkdir()
+    with pytest.raises(RuntimeError, match="AUTH_CLAIM_CONFLICT"):
+        deployment.prepare_config(args, paths, snapshot, stage, "4.0.0", legacy=False, claude=False)
+    assert not Credentials(paths.credentials_path).get("codex")
 
 
 def test_signed_unconfigured_uninstall_resume_and_socket_activation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

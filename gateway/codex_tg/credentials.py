@@ -222,6 +222,9 @@ class Credentials:
     def current_ref(self, engine: str) -> str:
         return str(self.data["active"].get(engine, ""))
 
+    def has_history(self, engine: str) -> bool:
+        return any(entry.get("engine") == engine for entry in self.data["versions"].values())
+
     def get(self, engine: str, ref: str | None = None) -> dict[str, Any]:
         revision = ref if ref is not None else self.current_ref(engine)
         if not revision:
@@ -241,6 +244,21 @@ class Credentials:
     def save(self, engine: str, base_url: str, api_key: str, auth: str = "api_key") -> str:
         entry = normalized_endpoint(engine, base_url, api_key, auth)
         self.check_binding(entry)
+        return self._publish_revision(engine, entry)
+
+    def deactivate(self, engine: str) -> None:
+        """Pin a non-credential revision so stale environment seeds cannot undo a disconnect.
+
+        A missing ref means never initialized to bootstrap and means use the current
+        binding to the scheduler. Keep a distinct ref that resolves to no endpoint,
+        including after a later rebind. Existing unusable legacy refs already do this.
+        """
+        official_base_url(engine)
+        if self.current_ref(engine) and not self.get(engine):
+            return
+        self._publish_revision(engine, {"engine": engine, "auth": "unconfigured"})
+
+    def _publish_revision(self, engine: str, entry: dict[str, str]) -> str:
         revision = uuid.uuid4().hex
         data = {
             **self.data,

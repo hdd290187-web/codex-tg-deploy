@@ -137,8 +137,8 @@
   "provider.custom": "Custom endpoint",
   "provider.link": "Base URL",
   "provider.secret": "API key",
-  "provider.noKey": "Leave blank to set up on the host",
-  "provider.charges": "API usage may incur charges. CLI sign-in is separate. If you skip the key, configure credentials on the host before the first task.",
+  "provider.noKey": "Leave blank to keep host credentials",
+  "provider.charges": "API usage may incur charges. CLI sign-in is separate. A blank key keeps the existing host binding. On a new host, configure it before the first task.",
   "provider.customRisk": "Only use an endpoint you trust. The key goes to this address when you list models or run tasks.",
   "provider.cleared": "Endpoint changed. Enter a key for this address.",
   "provider.keyRequired": "Enter the {engine} API key for this endpoint, or switch back to the default provider.",
@@ -394,7 +394,7 @@
   "common.review": "Review the affected templates before using those engines. Other engines can still be configured.",
   "config.review": "Review required for {engines}. Load a safe default or revise the existing content, then validate and publish.",
   "home.manageTitle": "Installation and maintenance",
-  "home.usingApi": "API key not set. Configure access on the host before running a task.",
+  "home.usingApi": "No new credentials for {engines}. Existing bindings stay active. On a new host, configure access before use.",
   "home.historyLink": "Deployment history",
   "component.versions": "Codex {codex} / Claude {claude}",
   "config.reviewLabel": "Needs review",
@@ -418,5 +418,10 @@
   "config.redacted": "This revision is hidden because it may contain secrets or invalid content. Load a safe default to continue.",
   "common.confirmExpired": "Confirmation expired. Check the target and start again.",
   "home.templateChanged": "Templates changed while this page was open. Review the updated defaults, then generate the command again.",
-  "home.noComponents": "No signed component manifest is available. Check for updates before installing."
+  "home.noComponents": "No signed component manifest is available. Check for updates before installing.",
+  "provider.disable": "Disable this engine on the host",
+  "home.disable": "This command will disable host credentials for {engines}.",
+  "deploy.disableTitle": "Disable {engines} on the target host?",
+  "deploy.disableBody": "Running this installer will deactivate the selected bindings. It will stop if an affected task is unfinished. Historical credential revisions stay on the host. Leave the key blank under the official provider to keep a binding.",
+  "deploy.disableConfirm": "Create command to disable access"
 }

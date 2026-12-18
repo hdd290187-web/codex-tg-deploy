@@ -13,6 +13,8 @@ Use a dedicated Linux machine with systemd and an administrator you trust. The 4
 python3 -I installer/self_host.py preflight
 ```
 
+On some hosts, including Ubuntu 24.04, AppArmor can restrict user namespaces. A preflight notice means you should [verify a workspace tool call in a disposable guest](../docs/offline-flow.md) before using the host for real work. A successful text turn alone does not verify command execution. Keep AppArmor and the workspace sandbox enabled. If commands are denied, try another dedicated host with compatible isolation.
+
 3. In Telegram, create a **dedicated** Bot with `@BotFather` using `/newbot`. Keep the token out of shell arguments, chat, screenshots and logs. Start installation in a private terminal. Paste the token at the hidden prompt. Send the exact one-time `/start …` command to that Bot in a private chat within 120 seconds. Anyone who obtains the challenge can try to bind first. Use only one poller for this Bot.
 
 Choose a login method **before** running the first install. The command below uses Codex CLI sign-in. For an official API key, append `--auth api` and use the hidden prompt. An existing installation keeps its settings. Use [local rebinding](../docs/operations.md) to change them. When you complete the challenge, the Gateway starts with the next message. Messages up to and including the challenge are consumed without execution. Installation with a preselected `owner_id` stops if the Bot has pending updates or its queue state is unknown. In that case, choose a fresh Bot or remove `owner_id` and use the private challenge.
@@ -30,6 +32,8 @@ sudo python3 -I installer/self_host.py check
 ```
 
 The installer checks Bot identity, engine configuration, SQLite, service identity and the enabled engines on `/health` without model inference. `CODEX_TG_SELFTEST_OK` and a healthy version confirm local readiness. They do not prove a subscription, remaining credit or a successful model request. Send `/status` in the private chat. After sign-in, try “List the top-level files in this workspace. Do not modify anything.” Look for the final reply and verify the files locally. **Model requests may incur charges.** Repeating `install` checks the existing service and leaves its settings intact.
+
+On Ubuntu 24.04, a fresh restricted VM denied the Codex tool call. The same check passed on a second isolated VM after loading Ubuntu’s packaged `bwrap-userns-restrict` profile with `bubblewrap` and `apparmor-profiles`. The global restriction remained enabled. The [offline test](../docs/offline-flow.md) documents the temporary test setup. Have a host administrator review the impact on other applications before changing any system profile. The installer does not change AppArmor.
 
 ### Existing webhook
 
@@ -84,6 +88,8 @@ sudo python3 -I installer/self_host.py mode
 sudo python3 -I installer/self_host.py mode full --accept-full-access
 sudo python3 -I installer/self_host.py mode workspace
 ```
+
+Enabling full access or uninstalling while a turn, delivery or maintenance action is running can return `GATEWAY_BUSY`. Before granting access, pause new submissions, drain the inbox and finish or cancel queued work, active goals and open uploads. The manager stops the service and has its unprivileged account check the local queue. `PENDING_GATEWAY_WORK` or `QUEUE_CHECK_FAILED` leaves workspace mode in place. The check cannot see messages still held by Telegram. Revoking full access takes effect via a restart and can interrupt running work. Check the side effects before retrying.
 
 ## Signed upgrades and migration
 

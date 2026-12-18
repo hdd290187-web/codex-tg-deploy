@@ -27,6 +27,7 @@
             <option value="official">{{ t('provider.official' if codex else 'provider.anthropic') }}</option>
             {% if codex %}<option value="login">{{ t('provider.login') }}</option>{% endif %}
             <option value="custom">{{ t('provider.custom') }}</option>
+            <option value="unconfigured">{{ t('provider.disable') }}</option>
           </select>
         </label>
         <label data-provider-api>{{ t('provider.link') }}
@@ -126,11 +127,12 @@
         <section class="action-card" aria-label="{{ t('home.install') }}">
           <div>
             <p class="hint">{{ t('home.encryption') }}</p>
-            <p id="credentials-hint" class="hint hidden">{{ t('home.usingApi') }}</p>
+            <p id="credentials-hint" class="hint hidden" role="status"></p>
+            <p id="disable-hint" class="warning-banner hidden" role="alert"></p>
             <p id="generate-hint" class="disabled-reason">{{ t('home.gate') }}</p>
             <p id="form-error" class="inline-field-error hidden" role="alert"></p>
           </div>
-          <button id="generate" class="button-primary" type="submit" aria-describedby="generate-hint" disabled>{{ t('home.install') }}</button>
+          <button id="generate" class="button-primary" type="submit" aria-describedby="generate-hint credentials-hint disable-hint" disabled>{{ t('home.install') }}</button>
         </section>
       </form>
       <section id="deployment" class="ops-card hidden" aria-labelledby="deployment-title" tabindex="-1">

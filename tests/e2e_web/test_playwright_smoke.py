@@ -1050,8 +1050,22 @@ def test_first_install_and_webhook_consent(live_center: LiveCenterHarness, local
             page.click("#confirm-cancel")
             assert page.input_value("#locale") == locale
             assert page.input_value("#api-key") == "synthetic-official-example"
+            expect(page.locator("#credentials-hint")).to_contain_text("Claude Code")
+            page.click("#toggle-step-3")
+            page.fill("#claude-api-key", "synthetic-key-to-clear")
+            page.select_option("#claude-provider", "unconfigured")
+            assert page.input_value("#claude-api-key") == ""
+            expect(page.locator("#claude-api-key")).to_be_hidden()
+            expect(page.locator("#disable-hint")).to_contain_text("Claude Code")
+            page.click("#generate")
+            expect(page.locator("#confirm-title")).to_contain_text("Claude Code")
+            expect(page.locator("#confirm-body")).to_contain_text("Historical" if en else "历史凭据")
+            page.click("#confirm-cancel")
+            expect(page.locator("#generate")).to_be_enabled()
+            expect(page.locator(".feed-id")).to_have_count(0)
             with page.expect_response(lambda r: r.url.endswith("/api/deployments") and r.request.method == "POST") as response:
                 page.click("#generate")
+                page.click("#confirm-accept")
             assert response.value.status == 200
             created = response.value.json()
             request = response.value.request.post_data_json
@@ -1250,7 +1264,8 @@ def test_cli_login_and_mismatched_installer(live_center: LiveCenterHarness) -> N
                 page.locator("#generate").evaluate("button => { button.click(); button.click(); }")
             assert response.value.status == 200
             payload = response.value.request.post_data_json
-            assert payload["codex_auth_mode"] == "login" and payload["claude_auth_mode"] == "unconfigured"
+            assert payload["codex_auth_mode"] == "login" and "claude_auth_mode" not in payload
+            assert payload["claude_base_url"] == payload["claude_api_key"] == ""
             assert payload["base_url"] == payload["api_key"] == ""
             assert not live_center.providers
             expect(page.locator(".feed-id")).to_have_count(1)

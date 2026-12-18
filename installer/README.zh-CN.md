@@ -13,6 +13,8 @@
 python3 -I installer/self_host.py preflight
 ```
 
+在 Ubuntu 24.04 等系统上，AppArmor 可能限制用户命名空间。出现预检提醒时，先按[离线验收指南](../docs/offline-flow.zh-CN.md)在一次性虚拟机里核对工作区工具调用。文本对话成功不能证明可以执行命令。请保持 AppArmor 和工作区沙箱启用。若主机拒绝命令，可换用支持相应隔离方式的独立主机。
+
 3. 在 Telegram 向 `@BotFather` 发送 `/newbot`，创建**专用 Bot**。不要把令牌放入命令参数、聊天、截图或日志。在私密终端启动安装，在隐藏提示处粘贴令牌。120 秒内把终端显示的完整一次性 `/start …` 命令私聊发给该 Bot。拿到这条命令的人可能抢先绑定，请勿转发。同一 Bot 同时只能有一个轮询端。
 
 **首次安装前请先选择认证方式。** 下方命令使用 Codex CLI 登录。要使用官方 API 密钥，请在命令末尾加 `--auth api`，再按隐藏提示输入。重复安装会保留已有设置，修改时请用[本机换绑](../docs/operations.zh-CN.md)。私聊绑定成功后，从口令的下一条消息开始处理。口令及之前的消息会被消费，但不会执行。预设 `owner_id` 时，如果 Bot 有待处理消息或队列状态未知，安装会停止。此时请改用新 Bot，或去掉 `owner_id` 后用私聊口令绑定。
@@ -30,6 +32,8 @@ sudo python3 -I installer/self_host.py check
 ```
 
 安装器检查 Bot 身份、引擎配置、SQLite、实际运行身份及 `/health` 的引擎状态，默认不调用模型。看到 `CODEX_TG_SELFTEST_OK` 和正确版本的健康结果，表示本地服务就绪。订阅、额度及真实模型请求仍需单独验证。先私聊发送 `/status`，登录后可试发“列出当前工作区顶层文件，不要修改任何文件”。收到最终回复后，与本机文件核对。**模型调用可能产生费用。** 重复执行 `install` 会检查已有服务，保留现有设置。
+
+Ubuntu 24.04 的全新受限虚拟机拒绝了 Codex 工具调用。另一台隔离虚拟机安装发行版的 `bubblewrap` 和 `apparmor-profiles`，临时载入原装 `bwrap-userns-restrict` 配置后，同一验收通过。全局限制始终开启。临时验证步骤见[离线验收指南](../docs/offline-flow.zh-CN.md)。修改系统配置前应由主机管理员评估对其他应用的影响。安装器不会更改 AppArmor。
 
 ### 已有 webhook
 
@@ -84,6 +88,8 @@ sudo python3 -I installer/self_host.py mode
 sudo python3 -I installer/self_host.py mode full --accept-full-access
 sudo python3 -I installer/self_host.py mode workspace
 ```
+
+执行任务、投递或维护时，开启全权或卸载可能返回 `GATEWAY_BUSY`。开启前请暂停新请求，处理完收件箱，完成或取消排队任务、运行中的目标和未结束的上传批次。管理工具会先停止服务，再由普通服务账户核验本地队列。遇到 `PENDING_GATEWAY_WORK` 或 `QUEUE_CHECK_FAILED` 时仍保持工作区模式。此检查无法看到仍在 Telegram 端排队的消息。撤销全权时会重启服务，可能中断当前任务。重试前请核对已经产生的副作用。
 
 ## 签名升级与迁移
 

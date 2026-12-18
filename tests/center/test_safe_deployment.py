@@ -43,7 +43,7 @@ def test_official_custom_login_and_codex_only_claims_are_isolated(
     headers = _bind(client, monkeypatch)
     for mode, key, base in [("official", "official-synthetic", ""), ("custom", "custom-synthetic", CUSTOM),
                             ("login", "", ""), ("unconfigured", "", "")]:
-        request = {"codex_auth_mode": mode, "api_key": key, "base_url": base, "execution_mode": "workspace",
+        request = {"codex_auth_mode": mode, "claude_auth_mode": "unconfigured", "api_key": key, "base_url": base, "execution_mode": "workspace",
                    "model": "default", "expected_bot_id": 900100, "expected_user_id": 55501}
         created = client.post(f"{API}/deployments", json=request, headers=headers)
         assert created.status_code == 200
@@ -68,6 +68,8 @@ def test_official_custom_login_and_codex_only_claims_are_isolated(
         {"codex_auth_mode": "login", "api_key": "synthetic"},
         {"codex_auth_mode": "custom", "base_url": official_endpoint("claude"), "api_key": "synthetic"},
         {"claude_auth_mode": "custom", "claude_base_url": official_endpoint("codex"), "claude_api_key": "synthetic"},
+        {"codex_auth_mode": "official", "api_key": "synthetic", "claude_auth_mode": "custom",
+         "claude_api_key": "synthetic", "claude_base_url": CUSTOM},
         {"claude_auth_mode": "login"}, {"arbitrary-secret-name": "synthetic"},
     ):
         rejected = client.post(f"{API}/deployments", json=invalid, headers=headers)
@@ -75,6 +77,32 @@ def test_official_custom_login_and_codex_only_claims_are_isolated(
         assert "arbitrary-secret-name" not in rejected.text and "code" in rejected.json()["detail"]
     for invalid in ({"expected_bot_id": 9}, {"expected_user_id": 7}):
         assert client.post(f"{API}/deployments", json=invalid, headers=headers).status_code == 409
+
+
+@pytest.mark.parametrize(("request_body", "expected"), [
+    ({}, {}),
+    ({"codex_auth_mode": None, "claude_auth_mode": None}, {}),
+    ({"base_url": "", "api_key": "", "claude_base_url": "", "claude_api_key": ""}, {}),
+    ({"base_url": official_endpoint("codex"), "api_key": "synthetic"}, {"codex_auth_mode": "official"}),
+    ({"claude_base_url": CUSTOM, "claude_api_key": "synthetic"}, {"claude_auth_mode": "custom"}),
+    ({"codex_auth_mode": "login"}, {"codex_auth_mode": "login"}),
+    ({"claude_auth_mode": "unconfigured"}, {"claude_auth_mode": "unconfigured"}),
+    ({"codex_auth_mode": "unconfigured"}, {"codex_auth_mode": "unconfigured"}),
+])
+def test_claim_retains_legacy_omissions_and_explicit_disconnects(
+    center_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+    request_body: dict[str, str | None], expected: dict[str, str],
+) -> None:
+    headers = _bind(center_client, monkeypatch)
+    created = center_client.post(f"{API}/deployments", json=request_body, headers=headers)
+    assert created.is_success
+    token = created.json()["command"].split("/i/")[1].split()[0]
+    claimed = center_client.post(f"{API}/install/claim/{token}", json={})
+    assert claimed.is_success
+    claim = claimed.json()
+    assert {k: v for k, v in claim.items() if k.endswith("_auth_mode")} == expected
+    for key in ("base_url", "api_key", "claude_base_url", "claude_api_key"):
+        assert claim[key] == request_body.get(key, "")
 
 
 def test_official_and_custom_catalog_get_only_no_auth_or_path_fallback(

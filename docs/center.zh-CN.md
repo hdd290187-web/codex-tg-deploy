@@ -20,7 +20,7 @@ sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-u
 curl -fsS http://127.0.0.1:8787/codex-deploy/health
 ```
 
-执行前把 `center.example.org` 改成自己的域名，保留 `/codex-deploy` 路径。预检检查系统、工具、服务账户、目录、源码清单和回环端口，不创建文件，也不会连接上游。DNS、证书、上游连通性、依赖兼容性和可用磁盘空间需另行核实。遇到非本工具管理的已有安装、自定义服务覆盖配置或端口冲突，脚本会拒绝安装。已有部署中心请先看[旧版迁移](#迁移-v3-部署中心)。Nginx 配置由管理员单独接入。
+执行前把 `center.example.org` 改成自己的域名，保留 `/codex-deploy` 路径。预检检查系统、工具、服务账户、目录、源码清单和回环端口，不会更改安装状态或连接上游。指定 `--from-backup` 时，还会在私有临时副本上检查导出内容，检查后移除副本。DNS、证书、上游连通性、依赖兼容性和可用磁盘空间需另行核实。遇到非本工具管理的已有安装、自定义服务覆盖配置或端口冲突，脚本会拒绝安装。已有部署中心请先看[旧版迁移](#迁移-v3-部署中心)。Nginx 配置由管理员单独接入。
 
 在隐藏输入提示下，两次输入 12 至 256 个字符的独立强密码。隔离的自动配置程序也可以仅为本次调用设置 `CODEX_DEPLOY_BOOTSTRAP_PASSWORD`。不要将明文密码写入命令行或 Shell 历史。`install` 将生成 Argon2id 密码哈希、随机主密钥、令牌保护密钥和两对独立的 Ed25519 密钥，并启动一个只监听回环的 Web 进程。首次检查应返回 `status=ok` 和 `database=true`，发布字段此时仍为空。对健康的受管实例重复执行 `install` 会保留已有数据、配置和密钥。依赖安装失败时，修复后重试，脚本会在最终目录新建独立虚拟环境。
 
@@ -99,11 +99,15 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$BASE/releases/release-private.pem"  
 
 将两个公开响应与本机已验签的文件进行比对。不要用 `-k` 跳过证书验证。打开 `$BASE/` 登录，选择语言，核对签名版本和配置模板，再绑定专用 Bot 并生成一次性安装命令。验证 Bot 和接管已有 webhook 是两个独立操作。在目标机审阅脚本，核对界面显示的摘要。安装命令和链接都属于临时凭据，请遵守界面所示有效期，不要粘贴到公开问题中。部署中心离线后，已安装的网关仍可独立运行。
 
+**覆盖安装网关前**，先备份目标主机，沿用原 Bot 和私聊所有者。同一数字 ID 的 Bot 可以更换令牌。更换 Bot 时，请单独安装并使用独立收件箱。遇到 `BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION`，请勿重置消息游标或直接修改数据库。
+
+选择官方服务并将密钥留空，重装时会保留主机上的原有绑定，包括自定义端点或 CLI 登录。新装时该引擎保持未配置。需要换绑时，请明确选择 **Codex CLI 登录**或填写完整的密钥和端点。选择**在主机上停用此引擎**后，需要先确认才能生成安装命令。安装时会停用现有绑定并保留历史凭据版本。相关任务尚未完成时，安装将中止。旧版 API 客户端可省略对应引擎的 `*_auth_mode`、端点和密钥来保留绑定。显式传入 `unconfigured` 会停用绑定。重装仍可能应用新设置，请单独核对签名模板和模型选择。
+
 [查看部署中心界面示例](assets/center-zh-CN.png)，了解 Bot 绑定入口和组件签名状态。截图使用本地 HTTP 连接和合成数据。远程访问时若看到 HTTP 警告，请先检查 HTTPS 配置，再输入凭据。
 
 ## 4. 升级与恢复
 
-整个维护窗口内关闭公开访问，等现有安装与组件任务结束。操作前备份密钥、环境、签名制品和数据。在已审阅的新源码目录运行命令。源码摘要变化时，脚本会建立新版本目录，暂停已启用的触发器，遇到正在运行的签名进程会拒绝切换。随后停止 Web，将离线数据库及 WAL 存入 `backups/`，安装匹配的单元，切换 `current` 并等待本地健康检查。新服务启动失败时会恢复原代码和原数据库。切换或恢复成功后会重新启动先前处于活动状态的触发器。
+整个维护窗口内关闭公开访问，等现有安装与组件任务结束。操作前备份密钥、环境、签名制品和数据。在已审阅的新源码目录运行命令。源码摘要变化时，脚本会建立新版本目录，暂停已启用的触发器，遇到正在运行的签名进程会拒绝切换。随后停止 Web，将离线数据库及 WAL 存入 `backups/`，安装匹配的单元，切换 `current` 并等待本地健康检查。新服务启动失败时会尝试恢复原代码和原数据库。切换或恢复成功后会重新启动先前处于活动状态的触发器。
 
 ```bash
 sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight
@@ -113,6 +117,10 @@ sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 ```
 
 `preflight` 和 `upgrade` 会按 `X.Y.Z` 的三个数字逐项比较已安装版本和候选源码的 `VERSION`。若版本较旧或无法识别，脚本会在创建新环境或停服前拒绝操作。同版本的源码摘要有变化时可以更新。恢复较早版本必须用 `rollback` 指定匹配的代码和数据库快照，并显式传入 `--accept-data-loss`。
+
+完整的 `backups/SNAPSHOT_ID/` 包含 `snapshot.json`、`version`、`deploy.db`，以及捕获时存在的 `deploy.db-wal` 和 `deploy.db-journal`。格式版本 1 的清单将快照 ID 与保留的代码目录、已验证的源码摘要绑定，记录各文件的大小和 SHA-256，用 `null` 明确标注缺失项。临时索引 `deploy.db-shm` 不封存，由 SQLite 重建。请保留原目录名及全部文件，由 root 私有保管。校验和可以发现文件变化，清单可信度取决于目录保护措施。
+
+`rollback` 会在**停服前**核对清单、保留的代码和 SQLite 数据。替换现有数据前再次检查，自动恢复也走相同的校验流程。SQLite 只打开带有原日志的临时副本，校验完整性、核心表和迁移版本。请为暂存和检查副本预留空间。即使主库完整性检查通过，部分已提交记录仍可能只在 WAL 中。旧快照没有清单、文件缺失或多出、摘要不符时，工具会拒绝恢复。请找回完整原件或使用另行验证的备份。切勿补造清单、丢弃日志或混用不同快照的文件。
 
 升级部署中心不会改变已发布的网关制品。需要分发新网关时单独执行第 2 步。如需在**重新开放流量前**撤销部署中心升级，使用 `upgrade` 输出的快照 ID。
 
@@ -139,7 +147,7 @@ sudo -u codex-deploy-sync "$PY" -I -B "$TOOLS/release.py" activate --require-run
 
 ## 迁移 v3 部署中心
 
-请使用**另一台新主机**，保持原有 HTTPS 地址。将原虚拟机作为回退点，不要在旧的非受管目录上覆盖安装。关闭入口，等待已有安装和组件任务结束，记下原来启用的触发器，停止旧进程。导出一致的 SQLite 备份、原环境文件、四个 PEM 文件和签名制品。以下示例使用原有标准路径和 `sqlite3` 工具。每次使用新的私有目录。
+请使用**另一台新主机**，保持原有 HTTPS 地址。将原虚拟机作为回退点，不要在旧的非受管目录上覆盖安装。关闭入口，等待已有安装和组件任务结束，记下原来启用的触发器，停止旧进程。导出一致的 SQLite 备份、原环境文件、四个 PEM 文件和签名制品。请在旧主机上使用已审阅的新源码和 Python 3.10+ 运行导出工具。以下示例使用原有标准路径，每次使用新的私有目录。确认同步进程和引导任务均已结束，导出完成前持续暂停发布及全部写入。
 
 ```bash
 sudo systemctl stop codex-deploy-component-sync.timer codex-deploy-component-sync.path
@@ -148,21 +156,27 @@ sudo systemctl stop codex-deploy.service
 B=/root/center-export
 sudo mkdir -m 0700 "$B"
 sudo install -m 0600 /etc/codex-deploy.env "$B/codex-deploy.env"
-sudo sqlite3 -readonly /opt/codex-deploy/data/deploy.db ".backup '$B/deploy.db'"
 sudo cp -a /opt/codex-deploy/keys /opt/codex-deploy/releases "$B/"
+sudo /usr/bin/python3 -I -B release-tools/center_restore.py \
+  --data-dir /opt/codex-deploy/data --output "$B"
+sudo sha256sum "$B/snapshot.json"
 ```
 
-使用私密加密通道转移备份并独立校验完整性。新主机上的备份目录应归 root 所有，权限为 0700，不含链接。使用原来的 `BASE` 在新源码目录执行。
+`--data-dir` 必须指向已停服的原始数据目录。`--output` 目录里最初只能有 `codex-deploy.env`、`keys/` 和 `releases/`。导出工具在私有副本上读取数据库和现有 WAL 或回滚日志，用 SQLite 备份接口生成并验证独立的 `deploy.db`，再用 `snapshot.json` 一并封存环境文件、密钥和发布历史。工具会拒绝给预先复制的数据库补清单。迁移导出与升级快照应分开保管。
+
+通过私密加密通道转移整个导出目录，通过另一条可信通道传递源端的清单摘要。新主机上的备份目录应归 root 所有，权限为 0700，不含链接。先将第一条命令的结果与可信摘要核对，一致后再使用原来的 `BASE` 在已审阅的新源码目录继续执行。
 
 ```bash
+sudo sha256sum /root/center-export/snapshot.json
 sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight --public-base-url "$BASE" --from-backup /root/center-export
 sudo /usr/bin/python3 -I -B release-tools/center_host.py install --public-base-url "$BASE" --from-backup /root/center-export
 ```
 
-导入程序要求旧版双引号格式的环境文件、匹配的密钥对、独立完整的数据库及已签名的网关和组件清单。保留原密码哈希、主密钥、令牌保护密钥、数据库、可信密钥与验证通过的发布历史。服务路径按新布局重建，额外环境变量不会被带入，请独立审阅并重新应用自定义配置。首次 Web 启动时，正常数据库迁移只作用于新副本。生成新安装命令前，务必先发布匹配的 4.x 网关，重复上述校验，并检查一份旧模板与一个已有客户端。迁移失败时隔离新主机，恢复旧机的服务、原触发器和流量。不能让两套数据库同时对外服务。
+`preflight` 和 `install` 在暂存源码或创建账户前核对封存清单与 SQLite 副本，导入时还会复查暂存数据。旧导出没有清单，或导出目录意外出现 WAL、SHM 或回滚日志时，请从完好的原主机重新导出。导入程序要求旧版双引号格式的环境文件、匹配的密钥对、独立完整的数据库及已签名的网关和组件清单。保留原密码哈希、主密钥、令牌保护密钥、数据库、可信密钥与验证通过的发布历史。服务路径按新布局重建，额外环境变量不会被带入，请独立审阅并重新应用自定义配置。首次 Web 启动时，正常数据库迁移只作用于新副本。生成新安装命令前，务必先发布匹配的 4.x 网关，重复上述校验，并检查一份旧模板与一个已有客户端。迁移失败时隔离新主机，恢复旧机的服务、原触发器和流量。不能让两套数据库同时对外服务。
 
 ## 排障与停用
 
+- 恢复中断或自动恢复失败时，请保持站点离线，确认 Web、写入进程和触发器均已停止。保留 `backups/`、`.restore-data/`、所有 `.restore-*` 暂存目录、`data/` 和原始导出。存在 `.restore-data/` 时工具会阻止继续维护，切勿删除它来强行重试。请在隔离环境恢复已核实匹配的代码和数据库，核对写入记录后再开放访问。若迁移中断，请保留完好的原主机并换用全新的目标环境。
 - 登录失败时核对 HTTPS 域名和路径、Cookie 与反向代理头。出现 502 时检查 `sudo journalctl -u codex-deploy.service -n 60 --no-pager` 和回环健康接口。不要分享未经脱敏的日志。
 - 权限报错时用 `stat` 核对私钥和 SQLite 数据库，检查 `systemctl cat codex-deploy.service`。不要授权 Web 读取发布私钥或改成 root 运行。
 - 用 `--locale zh-CN --help` 或 `--locale en --help` 查看帮助。`CODEX_TG_LANGUAGE` 优先于系统语言，未知语言回退英文。`--json` 保留原有字段名和状态码。

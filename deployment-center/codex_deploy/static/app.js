@@ -57,9 +57,15 @@
   }
 
   // Scope each key and catalog to one provider address. No credentials in browser storage.
+  function enginesWithMode(mode) {
+    return engines.filter(id => providers[id] && providers[id].getMode() === mode)
+      .map(id => id === "codex" ? "Codex" : "Claude Code").join(", ");
+  }
   function updateCredentialsHint() {
-    const configured = byId("codex-provider").value === "login" || byId("api-key").value || byId("claude-api-key").value;
-    byId("credentials-hint").classList.toggle("hidden", !state.bound || Boolean(configured));
+    const unchanged = enginesWithMode(undefined);
+    const disabled = enginesWithMode("unconfigured");
+    showError(byId("credentials-hint"), state.bound && unchanged ? t("home.usingApi", { engines: unchanged }) : "");
+    showError(byId("disable-hint"), disabled ? t("home.disable", { engines: disabled }) : "");
   }
   const providers = {};
   for (const engine of engines) {
@@ -86,23 +92,25 @@
     let endpointChanged = false;
     const isCustom = () => mode.value === "custom";
     const cliLogin = () => codex && mode.value === "login";
-    const address = () => cliLogin() ? "" : isCustom() ? url.value.trim() : official;
-    const getMode = () => cliLogin() || isCustom() || key.value.trim() ? mode.value : "unconfigured";
+    const disabled = () => mode.value === "unconfigured";
+    const needsApi = () => !cliLogin() && !disabled();
+    const address = () => !needsApi() ? "" : isCustom() ? url.value.trim() : official;
+    // JSON omits undefined so a blank key cannot silently revoke an existing binding.
+    const getMode = () => !needsApi() || isCustom() || key.value.trim() ? mode.value : undefined;
     function displayProvider() {
       url.readOnly = !isCustom();
-      url.value = isCustom() || cliLogin() ? "" : official;
+      url.value = isCustom() || !needsApi() ? "" : official;
       byId(`${engine}-warning`).classList.toggle("hidden", !isCustom());
-      if (codex) {
-        byId("codex-login-hint").classList.toggle("hidden", !cliLogin());
-        byId("panel-step-2").querySelectorAll("[data-provider-api]").forEach(node => node.classList.toggle("hidden", cliLogin()));
-        url.disabled = key.disabled = cliLogin();
-      }
+      if (codex) byId("codex-login-hint").classList.toggle("hidden", !cliLogin());
+      mode.closest(".accordion-panel").querySelectorAll("[data-provider-api]")
+        .forEach(node => node.classList.toggle("hidden", !needsApi()));
+      url.disabled = key.disabled = !needsApi();
     }
     function renderSummary() {
       updateCredentialsHint();
       const value = model.value.trim() || model.defaultValue;
       const label = t("provider.summary", { model: value && value !== "default" ? value : t("provider.default"), effort: effort.value });
-      const badge = cliLogin() ? t("provider.login") : !error.textContent && key.value.trim() ? t("provider.configured") : error.textContent ? t("provider.incomplete") : "";
+      const badge = disabled() ? t("provider.disable") : cliLogin() ? t("provider.login") : !error.textContent && key.value.trim() ? t("provider.configured") : error.textContent ? t("provider.incomplete") : "";
       summary.textContent = [badge, label].filter(Boolean).join(" · ");
       summary.classList.toggle("is-configured", Boolean(key.value.trim() && !error.textContent));
     }
@@ -310,7 +318,7 @@
   const botBadge = byId("step1-badge");
   const generate = byId("generate");
   function updateGate() {
-    const blocked = form.dataset.review.split(",").some(engine => providers[engine] && providers[engine].getMode() !== "unconfigured");
+    const blocked = form.dataset.review.split(",").some(engine => providers[engine]?.getMode() && providers[engine].getMode() !== "unconfigured");
     const reason = blocked ? "common.review" : form.dataset.releaseReady !== "true" ? "home.needsRelease"
       : state.deploymentId ? "home.used" : !state.bound ? "home.gate" : "";
     generate.disabled = state.busy || Boolean(reason);
@@ -670,6 +678,9 @@
     updateGate();
     generate.textContent = t("home.saving");
     try {
+      const disabledEngines = enginesWithMode("unconfigured");
+      if (disabledEngines && !await confirmAction(t("deploy.disableTitle", { engines: disabledEngines }),
+        t("deploy.disableBody"), t("deploy.disableConfirm"))) return;
       // Recheck both even when notifications are unavailable or this tab was suspended.
       const reviewedVersion = templateVersion.dataset.version;
       const [latest, settings] = await Promise.all([api("/api/telegram/bind"), api("/api/config/defaults")]);

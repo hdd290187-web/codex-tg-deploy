@@ -1,0 +1,68 @@
+name: Bug report / 缺陷报告
+description: Report a reproducible non-security problem. / 报告可复现的非安全问题。
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Public issue · 公开内容**
+
+        English or Chinese is welcome. For suspected vulnerabilities, stop and check [Security](https://github.com/hdd290187-web/codex-tg-deploy/security). If no private channel is listed, request a contact without details.
+
+        可以使用中文或英文。疑似漏洞请先查看[安全页](https://github.com/hdd290187-web/codex-tg-deploy/security)。若尚无私密渠道，请仅请求联系方式，不要描述漏洞。
+
+        Use synthetic examples. Omit tokens, private URLs, install commands, chat IDs, prompts, personal paths, screenshots of accounts, databases and raw configuration.
+        请用合成示例，不要附令牌、私有网址、安装命令、聊天标识、提示词、个人路径、账号截图、数据库或原始配置。
+  - type: input
+    id: revision
+    attributes:
+      label: Version or commit / 版本或提交
+      description: Check VERSION in the checkout you used. If unknown, say so. / 查看所用源码的 VERSION。无法确认时请注明。
+      placeholder: e.g. v3.2.0 or a short commit ID / 例如 v3.2.0 或提交短哈希
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: Component, OS and architecture, install or upgrade path, Python, engine or browser version, and language as applicable. / 按需提供组件、系统及架构、安装或升级路径、Python、引擎或浏览器版本以及语言。
+      placeholder: Gateway, Debian 12, x86_64, Python 3.11, en
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: Give the shortest sequence in a disposable workspace. Include the starting state and frequency. / 用临时工作区说明起始状态、最短步骤和出现频率。
+      placeholder: |
+        1. Open … / 打开……
+        2. Select … / 选择……
+        3. Observe … / 观察……
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result / 预期结果
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual result / 实际结果
+      description: Include the last successful step and any safe workaround. / 请注明上一步成功的操作及可行的临时办法。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted excerpt (optional) / 脱敏片段（可选）
+      description: A few sanitized lines or an error code only. Leave blank if unsure. / 只贴少量脱敏内容或错误码，不确定时请留空。
+      render: text
+  - type: checkboxes
+    id: public_safety
+    attributes:
+      label: Public posting check / 发布前检查
+      options:
+        - label: I removed sensitive data and vulnerability details, including from the title. / 已检查标题和正文，删除敏感数据和漏洞细节。
+          required: true

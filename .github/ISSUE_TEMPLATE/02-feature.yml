@@ -1,0 +1,65 @@
+name: Feature request / 功能建议
+description: Describe a workflow and a way to check the improvement. / 描述使用场景和验收方法。
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Public issue · 公开内容**
+
+        English or Chinese is welcome. For suspected vulnerabilities, stop and check [Security](https://github.com/hdd290187-web/codex-tg-deploy/security). If no private channel is listed, request a contact without details.
+
+        可以使用中文或英文。疑似漏洞请先查看[安全页](https://github.com/hdd290187-web/codex-tg-deploy/security)。若尚无私密渠道，请仅请求联系方式，不要描述漏洞。
+
+        Use synthetic examples. Omit tokens, private URLs, install commands, chat IDs, prompts, personal paths, screenshots of accounts, databases and raw configuration.
+        请用合成示例，不要附令牌、私有网址、安装命令、聊天标识、提示词、个人路径、账号截图、数据库或原始配置。
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Task and obstacle / 任务和障碍
+      description: Who needs this and where do they get stuck? / 哪类用户在哪一步遇到困难？
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Version or commit / 版本或提交
+      description: Check VERSION in the checkout you used. If unknown, say so. / 查看所用源码的 VERSION。无法确认时请注明。
+      placeholder: e.g. v3.2.0 or a short commit ID / 例如 v3.2.0 或提交短哈希
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: Component, OS and architecture, install or upgrade path, Python, engine or browser version, and language as applicable. / 按需提供组件、系统及架构、安装或升级路径、Python、引擎或浏览器版本以及语言。
+      placeholder: Gateway, Debian 12, x86_64, Python 3.11, en
+    validations:
+      required: true
+  - type: textarea
+    id: current_steps
+    attributes:
+      label: Current steps or workaround / 现有步骤或替代办法
+      description: Show how to reach this point with sample data. If this is a new workflow, describe its starting point. / 用示例数据说明操作过程。全新场景可描述起点。
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome and acceptance check / 期望效果和验收方式
+      description: Give one observable result. Mention permission, language or compatibility constraints where relevant. / 给出一个可观察的结果，按需说明权限、语言或兼容性限制。
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Redacted excerpt (optional) / 脱敏片段（可选）
+      description: A few sanitized lines or an error code only. Leave blank if unsure. / 只贴少量脱敏内容或错误码，不确定时请留空。
+      render: text
+  - type: checkboxes
+    id: public_safety
+    attributes:
+      label: Public posting check / 发布前检查
+      options:
+        - label: I removed sensitive data and vulnerability details, including from the title. / 已检查标题和正文，删除敏感数据和漏洞细节。
+          required: true

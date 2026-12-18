@@ -1,0 +1,6 @@
+# Releases are installed on Linux even if packaged from a Windows checkout.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.webp binary
+*.gif binary

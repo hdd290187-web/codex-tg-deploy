@@ -1,0 +1,20 @@
+name: Request a private contact / 请求私密联系方式
+description: This request is public. Leave out all details. / 这条请求会公开，请勿写明详情。
+title: "Please provide a private reporting channel / 请提供私密报告渠道"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Your username and this request will be public.** Use this only to request a channel. Do not change the title or add details, names, files or links. If identifying yourself would put you at risk, close this form.
+
+        **你的用户名和这条请求都会公开。** 此处只用于请求私密渠道。请勿更改标题或添加细节、姓名、文件或链接。如果公开身份有风险，请关闭此表单。
+
+        Check [Security](https://github.com/hdd290187-web/codex-tg-deploy/security) first for software vulnerabilities. For abuse on GitHub, you may [report directly to GitHub](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam) without posting.
+        软件漏洞请先查看[安全页](https://github.com/hdd290187-web/codex-tg-deploy/security)。GitHub 平台上的滥用行为可[直接向 GitHub 举报](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam)，无需发帖。
+  - type: checkboxes
+    id: contact_only
+    attributes:
+      label: Public request / 公开请求
+      options:
+        - label: Please document a verified private contact. I understand this request is public. / 请公布可核验的私密联系方式。我知道此请求会公开。
+          required: true

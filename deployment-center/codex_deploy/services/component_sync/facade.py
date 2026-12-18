@@ -13,7 +13,7 @@ from .models import (
     CODEX_BASELINE_VERSION,
     resolve_package_attr,
 )
-from .signing import _read_and_verify_manifest
+from .signing import _read_and_verify_manifest, history_directory, matches_record, read_verified_archive
 
 
 class ComponentSyncFacade:
@@ -38,8 +38,35 @@ class ComponentSyncFacade:
         write_fn = resolve_package_attr("atomic_write_bytes", atomic_write_bytes)
         write_fn(self.settings.trigger_path, payload, mode=0o660)
 
+    def _available(self, record: dict[str, Any]) -> bool:
+        try:
+            read_verified_archive(self.settings.release_dir, self.settings.signing_public_key_path, record)
+        except (OSError, RuntimeError):
+            return False
+        return True
+
     def list_history(self, limit: int = 30) -> list[dict[str, Any]]:
-        rows = self.db.list_component_releases(limit=limit)
+        # Retention removes files, never audit rows. Apply the display limit after verification.
+        try:
+            history = history_directory(self.settings.release_dir)
+            remaining = {path.stem.removeprefix("components-") for path in history.glob("components-*.json")}
+        except (OSError, RuntimeError):
+            return []
+        rows: list[dict[str, Any]] = []
+        offset = 0
+        while remaining and len(rows) < limit:
+            page = self.db.list_component_releases(limit=32, offset=offset)
+            for item in page:
+                if item["id"] not in remaining:
+                    continue
+                remaining.remove(item["id"])
+                if self._available(item):
+                    rows.append(item)
+                    if len(rows) == limit:
+                        break
+            if len(page) < 32:
+                break
+            offset += len(page)
         return [
             {
                 "id": str(item["id"]),
@@ -67,44 +94,22 @@ class ComponentSyncFacade:
         jobs = self.db.list_component_sync_jobs(limit=15)
         latest_job = jobs[0] if jobs else None
 
-        manifest = live["manifest"]
-        codex_node = manifest.get("codex") if isinstance(manifest, dict) else None
-        claude_node = manifest.get("claude") if isinstance(manifest, dict) else None
-
-        current_release_id = (
-            str(manifest.get("release_id"))
-            if isinstance(manifest, dict) and manifest.get("release_id")
-            else (str(active["id"]) if active else None)
-        )
-        current_codex = (
-            str(codex_node.get("version"))
-            if isinstance(codex_node, dict) and codex_node.get("version")
-            else (str(active["codex_version"]) if active else None)
-        )
-        current_codex_cli = (
-            str(codex_node.get("cli_version"))
-            if isinstance(codex_node, dict) and codex_node.get("cli_version")
-            else (str(active["codex_cli_version"]) if active else current_codex)
-        )
-        current_claude = (
-            str(claude_node.get("version"))
-            if isinstance(claude_node, dict) and claude_node.get("version")
-            else (str(active["claude_version"]) if active else None)
-        )
-        published_at = (
-            str(manifest.get("published_at"))
-            if isinstance(manifest, dict) and manifest.get("published_at")
-            else None
-        )
-
+        consistent = matches_record(live, active)
+        expected = active is not None or live["present"] or (self.settings.release_dir / "components.json.sig").exists()
+        current = active if consistent else None
+        manifest = live["manifest"] if consistent else None
         alert: dict[str, Any] | None = None
-        if live["present"] and not live["signature_valid"]:
+        if expected and not consistent:
+            invalid_signature = live["present"] and not live["signature_valid"]
             alert = {
                 "level": "error",
-                "status": "SIGNATURE_INVALID",
+                "status": "SIGNATURE_INVALID" if invalid_signature else "STATE_MISMATCH",
                 "job_id": None,
                 "action": "verify",
-                "summary": "线上 releases/components.json Ed25519 签名校验失败，请检查文件完整性或回退至历史稳定快照。",
+                "summary": (
+                    "线上 releases/components.json Ed25519 签名校验失败，请检查文件完整性或回退至历史稳定快照。"
+                    if invalid_signature else "线上组件清单与数据库激活记录不一致，请运行组件同步服务核对。"
+                ),
                 "candidate_codex_version": None,
                 "candidate_claude_version": None,
                 "checks": [],
@@ -132,16 +137,16 @@ class ComponentSyncFacade:
 
         return {
             "current": {
-                "release_id": current_release_id,
-                "codex_version": current_codex,
-                "codex_cli_version": current_codex_cli,
-                "claude_version": current_claude,
-                "published_at": published_at,
-                "manifest_sha256": live["sha256"] or (str(active["manifest_sha256"]) if active else None),
+                "release_id": current["id"] if current else None,
+                "codex_version": current["codex_version"] if current else None,
+                "codex_cli_version": current["codex_cli_version"] if current else None,
+                "claude_version": current["claude_version"] if current else None,
+                "published_at": manifest.get("published_at") if manifest else None,
+                "manifest_sha256": live["sha256"],
                 "manifest_present": bool(live["present"]),
-                "signature_valid": bool(live["signature_valid"]),
-                "source": str(active["source"]) if active else None,
-                "activated_at": int(active["activated_at"]) if active and active["activated_at"] is not None else None,
+                "signature_valid": consistent,
+                "source": current["source"] if current else None,
+                "activated_at": current["activated_at"] if current else None,
             },
             "baseline": {
                 "codex_version": CODEX_BASELINE_VERSION,
@@ -166,7 +171,7 @@ class ComponentSyncFacade:
         record = self.db.get_component_release(target_id)
         if record is None:
             raise KeyError("目标组件版本不存在")
-        if not str(record.get("archive_path") or "").strip():
+        if not self._available(record):
             raise ValueError("目标组件版本缺少可回退的归档快照")
         job = self.db.create_component_sync_job(
             "rollback",

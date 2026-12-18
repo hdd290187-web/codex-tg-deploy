@@ -2,15 +2,20 @@
 from __future__ import annotations
 
 import base64
+import json
+import sqlite3
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from ...db import Database
-from ...security import redact
+from ...security import atomic_write_bytes, redact
 from .models import (
+    LOG,
     ComponentCandidate,
     SandboxVerifier,
     SyncOutcome,
@@ -20,10 +25,21 @@ from .models import (
 )
 from .sandbox import IsolatedSandboxVerifier
 from .signing import (
+    LIVE_FILES,
+    PENDING_SWITCH,
+    _ensure_public_dir,
     _exclusive_file_lock,
     _read_and_verify_manifest,
-    sign_and_publish_manifest,
-    verify_and_restore_archive,
+    _read_file,
+    archive_paths,
+    matches_record,
+    read_verified_archive,
+    restore_saved_pair,
+    save_live_pair,
+    saved_pair,
+    sign_and_archive_manifest,
+    sync_directory,
+    write_live_pair,
 )
 from .upstream import HttpUpstreamFetcher
 
@@ -63,10 +79,134 @@ class ComponentSyncEngine:
         base_id = f"{stamp}-codex-{candidate.codex.version}-claude-{candidate.claude.version}"
         if (
             self.db.get_component_release(base_id) is None
-            and not (self.history_dir / f"components-{base_id}.json").exists()
+            and not any(path.exists() for path in archive_paths(self.release_dir, base_id))
         ):
             return base_id
         return f"{base_id}-{uuid.uuid4().hex[:6]}"
+
+    @property
+    def _intent(self) -> Path:
+        return self.release_dir / PENDING_SWITCH
+
+    def _record_intent(self, job_id: str | None, previous: str | None, target: str, publish: bool) -> None:
+        # Only the signer can write here. Retention takes .gateway-release.lock
+        # first and then checks this intent, so it cannot prune either side.
+        if self._intent.exists():
+            raise RuntimeError("上次组件切换尚未恢复")
+        payload = {"job": job_id, "previous": previous, "target": target, "publish": publish}
+        atomic_write_bytes(self._intent, json.dumps(payload).encode("utf-8"), mode=0o600)
+        sync_directory(self.release_dir)
+        if (self.release_dir / ".gateway-release.lock").exists():
+            self._intent.unlink()
+            raise RuntimeError("发布目录正在维护，请稍后重试")
+
+    def _clear_intent(self) -> None:
+        for path in saved_pair(self.release_dir):
+            path.unlink(missing_ok=True)
+        self._intent.unlink()
+        sync_directory(self.release_dir)
+
+    def _reconcile(self) -> bool:
+        """Run under the signer lock, before fetching anything, even for an idle queue.
+
+        SQLite commits ACTIVE and SUCCEEDED together. A signed but uncommitted
+        pointer must never be promoted on the strength of its signature alone.
+        Return whether a pending switch was already committed.
+        """
+        active = self.db.active_component_release()
+        active_id = str(active["id"]) if active else None
+        live = self.verify_release_files()
+        consistent = matches_record(live, active)
+        if not self._intent.exists():
+            if active is None:
+                if live["present"] or (self.release_dir / "components.json.sig").exists():
+                    raise RuntimeError("组件清单缺少数据库激活记录，已停止自动切换")
+                return False
+            if consistent:
+                return False
+            # A torn pair from an earlier release of the signer has no intent.
+            self._record_intent(None, active_id, str(active["id"]), False)
+
+        intent = json.loads(_read_file(self._intent, 4096))
+        target = str(intent["target"])
+        job_id = intent["job"]
+        job = self.db.get_component_sync_job(job_id) if job_id else None
+        if job_id and job is None:
+            raise RuntimeError("组件切换缺少对应任务，已停止自动切换")
+        committed = job is not None and job["status"] == "SUCCEEDED"
+        if active_id != (target if committed else intent["previous"]) or (
+            committed and job is not None and job["published_release_id"] != target
+        ):
+            raise RuntimeError("组件切换记录与数据库不一致，已停止自动切换")
+        if active and not consistent:
+            if job and not committed and any(path.exists() for path in saved_pair(self.release_dir)):
+                restore_saved_pair(self.release_dir, self.public_key_path, active)
+            else:
+                pair = read_verified_archive(self.release_dir, self.public_key_path, active)
+                write_live_pair(self.release_dir, *pair)
+            if not matches_record(self.verify_release_files(), active):
+                raise RuntimeError("恢复组件快照后核对失败")
+        if not committed:
+            self._discard_uncommitted(target, publish=intent["publish"], empty=active is None)
+        if job and job["status"] == "RUNNING":
+            self.db.finish_component_sync_job(job_id, "FAILED", error_summary="组件切换中断，已恢复至上次提交状态")
+        self._clear_intent()
+        return committed
+
+    def _discard_uncommitted(self, target: str, *, publish: bool, empty: bool) -> None:
+        if not publish and not empty:
+            return
+        archive = archive_paths(self.release_dir, target)
+        if empty:
+            # Interrupted first activation. Only remove files owned by this switch.
+            for name, source in zip(LIVE_FILES, archive, strict=True):
+                path = self.release_dir / name
+                if path.exists():
+                    if _read_file(path) != _read_file(source):
+                        raise RuntimeError("首次发布中断，组件文件与待撤销归档不一致")
+                    path.unlink()
+            sync_directory(self.release_dir)
+        if publish:
+            # Never remove a rollback target or an archive already owned by SQLite.
+            if self.db.get_component_release(target) is not None:
+                raise RuntimeError("待撤销的组件归档已有数据库记录")
+            for path in archive:
+                path.unlink(missing_ok=True)
+            if self.history_dir.exists():
+                sync_directory(self.history_dir)
+
+    @contextmanager
+    def _switch(self, jid: str, target: str, *, publish: bool) -> Iterator[sqlite3.Connection]:
+        _ensure_public_dir(self.release_dir)
+        previous = self.db.active_component_release()
+        if publish and (
+            self.db.get_component_release(target) or any(path.exists() for path in archive_paths(self.release_dir, target))
+        ):
+            raise RuntimeError("组件归档快照已存在")
+        self._record_intent(jid, str(previous["id"]) if previous else None, target, publish)
+        try:
+            with self.db.component_transaction() as conn:
+                # Stage the release and job in SQLite before exposing any new live bytes.
+                yield conn
+                active = self.db.active_component_release(connection=conn)
+                if not active or active["id"] != target:
+                    raise RuntimeError("组件激活记录与目标不一致")
+                pair = read_verified_archive(self.release_dir, self.public_key_path, active)
+                if previous:
+                    save_live_pair(self.release_dir, self.public_key_path, previous)
+                write_live_pair(self.release_dir, *pair)
+                if not matches_record(self.verify_release_files(), active):
+                    raise RuntimeError("组件切换后清单、签名与数据库不一致")
+        except Exception:
+            if self._reconcile():
+                return  # SQLite committed but closing the transaction reported an error.
+            raise
+        # The commit is final. A failed unlink is retried on the next signer run
+        # and must never turn an already committed job into a FAILED job.
+        try:
+            self._clear_intent()
+        except OSError:
+            LOG.warning("组件已提交，待下次同步清理切换记录")
 
     def _is_already_live(self, candidate: ComponentCandidate) -> str | None:
         read_fn = resolve_package_attr("_read_and_verify_manifest", _read_and_verify_manifest)
@@ -110,7 +250,7 @@ class ComponentSyncEngine:
 
         active = self.db.active_component_release()
         manifest_rid = str(manifest.get("release_id") or "")
-        if active is not None and str(active["id"]) == manifest_rid:
+        if matches_record(live, active):
             return manifest_rid
         return None
 
@@ -131,6 +271,7 @@ class ComponentSyncEngine:
             self.db.mark_component_sync_job_running(jid)
 
         try:
+            self._reconcile()
             candidate = self.upstream_fetcher.fetch_latest(
                 codex_version=codex_version,
                 claude_version=claude_version,
@@ -237,43 +378,46 @@ class ComponentSyncEngine:
 
         try:
             release_id = self._build_release_id(candidate)
-            manifest_bytes, manifest_sha256, signature, archive_rel = sign_and_publish_manifest(
-                release_id=release_id,
-                candidate=candidate,
-                release_dir=self.release_dir,
-                history_dir=self.history_dir,
-                private_key_path=self.private_key_path,
-                public_key_path=self.public_key_path,
-            )
-            now = int(time.time())
-            self.db.upsert_component_release(
-                release_id=release_id,
-                codex_version=candidate.codex.version,
-                codex_cli_version=candidate.codex.cli_version,
-                claude_version=candidate.claude.version,
-                manifest_json=manifest_bytes.decode("utf-8"),
-                manifest_sha256=manifest_sha256,
-                signature_b64=base64.b64encode(signature).decode("ascii"),
-                archive_path=archive_rel,
-                status="ACTIVE",
-                source=candidate.source,
-                verification_summary=report.summary,
-                created_at=now,
-                activated_at=now,
-            )
-            summary = (
-                f"已自动签名发布组件快照 {release_id}"
-                f"（Codex {candidate.codex.version} / Claude {candidate.claude.version}）"
-            )
-            self.db.finish_component_sync_job(
-                jid,
-                "SUCCEEDED",
-                candidate_codex_version=candidate.codex.version,
-                candidate_claude_version=candidate.claude.version,
-                published_release_id=release_id,
-                log_summary=summary,
-                checks=check_dicts,
-            )
+            with self._switch(jid, release_id, publish=True) as conn:
+                manifest_bytes, manifest_sha256, signature, archive_rel = sign_and_archive_manifest(
+                    release_id=release_id,
+                    candidate=candidate,
+                    release_dir=self.release_dir,
+                    history_dir=self.history_dir,
+                    private_key_path=self.private_key_path,
+                    public_key_path=self.public_key_path,
+                )
+                now = int(time.time())
+                self.db.upsert_component_release(
+                    connection=conn,
+                    release_id=release_id,
+                    codex_version=candidate.codex.version,
+                    codex_cli_version=candidate.codex.cli_version,
+                    claude_version=candidate.claude.version,
+                    manifest_json=manifest_bytes.decode("utf-8"),
+                    manifest_sha256=manifest_sha256,
+                    signature_b64=base64.b64encode(signature).decode("ascii"),
+                    archive_path=archive_rel,
+                    status="ACTIVE",
+                    source=candidate.source,
+                    verification_summary=report.summary,
+                    created_at=now,
+                    activated_at=now,
+                )
+                summary = (
+                    f"已自动签名发布组件快照 {release_id}"
+                    f"（Codex {candidate.codex.version} / Claude {candidate.claude.version}）"
+                )
+                self.db.finish_component_sync_job(
+                    jid,
+                    "SUCCEEDED",
+                    connection=conn,
+                    candidate_codex_version=candidate.codex.version,
+                    candidate_claude_version=candidate.claude.version,
+                    published_release_id=release_id,
+                    log_summary=summary,
+                    checks=check_dicts,
+                )
             return SyncOutcome(
                 job_id=jid,
                 action="check",
@@ -342,35 +486,31 @@ class ComponentSyncEngine:
             )
 
         try:
-            verify_and_restore_archive(
-                release_id=release_id,
-                archive_path=str(record["archive_path"]),
-                expected_sha256=str(record["manifest_sha256"]),
-                release_dir=self.release_dir,
-                public_key_path=self.public_key_path,
-            )
-            self.db.activate_component_release(release_id)
+            self._reconcile()
+            with self._switch(jid, release_id, publish=False) as conn:
+                self.db.activate_component_release(release_id, connection=conn)
 
-            checks = [
-                VerificationCheck(
-                    name="rollback_signature_and_hash",
-                    passed=True,
-                    detail=f"归档快照 {release_id} Ed25519 验签与 SHA-256 校验通过并已原子切换",
+                checks = [
+                    VerificationCheck(
+                        name="rollback_signature_and_hash",
+                        passed=True,
+                        detail=f"归档快照 {release_id} Ed25519 验签与 SHA-256 校验通过并已切换",
+                    )
+                ]
+                summary = (
+                    f"已回退至组件快照 {release_id}"
+                    f"（Codex {record['codex_version']} / Claude {record['claude_version']}）"
                 )
-            ]
-            summary = (
-                f"已回退至组件快照 {release_id}"
-                f"（Codex {record['codex_version']} / Claude {record['claude_version']}）"
-            )
-            self.db.finish_component_sync_job(
-                jid,
-                "SUCCEEDED",
-                candidate_codex_version=str(record["codex_version"]),
-                candidate_claude_version=str(record["claude_version"]),
-                published_release_id=release_id,
-                log_summary=summary,
-                checks=[c.to_dict() for c in checks],
-            )
+                self.db.finish_component_sync_job(
+                    jid,
+                    "SUCCEEDED",
+                    connection=conn,
+                    candidate_codex_version=str(record["codex_version"]),
+                    candidate_claude_version=str(record["claude_version"]),
+                    published_release_id=release_id,
+                    log_summary=summary,
+                    checks=[c.to_dict() for c in checks],
+                )
             return SyncOutcome(
                 job_id=jid,
                 action="rollback",
@@ -414,6 +554,7 @@ class ComponentSyncEngine:
         outcomes: list[SyncOutcome] = []
         lock_fn = resolve_package_attr("_exclusive_file_lock", _exclusive_file_lock)
         with lock_fn(self.lock_path):
+            self._reconcile()
             while True:
                 job = self.db.claim_next_pending_sync_job()
                 if job is None:

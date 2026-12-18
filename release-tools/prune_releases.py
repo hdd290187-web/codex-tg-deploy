@@ -94,6 +94,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--apply", action="store_true", help=parser.t("prune.apply"))
     args = parser.parse_args(raw)
     with release_lock(args.release_dir) if args.apply else nullcontext():
+        # The signer creates this intent before checking our lock. Even after a
+        # crash, keep both the old and proposed archives until SQLite is reconciled.
+        pending = args.release_dir / ".component-sync.pending"
+        if args.apply and check_path(pending):
+            raise ToolError("release.busy", path=pending)
         retained, gateway, components, history = plan(
             args.release_dir, keep=args.keep, keep_components=args.keep_components
         )

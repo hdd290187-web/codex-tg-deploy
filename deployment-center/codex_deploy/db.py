@@ -8,6 +8,8 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Final
 
@@ -1196,6 +1198,18 @@ class Database:
         finally:
             conn.close()
 
+    @contextmanager
+    def component_transaction(self, connection: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
+        """Commit the ACTIVE pointer and its job result together, or join the caller's transaction."""
+        if connection is not None:
+            if not connection.in_transaction:
+                raise RuntimeError("组件事务未开启")
+            yield connection
+            return
+        with self._lock, closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
     def upsert_component_release(
         self,
         *,
@@ -1212,68 +1226,60 @@ class Database:
         verification_summary: str = "",
         created_at: int | None = None,
         activated_at: int | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         now = created_at if created_at is not None else int(time.time())
         active_ts = activated_at if activated_at is not None else (now if status == "ACTIVE" else None)
-        with self._lock:
-            conn = self.connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                if status == "ACTIVE":
-                    conn.execute(
-                        "UPDATE component_releases SET status='ARCHIVED' WHERE status='ACTIVE' AND id!=?",
-                        (release_id,),
-                    )
+        with self.component_transaction(connection) as conn:
+            if status == "ACTIVE":
                 conn.execute(
-                    """INSERT INTO component_releases(
-                        id, codex_version, codex_cli_version, claude_version,
-                        manifest_json, manifest_sha256, signature_b64, archive_path,
-                        status, source, verification_summary, created_at, activated_at
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        codex_version=excluded.codex_version,
-                        codex_cli_version=excluded.codex_cli_version,
-                        claude_version=excluded.claude_version,
-                        manifest_json=excluded.manifest_json,
-                        manifest_sha256=excluded.manifest_sha256,
-                        signature_b64=excluded.signature_b64,
-                        archive_path=excluded.archive_path,
-                        status=excluded.status,
-                        source=excluded.source,
-                        verification_summary=excluded.verification_summary,
-                        activated_at=excluded.activated_at""",
-                    (
-                        release_id,
-                        codex_version,
-                        codex_cli_version,
-                        claude_version,
-                        manifest_json,
-                        manifest_sha256,
-                        signature_b64,
-                        archive_path,
-                        status,
-                        source,
-                        redact(verification_summary),
-                        now,
-                        active_ts,
-                    ),
+                    "UPDATE component_releases SET status='ARCHIVED' WHERE status='ACTIVE' AND id!=?",
+                    (release_id,),
                 )
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
-            finally:
-                conn.close()
+            conn.execute(
+                """INSERT INTO component_releases(
+                    id, codex_version, codex_cli_version, claude_version,
+                    manifest_json, manifest_sha256, signature_b64, archive_path,
+                    status, source, verification_summary, created_at, activated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    codex_version=excluded.codex_version,
+                    codex_cli_version=excluded.codex_cli_version,
+                    claude_version=excluded.claude_version,
+                    manifest_json=excluded.manifest_json,
+                    manifest_sha256=excluded.manifest_sha256,
+                    signature_b64=excluded.signature_b64,
+                    archive_path=excluded.archive_path,
+                    status=excluded.status,
+                    source=excluded.source,
+                    verification_summary=excluded.verification_summary,
+                    activated_at=excluded.activated_at""",
+                (
+                    release_id,
+                    codex_version,
+                    codex_cli_version,
+                    claude_version,
+                    manifest_json,
+                    manifest_sha256,
+                    signature_b64,
+                    archive_path,
+                    status,
+                    source,
+                    redact(verification_summary),
+                    now,
+                    active_ts,
+                ),
+            )
 
-    def list_component_releases(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_component_releases(self, limit: int = 30, *, offset: int = 0) -> list[dict[str, Any]]:
         conn = self.connect()
         try:
             rows = conn.execute(
                 """SELECT id, codex_version, codex_cli_version, claude_version,
                           manifest_json, manifest_sha256, signature_b64, archive_path,
                           status, source, verification_summary, created_at, activated_at
-                   FROM component_releases ORDER BY created_at DESC, rowid DESC LIMIT ?""",
-                (limit,),
+                   FROM component_releases ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?""",
+                (limit, offset),
             ).fetchall()
             return [dict(row) for row in rows]
         finally:
@@ -1293,9 +1299,8 @@ class Database:
         finally:
             conn.close()
 
-    def active_component_release(self) -> dict[str, Any] | None:
-        conn = self.connect()
-        try:
+    def active_component_release(self, *, connection: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        with nullcontext(connection) if connection is not None else closing(self.connect()) as conn:
             row = conn.execute(
                 """SELECT id, codex_version, codex_cli_version, claude_version,
                           manifest_json, manifest_sha256, signature_b64, archive_path,
@@ -1304,30 +1309,20 @@ class Database:
                    ORDER BY activated_at DESC, created_at DESC LIMIT 1"""
             ).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
-    def activate_component_release(self, release_id: str) -> None:
+    def activate_component_release(
+        self, release_id: str, *, connection: sqlite3.Connection | None = None
+    ) -> None:
         now = int(time.time())
-        with self._lock:
-            conn = self.connect()
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                existing = conn.execute("SELECT id FROM component_releases WHERE id=?", (release_id,)).fetchone()
-                if not existing:
-                    conn.rollback()
-                    raise KeyError(f"component release not found: {release_id}")
-                conn.execute("UPDATE component_releases SET status='ARCHIVED' WHERE status='ACTIVE'")
-                conn.execute(
-                    "UPDATE component_releases SET status='ACTIVE', activated_at=? WHERE id=?",
-                    (now, release_id),
-                )
-                conn.commit()
-            except BaseException:
-                conn.rollback()
-                raise
-            finally:
-                conn.close()
+        with self.component_transaction(connection) as conn:
+            existing = conn.execute("SELECT id FROM component_releases WHERE id=?", (release_id,)).fetchone()
+            if not existing:
+                raise KeyError(f"component release not found: {release_id}")
+            conn.execute("UPDATE component_releases SET status='ARCHIVED' WHERE status='ACTIVE'")
+            conn.execute(
+                "UPDATE component_releases SET status='ACTIVE', activated_at=? WHERE id=?",
+                (now, release_id),
+            )
 
     def create_component_sync_job(
         self,
@@ -1441,36 +1436,36 @@ class Database:
         error_summary: str | None = None,
         log_summary: str = "",
         checks: list[dict[str, Any]] | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         now = int(time.time())
         checks_json = json.dumps(_safe_checks(checks or []), ensure_ascii=False, separators=(",", ":"))
-        with self._lock:
-            conn = self.connect()
-            try:
-                conn.execute(
-                    """UPDATE component_sync_jobs SET
-                        status=?,
-                        candidate_codex_version=COALESCE(?, candidate_codex_version),
-                        candidate_claude_version=COALESCE(?, candidate_claude_version),
-                        published_release_id=?,
-                        error_summary=?,
-                        log_summary=?,
-                        checks_json=?,
-                        started_at=COALESCE(started_at, ?),
-                        completed_at=?
-                       WHERE id=?""",
-                    (
-                        status,
-                        candidate_codex_version,
-                        candidate_claude_version,
-                        published_release_id,
-                        redact(error_summary or "")[:1000] or None,
-                        redact(log_summary)[:4000],
-                        checks_json,
-                        now,
-                        now,
-                        job_id,
-                    ),
-                )
-            finally:
-                conn.close()
+        with self.component_transaction(connection) as conn:
+            updated = conn.execute(
+                """UPDATE component_sync_jobs SET
+                    status=?,
+                    candidate_codex_version=COALESCE(?, candidate_codex_version),
+                    candidate_claude_version=COALESCE(?, candidate_claude_version),
+                    published_release_id=?,
+                    error_summary=?,
+                    log_summary=?,
+                    checks_json=?,
+                    started_at=COALESCE(started_at, ?),
+                    completed_at=?
+                   WHERE id=? AND (? OR status='RUNNING')""",
+                (
+                    status,
+                    candidate_codex_version,
+                    candidate_claude_version,
+                    published_release_id,
+                    redact(error_summary or "")[:1000] or None,
+                    redact(log_summary)[:4000],
+                    checks_json,
+                    now,
+                    now,
+                    job_id,
+                    connection is None,
+                ),
+            )
+            if connection is not None and updated.rowcount != 1:
+                raise RuntimeError("组件发布任务已失效")

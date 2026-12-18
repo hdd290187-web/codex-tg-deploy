@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import os
+import stat
 import sys
 import threading
 from collections.abc import Callable
@@ -92,9 +94,25 @@ class ActivityLock:
         self.close()
 
 
+def _open_activity_file(path: Path) -> IO[bytes]:
+    # Lock one regular inode. A pipe must never block a worker or its updater.
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if path.is_symlink():
+        raise RuntimeError("UNSAFE_STATE_LOCK")
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, path.lstat()):
+            raise RuntimeError("UNSAFE_STATE_LOCK")
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _acquire_posix(lock_path: Path, *, exclusive: bool) -> ActivityLock | None:
     assert _fcntl is not None
-    handle = lock_path.open("a", encoding="utf-8")
+    handle = _open_activity_file(lock_path)
     flags = (_fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH) | _fcntl.LOCK_NB
     try:
         _fcntl.flock(handle, flags)
@@ -111,7 +129,7 @@ def _acquire_posix(lock_path: Path, *, exclusive: bool) -> ActivityLock | None:
 
 def _acquire_windows(lock_path: Path, *, exclusive: bool) -> ActivityLock | None:
     if sys.platform == "win32":
-        handle = lock_path.open("a+b")
+        handle = _open_activity_file(lock_path)
         try:
             osfhandle = msvcrt.get_osfhandle(handle.fileno())
             overlapped = _Overlapped()
@@ -150,7 +168,7 @@ def _acquire_fallback(lock_path: Path, *, exclusive: bool) -> ActivityLock | Non
                 return None
             state[0] += 1
 
-    handle = lock_path.open("a+b")
+    handle = _open_activity_file(lock_path)
 
     def _release() -> None:
         with _FALLBACK_GUARD:

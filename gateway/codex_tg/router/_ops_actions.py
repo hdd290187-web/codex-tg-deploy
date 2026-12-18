@@ -487,16 +487,21 @@ async def execute_ops_confirm(
         if backup_identity(ctx, name) != entry.payload["identity"]:
             await ctx.edit_keyboard(chat_id, message_id, t("backup.missing"), [])
             return
-        try:
-            before = await asyncio.to_thread(ctx.backups.restore, name, entry.chat_id, entry.owner_id)
-        except Exception as exc:
-            await ctx.edit_keyboard(
-                chat_id, message_id, t("backup.restore_failed", error=humanize_error(exc, ctx.sanitizer)), []
-            )
+        activity = acquire_activity(ctx.config.database_path.parent, exclusive=True)
+        if activity is None:
+            await ctx.edit_keyboard(chat_id, message_id, t("backup.busy"), [])
             return
+        with activity:
+            try:
+                before = await asyncio.to_thread(ctx.backups.restore, name, entry.chat_id, entry.owner_id)
+            except Exception as exc:
+                await ctx.edit_keyboard(
+                    chat_id, message_id, t("backup.restore_failed", error=humanize_error(exc, ctx.sanitizer)), []
+                )
+                return
 
-        ctx.invalidate_interactions()
-        reload_warnings = await _reload_after_backup_restore(ctx)
+            ctx.invalidate_interactions()
+            reload_warnings = await _reload_after_backup_restore(ctx)
         if ctx.backups.preserved_locations:
             reload_warnings.append(t("runtime.backup_preserved", count=ctx.backups.preserved_locations))
         warn_suffix = (t("backup.warnings") + t("common.separator").join(reload_warnings)) if reload_warnings else ""

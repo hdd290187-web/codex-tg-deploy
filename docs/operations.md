@@ -41,6 +41,8 @@ sudo python3 -I installer/self_host.py check
 
 Keep `/opt/codex-tg/data/backup.key` separate from exported snapshots. The key is required to open them. Managed chat snapshots exclude the root environment and live inbox key. They do not rewind task history, artifacts, project files or CLI session contents. A restore can bring back earlier credentials and group permissions. Recheck both before resuming. Snapshots from the old root installation and their keys stay in the protected migration backup. Do not copy old keys over the managed key.
 
+New encrypted Gateway backups also preserve the template versions used for three-way merges. Restoring one replaces saved language, time zone and endpoint verification preferences with those in the backup. Older backups may lack the merge base. The restore drops any stale base for that engine, so review differences before the next template sync. Restoring settings does not rewind the live Telegram inbox cursor. Wait for tasks and deliveries to finish before requesting a restore.
+
 ## Upgrade from an older version
 
 1. Record the working version, service identity, configured providers and enabled engines. Check `/tasks`, `/files` and `/syncconfig status`. Finish active tasks and pending deliveries. Secure an independent, restorable host backup. Allow space for another release and at least two copies of the data.

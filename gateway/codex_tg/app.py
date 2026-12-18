@@ -23,6 +23,7 @@ from ._bootstrap import (
     start_engines_resilient,
     sync_initial_config_templates,
 )
+from .activity import acquire_activity
 from .backups import Backups
 from .batches import Batches
 from .boundaries import topic_root
@@ -411,6 +412,11 @@ class Gateway:
             await self._start()
 
     async def _start(self) -> None:
+        # Give the host manager an existing service-owned lock inode before
+        # readiness, even on a brand-new installation with no active workspace.
+        startup_lock = acquire_activity(self.data_dir)
+        if startup_lock is not None:
+            startup_lock.close()
         self.bot = await self.telegram.get_me()
         hook = await self.telegram.get_webhook_info()
         if hook.get("url") != "":

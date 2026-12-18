@@ -139,6 +139,8 @@ class Backups:
             "codex-config": codex_home / "config.toml",
             "claude-settings": self.data / "claude" / "settings.json",
             "config-state": self.data / "config-template-state" / "state.json",
+            "codex-template-base": self.data / "config-template-state" / "codex.toml",
+            "claude-template-base": self.data / "config-template-state" / "claude.json",
             "prompt": self.data / "codex-pre-instructions.txt",
             "environment": self.environment,
         }
@@ -206,6 +208,7 @@ class Backups:
                 "reason": reason,
                 "tables": tables,
                 "meta": meta,
+                "complete_preferences": True,
                 "files": files,
             },
             ensure_ascii=False,
@@ -342,6 +345,11 @@ class Backups:
         saved_files = saved.get("files")
         if not isinstance(saved_files, dict):
             raise ValueError(t("runtime.backup_manifest"))
+        if "config-state" in saved_files:
+            # A legacy snapshot may predate saved merge bases. The currently
+            # installed bases may be newer than the restored state and could
+            # silently hide edits. Treat missing bases as first-sync inputs.
+            saved_files = {"codex-template-base": None, "claude-template-base": None, **saved_files}
         for name, encoded in saved_files.items():
             if name not in paths:
                 raise ValueError(t("runtime.backup_unknown"))
@@ -417,6 +425,11 @@ class Backups:
                         values,
                     )
 
+            if saved.get("complete_preferences") is True:
+                # Legacy format-1 snapshots did not capture all three namespaces.
+                # Never clear unrelated inbox offsets, migration flags or job state.
+                conn.execute("DELETE FROM meta WHERE key GLOB 'endpoint_state:*' "
+                             "OR key GLOB 'locale:*' OR key GLOB 'timezone:*'")
             for row in saved.get("meta", []):
                 key = str(row.get("key", ""))
                 if key.startswith(("endpoint_state:", "locale:", "timezone:")):

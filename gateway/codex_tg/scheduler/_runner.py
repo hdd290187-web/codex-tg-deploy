@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+from ..activity import acquire_activity
 from ..boundaries import checked_upload
 from ..credentials import endpoint_ready
 from ..engine.protocol import (
@@ -358,59 +359,34 @@ async def run_workspace_worker(
                     await asyncio.wait_for(scheduler.stop_event.wait(), 1.0)
                 continue
 
-            task = await scheduler.storage.tasks.aclaim_next(workspace_key=workspace_key)
-            if task is None:
-                event.clear()
-                if await scheduler.storage.tasks.aqueue_count(workspace_key=workspace_key) > 0:
-                    continue
-                try:
-                    await asyncio.wait_for(event.wait(), timeout=scheduler._worker_idle_timeout)
-                except (asyncio.TimeoutError, TimeoutError):
-                    if (
-                        not scheduler.is_workspace_inflight(workspace_key)
-                        and workspace_key not in scheduler._pending_compacts
-                        and await scheduler.storage.tasks.aqueue_count(workspace_key=workspace_key)
-                        == 0
-                    ):
-                        return
+            # Keep maintenance out from the instant of claiming through terminal
+            # persistence, delivery and any follow-up compaction. Separate shared
+            # descriptors allow other Topics to run concurrently.
+            activity = acquire_activity(scheduler.storage.db.path.parent)
+            if activity is None:
+                with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                    await asyncio.wait_for(scheduler.stop_event.wait(), 0.25)
                 continue
-
-            tid = int(task["id"])
-            ws_engine = str(task.get("engine") or "")
-            if not ws_engine:
-                ws_rec = scheduler.workspace_manager.get_workspace(workspace_key)
-                ws_engine = ws_rec.engine if ws_rec is not None else ""
-            scheduler._inflight_tasks[workspace_key] = (tid, ws_engine)
-            try:
-                with workspace_scope(scheduler.storage, workspace_key):
-                    if not authorized_task(scheduler, task):
-                        await scheduler.storage.tasks.afail(tid, t("runtime.revoked"), interrupted=True)
-                        continue
-                    if not scheduler.registry.get(ws_engine):
-                        await scheduler.storage.tasks.afail(tid, t("runtime.missing_engine"), interrupted=True)
-                        continue
-                    await execute_scheduled_task(
-                        scheduler=scheduler,
-                        running_task_cls=running_task_cls,
-                        workspace_key=workspace_key,
-                        task=task,
-                        record_usage=scheduler._record_usage,
-                        record_detail=scheduler._record_detail,
-                    )
-            except Exception as exc:
-                # Early setup errors must not strand a RUNNING claim and block the entire lane.
-                await scheduler.storage.tasks.afail(tid, humanize_error(exc, scheduler.sanitizer))
-                logger.warning("Task %s setup failed: %s", tid, type(exc).__name__)
-            finally:
-                scheduler._inflight_tasks.pop(workspace_key, None)
-            if workspace_key in scheduler._pending_compacts:
-                scheduler._pending_compacts.discard(workspace_key)
-                raw_topic = task.get("topic_id")
-                topic_id = int(raw_topic) if raw_topic is not None else None
-                if not authorized_task(scheduler, task):
+            with activity:
+                task = await scheduler.storage.tasks.aclaim_next(workspace_key=workspace_key)
+                if task is not None:
+                    await _run_claimed_task(scheduler, workspace_key, running_task_cls, logger, task)
                     continue
-                with workspace_scope(scheduler.storage, workspace_key):
-                    await scheduler._run_deferred_compact(workspace_key, int(task["chat_id"]), topic_id)
+
+            # Never hold the shared lock while waiting on an idle queue.
+            event.clear()
+            if await scheduler.storage.tasks.aqueue_count(workspace_key=workspace_key) > 0:
+                continue
+            try:
+                await asyncio.wait_for(event.wait(), timeout=scheduler._worker_idle_timeout)
+            except (asyncio.TimeoutError, TimeoutError):
+                if (
+                    not scheduler.is_workspace_inflight(workspace_key)
+                    and workspace_key not in scheduler._pending_compacts
+                    and await scheduler.storage.tasks.aqueue_count(workspace_key=workspace_key)
+                    == 0
+                ):
+                    return
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -422,3 +398,45 @@ async def run_workspace_worker(
     finally:
         if scheduler._workers.get(workspace_key) is asyncio.current_task():
             scheduler._workers.pop(workspace_key, None)
+
+
+async def _run_claimed_task(
+    scheduler: Any, workspace_key: str, running_task_cls: type[Any], logger: logging.Logger,
+    task: dict[str, Any],
+) -> None:
+    tid = int(task["id"])
+    ws_engine = str(task.get("engine") or "")
+    if not ws_engine:
+        ws_rec = scheduler.workspace_manager.get_workspace(workspace_key)
+        ws_engine = ws_rec.engine if ws_rec is not None else ""
+    scheduler._inflight_tasks[workspace_key] = (tid, ws_engine)
+    try:
+        with workspace_scope(scheduler.storage, workspace_key):
+            if not authorized_task(scheduler, task):
+                await scheduler.storage.tasks.afail(tid, t("runtime.revoked"), interrupted=True)
+                return
+            if not scheduler.registry.get(ws_engine):
+                await scheduler.storage.tasks.afail(tid, t("runtime.missing_engine"), interrupted=True)
+                return
+            await execute_scheduled_task(
+                scheduler=scheduler,
+                running_task_cls=running_task_cls,
+                workspace_key=workspace_key,
+                task=task,
+                record_usage=scheduler._record_usage,
+                record_detail=scheduler._record_detail,
+            )
+    except Exception as exc:
+        # Early setup errors must not strand a RUNNING claim and block the entire lane.
+        await scheduler.storage.tasks.afail(tid, humanize_error(exc, scheduler.sanitizer))
+        logger.warning("Task %s setup failed: %s", tid, type(exc).__name__)
+    finally:
+        scheduler._inflight_tasks.pop(workspace_key, None)
+    if workspace_key in scheduler._pending_compacts:
+        scheduler._pending_compacts.discard(workspace_key)
+        raw_topic = task.get("topic_id")
+        topic_id = int(raw_topic) if raw_topic is not None else None
+        if not authorized_task(scheduler, task):
+            return
+        with workspace_scope(scheduler.storage, workspace_key):
+            await scheduler._run_deferred_compact(workspace_key, int(task["chat_id"]), topic_id)

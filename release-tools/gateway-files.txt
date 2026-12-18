@@ -107,6 +107,7 @@ codex_tg/updater/locales/en.json
 codex_tg/updater/locales/zh-CN.json
 codex_tg/updater/messages.py
 codex_tg/updater/migrate_helper.py
+codex_tg/updater/mode_guard.py
 codex_tg/updater/models.py
 codex_tg/updater/probe.py
 codex_tg/updater/recovery.py

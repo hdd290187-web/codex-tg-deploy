@@ -13,6 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
+from ..activity import acquire_activity
 from ..boundaries import checked_upload
 from ..context_history import record_compaction
 from ..credentials import Credentials
@@ -543,8 +544,12 @@ class TaskScheduler:
             raise ValueError(t("runtime.revoked"))
         engine = self.registry.require(workspace.engine)
         cwd = self.workspace_manager.checked_directory(workspace.cwd, workspace=workspace)
-        res = await engine.compact(workspace.session_id, cwd=cwd)
-        await self._record_compaction(workspace_key, engine.engine_id, workspace.session_id, res)
+        activity = acquire_activity(self.storage.db.path.parent)
+        if activity is None:
+            raise ValueError(t("update.maintenance"))
+        with activity:
+            res = await engine.compact(workspace.session_id, cwd=cwd)
+            await self._record_compaction(workspace_key, engine.engine_id, workspace.session_id, res)
         return CompactDispatchResult(
             deferred=False, result=res, detail=self.sanitizer.sanitize(res.detail)
         )

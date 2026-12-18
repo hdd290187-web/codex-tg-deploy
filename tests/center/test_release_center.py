@@ -65,7 +65,9 @@ def test_cli_help_and_subcommands_are_localized(
     tool: ModuleType, locale: str, heading: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cases = (
-        [[]] if tool is not component_sync_cli else [[], ["sync"], ["check"], ["verify"], ["rollback"], ["bootstrap"]]
+        [[]]
+        if tool is not component_sync_cli
+        else [[], ["sync"], ["scheduled"], ["check"], ["verify"], ["rollback"], ["bootstrap"]]
     )
     for commands in cases:
         with pytest.raises(SystemExit) as exc:
@@ -167,6 +169,7 @@ def test_staged_center_imports_from_an_isolated_checkout(tmp_path: Path, monkeyp
     assert {name[8:] for name in material if name.startswith("gateway/")} == gateway_archive.FILES
     assert {
         "codex_tg/boundaries.py",
+        "codex_tg/updater/legacy_preferences.py",
         "codex_tg/updater/local_credentials.py",
         "codex_tg/updater/update_request.py",
         "systemd/codex-tg-update-request.socket",
@@ -286,12 +289,19 @@ def test_service_accounts_and_static_download_boundaries() -> None:
     assert "User=codex-deploy\n" in web and "EnvironmentFile=/etc/codex-deploy.env" in web
     assert "InaccessiblePaths=/opt/codex-deploy/keys/release-private.pem" in web
     assert "ReadWritePaths=/opt/codex-deploy/data\n" in web
-    for worker, action in ((center_source.WORKER, "sync"), (center_source.BOOTSTRAP, "bootstrap")):
+    for worker, action in (
+        (center_source.WORKER, "sync --no-empty-check"),
+        (center_source.SCHEDULED, "scheduled"),
+        (center_source.BOOTSTRAP, "bootstrap"),
+    ):
         unit = (systemd / worker).read_text("utf8")
         assert "User=codex-deploy-sync\n" in unit and "EnvironmentFile=" not in unit
         assert "InaccessiblePaths=/opt/codex-deploy/keys/config-template-private.pem /etc/codex-deploy.env" in unit
         assert "SupplementaryGroups=codex-deploy-data" in unit and "ProtectSystem=strict" in unit
-        assert "User=root" not in unit and f"component_sync_cli.py {action}" in unit
+        assert "User=root" not in unit and f"component_sync_cli.py {action}\n" in unit
+        assert f"Requires={center_source.PROBES[0]}\n" in unit and "CODEX_DEPLOY_ISOLATED_PROBE=1" in unit
+        assert "ReadWritePaths=/opt/codex-deploy/data /opt/codex-deploy/releases\n" in unit
+        assert "NoNewPrivileges=true" in unit and "UMask=0007" in unit
     nginx = (ROOT / "deployment-center/nginx-location.conf").read_text("utf8")
     assert "disable_symlinks on" in nginx and "$proxy_add_x_forwarded_for" not in nginx
     assert "zone=codex_deploy_login:" in (ROOT / "release-tools/nginx-http.conf").read_text("utf8")
@@ -617,6 +627,6 @@ def test_isolation_failure_never_runs_a_local_probe_or_signs(
     assert f"ListenStream={probe.SOCKET}\n" in socket_unit and "SocketMode=0600" in socket_unit
     assert "DynamicUser=yes" in sandbox and "EnvironmentFile=" not in sandbox and "StandardInput=socket" in sandbox
     assert "InaccessiblePaths=/opt/codex-deploy/keys /opt/codex-deploy/data /opt/codex-deploy/releases" in sandbox
-    for worker in (center_source.WORKER, center_source.BOOTSTRAP):
+    for worker in (center_source.WORKER, center_source.SCHEDULED, center_source.BOOTSTRAP):
         unit = (units / worker).read_text("utf8")
         assert f"Requires={center_source.PROBES[0]}\n" in unit and "CODEX_DEPLOY_ISOLATED_PROBE=1" in unit

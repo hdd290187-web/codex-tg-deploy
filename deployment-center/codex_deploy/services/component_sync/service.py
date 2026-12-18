@@ -555,7 +555,11 @@ class ComponentSyncEngine:
     ) -> list[SyncOutcome]:
         outcomes: list[SyncOutcome] = []
         lock_fn = resolve_package_attr("_exclusive_file_lock", _exclusive_file_lock)
-        with lock_fn(self.lock_path):
+        # A timer overlapping a check or rollback must not wait for it to
+        # finish and then mistake the drained queue for an idle schedule.
+        with lock_fn(self.lock_path, blocking=not check_if_empty) as acquired:
+            if not acquired:
+                return []
             self._reconcile()
             self.db.fail_interrupted_component_jobs()
             while True:

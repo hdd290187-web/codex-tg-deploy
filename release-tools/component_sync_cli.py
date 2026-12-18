@@ -101,8 +101,11 @@ def build_parser(locale: str = "en") -> argparse.ArgumentParser:
             super().__init__(locale=locale, **kwargs)
 
     sub = parser.add_subparsers(dest="command", required=True, parser_class=CommandParser)
-    for name in ("sync", "check", "rollback", "bootstrap", "verify"):
-        command = sub.add_parser(name, help=parser.t("sync." + name), description=parser.t("sync." + name))
+    for name in ("sync", "scheduled", "check", "rollback", "bootstrap", "verify"):
+        # The existing localized empty-queue check description applies only to the scheduled job.
+        key = {"sync": "empty", "scheduled": "sync"}.get(name, name)
+        help_text = parser.t("sync." + key)
+        command = sub.add_parser(name, help=help_text, description=help_text)
         command.add_argument(
             "--json", action="store_true", dest="as_json", default=argparse.SUPPRESS, help=parser.t("sync.json")
         )
@@ -161,11 +164,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     engine = _build_engine(args)
 
-    if args.command == "sync":
-        outcomes = engine.process_pending_jobs(
-            check_if_empty=not args.no_empty_check,
-            requested_by="systemd",
-        )
+    if args.command in {"sync", "scheduled"}:
+        # A trigger is just a wakeup, even if it survived a failed commit. Keep
+        # --no-empty-check as a compatible spelling of the queue-only default.
+        outcomes = engine.process_pending_jobs(check_if_empty=args.command == "scheduled")
         _emit([item.to_dict() for item in outcomes], as_json=args.as_json, locale=locale)
         return 1 if any(_outcome_exit_code(item, allow_blocked=True) != 0 for item in outcomes) else 0
 

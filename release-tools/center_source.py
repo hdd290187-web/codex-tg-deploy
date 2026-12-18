@@ -18,10 +18,14 @@ from release_i18n import ToolError
 SOURCE = Path(__file__).resolve().parents[1]
 WEB = "codex-deploy.service"
 WORKER = "codex-deploy-component-sync.service"
+SCHEDULED = "codex-deploy-component-scheduled.service"
 BOOTSTRAP = "codex-deploy-component-bootstrap.service"
 TRIGGERS = ("codex-deploy-component-sync.path", "codex-deploy-component-sync.timer")
 PROBES = ("codex-deploy-component-probe.socket", "codex-deploy-component-probe@.service")
-UNITS = (WEB, WORKER, BOOTSTRAP, *TRIGGERS, *PROBES)
+SIGNERS = (WORKER, SCHEDULED, BOOTSTRAP)
+UNITS = (WEB, *SIGNERS, *TRIGGERS, *PROBES)
+# Verified versions from before each split legitimately lack these units.
+LATER_UNITS = (SCHEDULED, *PROBES)
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 
@@ -63,7 +67,19 @@ def source_files(source: Path, *, historical: bool = False) -> tuple[str, dict[s
     """Only deploy explicitly listed runtime files. Ignore checkout state, caches and the demo."""
     data: dict[str, bytes] = {}
     for filename, prefix in (("center-files.txt", ""), ("gateway-files.txt", "gateway/")):
-        for name in read_file(source / "release-tools" / filename).decode("ascii").splitlines():
+        names = read_file(source / "release-tools" / filename).decode("ascii").splitlines()
+        # The allowlisted timer names its one fixed companion. Never follow an
+        # arbitrary Unit= or add it to the digest of a pre-split installation.
+        timer = f"deployment-center/systemd/{TRIGGERS[1]}"
+        companion = f"deployment-center/systemd/{SCHEDULED}"
+        if (
+            not prefix
+            and timer in names
+            and companion not in names
+            and f"Unit={SCHEDULED}".encode() in read_file(source / timer).splitlines()
+        ):
+            names.append(companion)
+        for name in names:
             if not re.fullmatch(r"[a-zA-Z0-9_@./-]+", name) or name.startswith("/") or ".." in name.split("/"):
                 raise ToolError("file.invalid", path=filename)
             path = source / (prefix + name)

@@ -45,6 +45,7 @@ deployment-center/requirements.txt
 deployment-center/systemd/codex-deploy-component-bootstrap.service
 deployment-center/systemd/codex-deploy-component-probe.socket
 deployment-center/systemd/codex-deploy-component-probe@.service
+deployment-center/systemd/codex-deploy-component-scheduled.service
 deployment-center/systemd/codex-deploy-component-sync.path
 deployment-center/systemd/codex-deploy-component-sync.service
 deployment-center/systemd/codex-deploy-component-sync.timer

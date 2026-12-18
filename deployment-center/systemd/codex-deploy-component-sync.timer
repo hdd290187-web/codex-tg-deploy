@@ -5,7 +5,7 @@ Description=Daily upstream Codex & Claude Code component check for Codex TG Depl
 OnCalendar=*-*-* 04:15:00 UTC
 RandomizedDelaySec=15m
 Persistent=true
-Unit=codex-deploy-component-sync.service
+Unit=codex-deploy-component-scheduled.service
 
 [Install]
 WantedBy=timers.target

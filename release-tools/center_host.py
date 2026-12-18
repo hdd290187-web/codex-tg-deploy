@@ -44,8 +44,9 @@ from center_restore import (  # noqa: E402
     verify_export,
 )
 from center_source import (  # noqa: E402
-    BOOTSTRAP,
-    PROBES,
+    LATER_UNITS,
+    SCHEDULED,
+    SIGNERS,
     SOURCE,
     SYSTEM_PATH,
     TRIGGERS,
@@ -178,7 +179,16 @@ def _active(unit: str) -> bool:
         check=False,
         env={"PATH": SYSTEM_PATH, "LANG": "C.UTF-8"},
     )
-    return result.stdout.strip() in {"active", "activating", "reloading", "deactivating"}
+    state = result.stdout.strip()
+    if state in {"active", "activating", "reloading", "deactivating", "refreshing", "maintenance"}:
+        return True
+    # A missing unit on first install or an older version is normal. A bus
+    # error must not be interpreted as permission to switch under a signer.
+    if unit in (*TRIGGERS, *SIGNERS) and not (
+        result.returncode in {3, 4} and state in {"inactive", "failed", "unknown"}
+    ):
+        raise ToolError("host.command", step="systemctl is-active " + unit, code=result.returncode)
+    return False
 
 
 def _check_platform() -> None:
@@ -194,8 +204,8 @@ def _check_platform() -> None:
         raise ToolError("host.platform")
 
 
-def _verify_managed_source(path: Path) -> str:
-    """The versioned directory, its manifest and its recorded digest must agree."""
+def _verify_managed_source(path: Path, *, original_units: bool = False) -> tuple[str, dict[str, bytes]]:
+    """Verify the retained source and return its digest and matching installable units."""
     _admin(path, directory=True)
     _admin(path / "source.sha256")
     version, files = source_files(path, historical=True)
@@ -206,7 +216,46 @@ def _verify_managed_source(path: Path) -> str:
         or read_file(path / "source.sha256", 64) != digest.encode("ascii")
     ):
         raise ToolError("host.conflict", path=path)
-    return digest
+    return digest, _version_units(path, files, original=original_units)
+
+
+def _version_units(target: Path, files: dict[str, bytes], *, original: bool) -> dict[str, bytes]:
+    """Use only sealed units. Never revive the old shared service's empty-queue fallback."""
+    units: dict[str, bytes] = {}
+    for unit in UNITS:
+        name = f"deployment-center/systemd/{unit}"
+        if name in files:
+            units[unit] = files[name]
+        elif unit not in LATER_UNITS or check_path(target / name):
+            raise ToolError("host.conflict", path=target / name)
+    if original or SCHEDULED in units:
+        return units
+
+    # The pre-split CLI accepts --no-empty-check but has no scheduled command.
+    # Keep its permissions, calendar and code intact. Only the gated timer job
+    # may use that CLI's old bare sync. Nothing in versions/ is rewritten.
+    worker = units[WORKER]
+    timer = TRIGGERS[1]
+    old_target = f"Unit={WORKER}".encode()
+    command = b"component_sync_cli.py sync\n"
+    if command in worker:
+        if (
+            b"--no-empty-check" not in files.get("release-tools/component_sync_cli.py", b"")
+            or old_target not in units[timer].splitlines()
+            or worker.count(b"ExecStart=") != 1
+            or worker.count(b"[Unit]\n") != 1
+        ):
+            raise ToolError("host.conflict", path=target / "deployment-center/systemd")
+        units[WORKER] = worker.replace(command, b"component_sync_cli.py sync --no-empty-check\n")
+        units[timer] = units[timer].replace(old_target, f"Unit={SCHEDULED}".encode())
+        conditions = b"".join(
+            f"ExecCondition=/usr/bin/systemctl --quiet {verb} {timer}\n".encode()
+            for verb in ("is-enabled", "is-active")
+        )
+        units[SCHEDULED] = worker.replace(b"[Unit]\n", b"[Unit]\nRefuseManualStart=yes\n").replace(
+            b"ExecStart=", conditions + b"ExecStart="
+        )
+    return units
 
 
 def preflight(layout: Layout, url: str | None) -> Path | None:
@@ -226,17 +275,20 @@ def preflight(layout: Layout, url: str | None) -> Path | None:
     if current:
         if not layout.env.exists():
             raise ToolError("host.conflict", path=layout.env)
-        _verify_managed_source(current)
+        # Accept the intact pre-upgrade set or the complete compatibility set,
+        # never a mixture with a permissive queue worker and a new timer.
+        _, expected = _verify_managed_source(current, original_units=not (layout.units / SCHEDULED).exists())
     for unit in UNITS:
         path = layout.units / unit
         _admin(path)
         if (not managed and (path.exists() or _active(unit))) or (layout.units / f"{unit}.d").exists():
             raise ToolError("host.conflict", path=path)
         if current:
-            prior = current / "deployment-center/systemd" / unit
-            if unit in PROBES and not check_path(prior) and not path.exists():
+            if unit not in expected:
+                if path.exists() or _active(unit):
+                    raise ToolError("host.conflict", path=path)
                 continue
-            if read_file(path) != read_file(prior):
+            if read_file(path) != expected[unit]:
                 raise ToolError("host.conflict", path=path)
     for folder in (base / "data", base / "releases"):
         check_path(folder, directory=True)
@@ -413,15 +465,14 @@ def check_install(layout: Layout, current: Path, locale: str) -> None:
 def _switch(layout: Layout, target: Path) -> None:
     if target.parent != layout.root / "versions" or not check_path(target, directory=True):
         raise ToolError("host.conflict", path=target)
-    _admin(target, directory=True)
+    _, units = _verify_managed_source(target)
     components = read_components(layout.root / "releases")
     for name in UNITS:
-        source = target / "deployment-center/systemd" / name
-        if name in PROBES and not check_path(source):
-            # Rolling back to a verified snapshot predating the two isolated probe units.
+        if name not in units:
+            # Remove units absent from this verified version before reloading systemd.
             (layout.units / name).unlink(missing_ok=True)
         else:
-            atomic_write(layout.units / name, read_file(source))
+            atomic_write(layout.units / name, units[name])
     temp = layout.root / (".next-" + uuid.uuid4().hex)
     temp.symlink_to(target.relative_to(layout.root), target_is_directory=True)
     try:
@@ -481,7 +532,7 @@ def _snapshot_receipt(layout: Layout, backup: Path, target: Path, files: FileSet
         r"[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+", target.name
     ):
         raise ToolError("host.conflict", path=target)
-    digest = _verify_managed_source(target)
+    digest, _ = _verify_managed_source(target)
     if read_file(backup / "version", 128) != target.name.encode("ascii"):
         raise ToolError("host.snapshot_invalid", path=backup)
     pair = {} if legacy else {name: file_record(backup / name) for name in COMPONENT_FILES}
@@ -722,17 +773,18 @@ def activate(layout: Layout, current: Path | None, target: Path, locale: str, re
     if restore is not None and (current is None or snapshot_target(layout, restore.name) != (restore, target)):
         raise ToolError("host.snapshot_invalid", path=restore)
     triggers = [unit for unit in TRIGGERS if current and _active(unit)]
-    if triggers:
-        execute(["systemctl", "stop", *triggers])
     resume = True
     try:
-        if _active(WORKER) or _active(BOOTSTRAP):
+        if triggers:
+            # A multi-unit stop may fail after stopping only some triggers.
+            execute(["systemctl", "stop", *triggers])
+        if any(_active(unit) for unit in SIGNERS):
             raise ToolError("host.busy")
         previous = None
         if current:
             resume = False
-            execute(["systemctl", "stop", WEB])
             try:
+                execute(["systemctl", "stop", WEB])
                 previous = snapshot(layout, current)
                 print(text("host.backup", locale, path=previous))
             except BaseException:

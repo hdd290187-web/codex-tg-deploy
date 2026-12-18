@@ -366,6 +366,7 @@ def test_nginx_and_systemd_privilege_isolation_static_regression() -> None:
     expected_units = (
         "codex-deploy.service",
         "codex-deploy-component-sync.service",
+        "codex-deploy-component-scheduled.service",
         "codex-deploy-component-sync.timer",
         "codex-deploy-component-sync.path",
     )
@@ -388,7 +389,7 @@ def test_nginx_and_systemd_privilege_isolation_static_regression() -> None:
     assert "Type=oneshot" in sync_unit
     assert "release-private.pem" in sync_unit
     assert "/opt/codex-deploy/releases" in sync_unit
-    assert "component_sync_cli.py sync" in sync_unit
+    assert "component_sync_cli.py sync --no-empty-check\n" in sync_unit
 
     path_unit = (systemd_dir / "codex-deploy-component-sync.path").read_text(encoding="utf-8")
     assert "PathModified=/opt/codex-deploy/data/component-sync.trigger" in path_unit
@@ -396,7 +397,16 @@ def test_nginx_and_systemd_privilege_isolation_static_regression() -> None:
 
     timer_unit = (systemd_dir / "codex-deploy-component-sync.timer").read_text(encoding="utf-8")
     assert "OnCalendar=" in timer_unit
-    assert "Unit=codex-deploy-component-sync.service" in timer_unit
+    assert "Unit=codex-deploy-component-scheduled.service\n" in timer_unit
+    assert "Unit=codex-deploy-component-sync.service" not in timer_unit
+    scheduled = (systemd_dir / "codex-deploy-component-scheduled.service").read_text(encoding="utf-8")
+    assert "RefuseManualStart=yes" in scheduled and "[Install]" not in scheduled
+    for condition in ("is-enabled", "is-active"):
+        assert f"ExecCondition=/usr/bin/systemctl --quiet {condition} codex-deploy-component-sync.timer\n" in scheduled
+    assert "component_sync_cli.py scheduled\n" in scheduled
+    for unit in (sync_unit, scheduled):
+        assert unit.count("ExecStart=") == 1
+    assert "scheduled" not in path_unit and "scheduled" not in sync_unit
 
 
 def _whl_entry(filename: str, seed: str, *, yanked: bool = False, packagetype: str = "bdist_wheel") -> dict[str, Any]:

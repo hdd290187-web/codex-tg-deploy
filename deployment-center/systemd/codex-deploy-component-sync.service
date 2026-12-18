@@ -1,5 +1,5 @@
 [Unit]
-Description=Codex TG upstream component checks and signing
+Description=Codex TG queued component checks and rollbacks
 After=network-online.target codex-deploy-component-probe.socket
 Requires=codex-deploy-component-probe.socket
 Wants=network-online.target
@@ -12,7 +12,7 @@ SupplementaryGroups=codex-deploy-data
 WorkingDirectory=/opt/codex-deploy/current
 Environment=CODEX_DEPLOY_ISOLATED_PROBE=1
 Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-ExecStart=/opt/codex-deploy/current/.venv/bin/python -I -B /opt/codex-deploy/current/release-tools/component_sync_cli.py sync
+ExecStart=/opt/codex-deploy/current/.venv/bin/python -I -B /opt/codex-deploy/current/release-tools/component_sync_cli.py sync --no-empty-check
 TimeoutStartSec=1200
 UMask=0007
 NoNewPrivileges=true

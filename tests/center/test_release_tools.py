@@ -295,9 +295,13 @@ def test_component_sync_cli_bootstrap_verify_sync_and_rollback(
     assert verify_out["signature_valid"] is True
     assert verify_out["release_id"] == v1_release_id
 
-    # 3) sync with newer upstream v2
+    # 3) Only the opt-in timer checks v2 when no Web request is queued.
     fetcher.candidate = cand_v2
+    before = list(fetcher.calls)
     assert component_sync_cli.main([*common, "sync"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert fetcher.calls == before
+    assert component_sync_cli.main([*common, "scheduled"]) == 0
     sync_out = json.loads(capsys.readouterr().out)
     assert len(sync_out) == 1 and sync_out[0]["status"] == "SUCCEEDED"
     assert sync_out[0]["codex_version"] == "0.174.0"

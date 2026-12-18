@@ -58,6 +58,75 @@ def _publish(worker: ComponentSyncEngine, version: str) -> str:
     return result.release_id
 
 
+@pytest.mark.parametrize("action", ["check", "rollback"])
+def test_trigger_io_failure_never_leaves_an_executable_request(
+    worker: ComponentSyncEngine, center_client: TestClient, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    target = _publish(worker, "0.173.0")
+    current = _publish(worker, "0.174.0")
+    original = _pair(worker)
+    earlier = worker.db.list_component_sync_jobs()
+    headers = {"X-CSRF-Token": login_and_get_csrf(center_client)}
+
+    def failed(_self: ComponentSyncFacade, job_id: str, requested: str) -> None:
+        assert requested == action
+        # A signer woken by a late write failure cannot see the uncommitted request.
+        assert worker.db.get_component_sync_job(job_id) is None
+        raise OSError("synthetic trigger failure not for display")
+
+    monkeypatch.setattr(ComponentSyncFacade, "_touch_trigger", failed)
+    reply = center_client.post(f"/codex-deploy/api/components/{action}", headers=headers,
+                               json={"release_id": target} if action == "rollback" else {})
+    assert reply.status_code == 503 and "synthetic" not in reply.text
+    assert reply.json()["detail"]["code"] == "component.triggerFailed"
+    assert worker.db.list_component_sync_jobs() == earlier
+    assert _restart(worker).process_pending_jobs() == []
+    _assert_active(worker, current, original)
+
+
+def test_acknowledgement_lost_after_trigger_commit_reports_the_actual_job(
+    worker: ComponentSyncEngine, center_settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    web = ComponentSyncFacade(worker.db, center_settings)
+    original = worker.db.component_transaction
+
+    @contextmanager
+    def lost_response(connection: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
+        with original(connection) as conn:
+            yield conn
+        if connection is None:
+            raise sqlite3.OperationalError("synthetic commit acknowledgement lost")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.db, "component_transaction", lost_response)
+        job = web.request_check()
+    assert job["status"] == "PENDING" and job == worker.db.get_component_sync_job(job["id"])
+    results = _restart(worker).process_pending_jobs()
+    assert len(results) == 1 and results[0].job_id == job["id"]
+    assert _restart(worker).process_pending_jobs() == []
+
+
+@pytest.mark.parametrize("action", ["check", "rollback"])
+def test_signer_marks_orphaned_claim_before_intent_failed_without_replaying(
+    worker: ComponentSyncEngine, center_settings: Settings, action: str,
+) -> None:
+    previous = _publish(worker, "0.173.0")
+    current = _publish(worker, "0.174.0")
+    original = _pair(worker)
+    facade = ComponentSyncFacade(worker.db, center_settings)
+    job = facade.request_rollback(previous) if action == "rollback" else facade.request_check()
+    claimed = worker.db.claim_next_pending_sync_job()
+    assert claimed is not None and claimed["id"] == job["id"] and claimed["status"] == "RUNNING"
+    assert _restart(worker).process_pending_jobs() == []
+    failed = worker.db.get_component_sync_job(job["id"])
+    assert failed and failed["status"] == "FAILED" and failed["completed_at"]
+    assert failed["error_summary"] == "COMPONENT_SYNC_INTERRUPTED"
+    assert facade.get_status()["pending_jobs"] == 0
+    assert _restart(worker).process_pending_jobs() == []
+    assert worker.db.get_component_sync_job(job["id"]) == failed
+    _assert_active(worker, current, original)
+
+
 def _pair(worker: ComponentSyncEngine) -> tuple[bytes, bytes]:
     root = worker.release_dir
     return (root / "components.json").read_bytes(), (root / "components.json.sig").read_bytes()
@@ -288,11 +357,20 @@ def test_committed_job_survives_late_failure_and_restart(
     worker.upstream_fetcher = StaticUpstreamFetcher(make_component_candidate("0.174.0"))
     transaction = worker.db.component_transaction
 
+    lost_publish_ack = False
+
     @contextmanager
     def lost_ack(connection: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
+        nonlocal lost_publish_ack
         with transaction(connection) as conn:
             yield conn
-        if connection is None:
+            # The job creation and stale-job cleanup transactions also run before
+            # activation. Inject a lost acknowledgement only for the actual switch.
+            switched = conn.execute(
+                "SELECT 1 FROM component_releases WHERE status='ACTIVE' AND id<>?", (previous,),
+            ).fetchone() is not None
+        if connection is None and switched:
+            lost_publish_ack = True
             raise sqlite3.OperationalError("synthetic failure after commit")
 
     def cleanup_error() -> None:
@@ -312,6 +390,7 @@ def test_committed_job_survives_late_failure_and_restart(
             assert worker.run_check_job().status == "SUCCEEDED"
     job = worker.db.latest_component_sync_job()
     assert job and job["status"] == "SUCCEEDED" and job["published_release_id"] != previous
+    assert lost_publish_ack == (failure == "after_commit")
     before = _pair(worker)
     restarted = _restart(worker)
     assert restarted.process_pending_jobs() == []

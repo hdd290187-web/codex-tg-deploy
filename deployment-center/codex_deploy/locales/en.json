@@ -207,7 +207,7 @@
   "deploy.discardHint": "This command cannot be shown again. It remains valid until claimed or expired. Starting over does not stop an installation.",
   "deploy.wait": "Run the reviewed installer on the target host. Its first report will appear here.",
   "deploy.check": "Check the target host and the last reported stage before retrying.",
-  "deploy.done": "Open the bot, send /start, then ask it to summarize local changes in your workspace. Look for a completed task and its result.",
+  "deploy.done": "Open the Bot in a private chat and send /start. Check /status and /diagnose. Complete CLI sign-in or configure the provider on the host before the first task. Model requests may incur charges.",
   "deploy.expired": "This command expired. Create a new one to continue.",
   "deploy.failed": "Could not create a command. Check the binding and release status.",
   "deploy.WAITING": "Awaiting claim",
@@ -423,5 +423,7 @@
   "home.disable": "This command will disable host credentials for {engines}.",
   "deploy.disableTitle": "Disable {engines} on the target host?",
   "deploy.disableBody": "Running this installer will deactivate the selected bindings. It will stop if an affected task is unfinished. Historical credential revisions stay on the host. Leave the key blank under the official provider to keep a binding.",
-  "deploy.disableConfirm": "Create command to disable access"
+  "deploy.disableConfirm": "Create command to disable access",
+  "component.triggerFailed": "The request was not queued. Check the trigger directory and service permissions before retrying.",
+  "component.requestUnknown": "The queue could not be checked. Review the latest job and active version before submitting again."
 }

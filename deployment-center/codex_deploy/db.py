@@ -1332,25 +1332,22 @@ class Database:
         target_release_id: str | None = None,
         status: str = "PENDING",
         job_id: str | None = None,
+        connection: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         now = int(time.time())
         jid = job_id or uuid.uuid4().hex[:16]
         started_at = now if status == "RUNNING" else None
-        with self._lock:
-            conn = self.connect()
-            try:
-                conn.execute(
-                    """INSERT INTO component_sync_jobs(
-                        id, action, target_release_id, requested_by, status,
-                        created_at, started_at, checks_json, log_summary
-                    ) VALUES(?, ?, ?, ?, ?, ?, ?, '[]', '')""",
-                    (jid, action, target_release_id, requested_by, status, now, started_at),
-                )
-                row = conn.execute("SELECT * FROM component_sync_jobs WHERE id=?", (jid,)).fetchone()
-                assert row is not None
-                return _decode_job_row(row)
-            finally:
-                conn.close()
+        with self.component_transaction(connection) as conn:
+            conn.execute(
+                """INSERT INTO component_sync_jobs(
+                    id, action, target_release_id, requested_by, status,
+                    created_at, started_at, checks_json, log_summary
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, '[]', '')""",
+                (jid, action, target_release_id, requested_by, status, now, started_at),
+            )
+            row = conn.execute("SELECT * FROM component_sync_jobs WHERE id=?", (jid,)).fetchone()
+            assert row is not None
+            return _decode_job_row(row)
 
     def get_component_sync_job(self, job_id: str) -> dict[str, Any] | None:
         conn = self.connect()
@@ -1380,6 +1377,16 @@ class Database:
             return [_decode_job_row(row) for row in rows]
         finally:
             conn.close()
+
+    def fail_interrupted_component_jobs(self, *, except_id: str | None = None) -> None:
+        """Only the exclusive signer calls this after reconciling any recorded switch."""
+        with self.component_transaction() as conn:
+            conn.execute(
+                """UPDATE component_sync_jobs SET status='FAILED', completed_at=?,
+                   error_summary='COMPONENT_SYNC_INTERRUPTED', log_summary='COMPONENT_SYNC_INTERRUPTED'
+                   WHERE status='RUNNING' AND (? IS NULL OR id<>?)""",
+                (int(time.time()), except_id, except_id),
+            )
 
     def claim_next_pending_sync_job(self) -> dict[str, Any] | None:
         now = int(time.time())

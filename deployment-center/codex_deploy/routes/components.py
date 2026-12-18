@@ -1,6 +1,7 @@
 """Platform component auto-tracking status, manual check trigger, and rollback routes."""
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -37,7 +38,12 @@ async def trigger_component_check(
     request: Request,
     _session: AuthSession = Depends(require_csrf),
 ) -> dict[str, Any]:
-    job = get_component_sync(request).request_check(requested_by="web")
+    try:
+        job = get_component_sync(request).request_check(requested_by="web")
+    except OSError:
+        raise api_error(503, "component.triggerFailed") from None
+    except sqlite3.Error:
+        raise api_error(503, "component.requestUnknown") from None
     return {"ok": True, "job": job}
 
 
@@ -49,6 +55,10 @@ async def trigger_component_rollback(
 ) -> dict[str, Any]:
     try:
         job = get_component_sync(request).request_rollback(body.release_id, requested_by="web")
+    except OSError:
+        raise api_error(503, "component.triggerFailed") from None
+    except sqlite3.Error:
+        raise api_error(503, "component.requestUnknown") from None
     except KeyError:
         raise api_error(404, "error.notFound") from None
     except ValueError:

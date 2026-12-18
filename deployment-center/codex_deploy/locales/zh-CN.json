@@ -207,7 +207,7 @@
   "deploy.discardHint": "离开后无法再次查看本条命令。它在领取或过期前仍然有效，重新开始不会停止正在进行的安装。",
   "deploy.wait": "在目标主机运行检查过的安装脚本。收到首次回报后，此处将显示进度。",
   "deploy.check": "重试前请检查目标主机和最后回报的安装阶段。",
-  "deploy.done": "打开 Bot 发送 /start，再让它汇总工作区的本地改动。收到任务完成状态及结果即表示首次任务成功。",
+  "deploy.done": "请私聊 Bot 发送 /start，再用 /status 和 /diagnose 检查状态。首次任务前，请在主机上完成 CLI 登录或配置服务商。模型调用可能产生费用。",
   "deploy.expired": "命令已过期，请重新生成。",
   "deploy.failed": "无法生成命令。请检查 Bot 绑定和发布状态。",
   "deploy.WAITING": "待领取",
@@ -423,5 +423,7 @@
   "home.disable": "执行安装命令将停用主机上 {engines} 的凭据。",
   "deploy.disableTitle": "在目标主机上停用 {engines}？",
   "deploy.disableBody": "执行安装命令将停用所选引擎的现有绑定。有未完成的相关任务时，安装将中止。历史凭据版本仍保存在主机上。如需保留绑定，请选择官方服务并将密钥留空。",
-  "deploy.disableConfirm": "生成停用凭据的安装命令"
+  "deploy.disableConfirm": "生成停用凭据的安装命令",
+  "component.triggerFailed": "请求未入队。请检查触发文件目录和服务权限后重试。",
+  "component.requestUnknown": "无法核实请求状态。请先核对最近的任务和当前版本，再决定是否重新提交。"
 }

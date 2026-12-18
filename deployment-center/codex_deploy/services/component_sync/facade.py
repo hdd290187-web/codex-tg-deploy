@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from typing import Any
 
@@ -159,10 +160,28 @@ class ComponentSyncFacade:
             "pending_jobs": sum(1 for item in jobs if str(item.get("status")) in {"PENDING", "RUNNING"}),
         }
 
-    def request_check(self, requested_by: str = "web") -> dict[str, Any]:
-        job = self.db.create_component_sync_job("check", requested_by=requested_by, status="PENDING")
-        self._touch_trigger(str(job["id"]), "check")
+    def _enqueue(self, action: str, requested_by: str, target: str | None = None) -> dict[str, Any]:
+        # The signer claims jobs with BEGIN IMMEDIATE. Even if systemd wakes it
+        # during the write it cannot claim this job until the trigger succeeds.
+        job: dict[str, Any] | None = None
+        try:
+            with self.db.component_transaction() as conn:
+                job = self.db.create_component_sync_job(
+                    action, requested_by=requested_by, target_release_id=target, status="PENDING", connection=conn,
+                )
+                self._touch_trigger(str(job["id"]), action)
+        except (OSError, sqlite3.Error):
+            # COMMIT can succeed before a connection error reaches the caller.
+            # Never report a rejected rollback if the durable job is observable.
+            if job is not None:
+                observed = self.db.get_component_sync_job(str(job["id"]))
+                if observed is not None:
+                    return observed
+            raise
         return job
+
+    def request_check(self, requested_by: str = "web") -> dict[str, Any]:
+        return self._enqueue("check", requested_by)
 
     def request_rollback(self, release_id: str, requested_by: str = "web") -> dict[str, Any]:
         target_id = release_id.strip()
@@ -173,11 +192,4 @@ class ComponentSyncFacade:
             raise KeyError("目标组件版本不存在")
         if not self._available(record):
             raise ValueError("目标组件版本缺少可回退的归档快照")
-        job = self.db.create_component_sync_job(
-            "rollback",
-            requested_by=requested_by,
-            target_release_id=target_id,
-            status="PENDING",
-        )
-        self._touch_trigger(str(job["id"]), "rollback")
-        return job
+        return self._enqueue("rollback", requested_by, target_id)

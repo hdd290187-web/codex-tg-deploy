@@ -272,6 +272,7 @@ class ComponentSyncEngine:
 
         try:
             self._reconcile()
+            self.db.fail_interrupted_component_jobs(except_id=jid)
             candidate = self.upstream_fetcher.fetch_latest(
                 codex_version=codex_version,
                 claude_version=claude_version,
@@ -487,6 +488,7 @@ class ComponentSyncEngine:
 
         try:
             self._reconcile()
+            self.db.fail_interrupted_component_jobs(except_id=jid)
             with self._switch(jid, release_id, publish=False) as conn:
                 self.db.activate_component_release(release_id, connection=conn)
 
@@ -555,6 +557,7 @@ class ComponentSyncEngine:
         lock_fn = resolve_package_attr("_exclusive_file_lock", _exclusive_file_lock)
         with lock_fn(self.lock_path):
             self._reconcile()
+            self.db.fail_interrupted_component_jobs()
             while True:
                 job = self.db.claim_next_pending_sync_job()
                 if job is None:

@@ -49,7 +49,7 @@ class ComponentSyncFacade:
                 "manifest_sha256": str(item["manifest_sha256"]),
                 "status": str(item["status"]),
                 "source": str(item["source"]),
-                "verification_summary": str(item.get("verification_summary") or ""),
+                "verification_summary": redact(str(item.get("verification_summary") or "")),
                 "created_at": int(item["created_at"]),
                 "activated_at": int(item["activated_at"]) if item["activated_at"] is not None else None,
                 "is_active": str(item["status"]) == "ACTIVE",

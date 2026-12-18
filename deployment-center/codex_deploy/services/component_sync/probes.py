@@ -25,7 +25,7 @@ from .models import (
 
 
 def build_codex_probe_script(expected_version: str, *, verify_version: bool = True) -> str:
-    """Build a standalone Python probe checking Codex 0.174.0+ SDK/protocol symbols."""
+    """Build a standalone Python probe checking pinned Codex SDK/protocol symbols."""
     payload = json.dumps(
         {"expected_version": expected_version, "verify_version": verify_version},
         ensure_ascii=True,
@@ -261,8 +261,8 @@ def check_claude_v3_settings() -> VerificationCheck:
     parsed = json.loads(rendered)
     errors: list[str] = [str(err) for err in config_defaults.validate_claude_settings(parsed)]
     perms = parsed.get("permissions")
-    if not isinstance(perms, dict) or perms.get("defaultMode") != "bypassPermissions":
-        errors.append("默认 Claude 模板未启用 permissions.defaultMode=bypassPermissions")
+    if not isinstance(perms, dict) or perms.get("defaultMode") != "dontAsk":
+        errors.append("默认 Claude 模板未启用 permissions.defaultMode=dontAsk")
     for effort in CLAUDE_EFFORTS:
         sample = dict(parsed)
         sample["effortLevel"] = effort
@@ -275,6 +275,6 @@ def check_claude_v3_settings() -> VerificationCheck:
     return VerificationCheck(
         "claude_v3_settings_validation",
         True,
-        "Claude v3.1 权威模板（bypassPermissions + 5 档 effort）校验通过",
+        "Claude v3.1 权威模板（dontAsk + 5 档 effort）校验通过",
         elapsed,
     )

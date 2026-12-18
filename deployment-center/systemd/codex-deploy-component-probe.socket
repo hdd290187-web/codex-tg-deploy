@@ -1,0 +1,12 @@
+[Unit]
+Description=Private Codex TG compatibility probe socket
+StopWhenUnneeded=yes
+
+[Socket]
+ListenStream=/run/codex-deploy-component-probe.sock
+SocketUser=codex-deploy-sync
+SocketGroup=codex-deploy-sync
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes

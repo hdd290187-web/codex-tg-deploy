@@ -366,7 +366,7 @@ def test_probes_claude_binary_and_manifest_validation_errors(
     monkeypatch.setattr(cs_mod, "_import_gateway_config_modules", lambda: (fake_defaults, None))
     cfg_res = check_claude_v3_settings()
     assert not cfg_res.passed
-    assert "bypassPermissions" in cfg_res.detail
+    assert "dontAsk" in cfg_res.detail
     assert "effort=max" in cfg_res.detail
 
 
@@ -389,7 +389,7 @@ def test_sandbox_isolated_venv_and_error_branches(
     verifier_owned = IsolatedSandboxVerifier()
     with pytest.raises(RuntimeError, match="exceeds 512 MiB limit"):
         verifier_owned._download_verified(
-            "https://example.invalid/big", tmp_path / "big.bin", hashlib.sha256(b"x").hexdigest()
+            "https://files.pythonhosted.org/packages/big", tmp_path / "big.bin", hashlib.sha256(b"x").hexdigest()
         )
     monkeypatch.undo()
 
@@ -521,7 +521,7 @@ def test_sandbox_isolated_venv_and_error_branches(
                 platform="linux-arm64",
                 arch="aarch64",
                 file="linux-arm64/claude",
-                url="https://example.invalid/claude",
+                url="https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude",
                 sha256=fake_claude_sha,
                 size=len(fake_claude_bytes),
             )

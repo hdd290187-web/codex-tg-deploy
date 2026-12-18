@@ -1,0 +1,36 @@
+[Unit]
+Description=Codex TG explicit baseline component bootstrap
+After=network-online.target codex-deploy-component-probe.socket
+Requires=codex-deploy-component-probe.socket
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=codex-deploy-sync
+Group=codex-deploy-sync
+SupplementaryGroups=codex-deploy-data
+WorkingDirectory=/opt/codex-deploy/current
+Environment=CODEX_DEPLOY_ISOLATED_PROBE=1
+Environment=PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=/opt/codex-deploy/current/.venv/bin/python -I -B /opt/codex-deploy/current/release-tools/component_sync_cli.py bootstrap
+TimeoutStartSec=1200
+UMask=0007
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadOnlyPaths=/opt/codex-deploy/keys/release-private.pem /opt/codex-deploy/keys/release-public.pem
+InaccessiblePaths=/opt/codex-deploy/keys/config-template-private.pem /etc/codex-deploy.env
+ReadWritePaths=/opt/codex-deploy/data /opt/codex-deploy/releases
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+StandardOutput=journal
+StandardError=journal

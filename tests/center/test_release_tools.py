@@ -1,6 +1,8 @@
 """Tests for release-tools: release.py, component_sync_cli.py, prune_releases.py, bootstrap scripts."""
+
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
@@ -16,7 +18,10 @@ import pytest
 import release as release_tool
 from argon2 import PasswordHasher
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
+from codex_deploy.db import Database
+from codex_deploy.services.component_sync import ComponentSyncEngine
 from codex_tg.updater.crypto import parse_gateway_manifest
 
 from .conftest import (
@@ -44,6 +49,7 @@ def test_bootstrap_keys_generates_ed25519_keypairs_and_refuses_overwrite(tmp_pat
     # Verify generated release keypair actually signs and verifies.
     priv = serialization.load_pem_private_key((keys_dir / "release-private.pem").read_bytes(), password=None)
     pub = serialization.load_pem_public_key((keys_dir / "release-public.pem").read_bytes())
+    assert isinstance(priv, Ed25519PrivateKey) and isinstance(pub, Ed25519PublicKey)
     sig = priv.sign(b"codex-tg-v3-check")
     pub.verify(sig, b"codex-tg-v3-check")
 
@@ -90,8 +96,10 @@ def test_bootstrap_center_writes_clean_v3_env_file(
 
     # Refuses to overwrite existing file.
     monkeypatch.setenv("CODEX_DEPLOY_BOOTSTRAP_PASSWORD", "another-pass")
-    with pytest.raises(SystemExit):
-        bootstrap_center.main(["--output", str(out_env)])
+    with pytest.raises(SystemExit, match="already exists"):
+        bootstrap_center.main(
+            ["--output", str(out_env), "--locale", "en", "--public-base-url", parsed["PUBLIC_BASE_URL"]]
+        )
 
 
 def test_release_tool_builds_lightweight_signed_gateway_archive_under_500kb(
@@ -126,6 +134,7 @@ def test_release_tool_builds_lightweight_signed_gateway_archive_under_500kb(
 
     # Both signed manifests must include only this release's changelog section.
     pub = serialization.load_pem_public_key(key_material.release_public.read_bytes())
+    assert isinstance(pub, Ed25519PublicKey)
     for stem in ("latest", f"codex-tg-{version}"):
         m_bytes = (releases_dir / f"{stem}.json").read_bytes()
         s_bytes = (releases_dir / f"{stem}.json.sig").read_bytes()
@@ -159,12 +168,12 @@ def test_component_sync_cli_bootstrap_verify_sync_and_rollback(
     fetcher = StaticUpstreamFetcher(cand_v1)
     verifier = StaticSandboxVerifier()
 
-    def fake_build_engine(args: object) -> component_sync_cli.ComponentSyncEngine:
-        return component_sync_cli.ComponentSyncEngine(
-            db=component_sync_cli.Database(args.database),  # type: ignore[attr-defined]
-            release_dir=args.release_dir,  # type: ignore[attr-defined]
-            private_key_path=args.private_key,  # type: ignore[attr-defined]
-            public_key_path=args.public_key,  # type: ignore[attr-defined]
+    def fake_build_engine(args: argparse.Namespace) -> ComponentSyncEngine:
+        return ComponentSyncEngine(
+            db=Database(args.database),
+            release_dir=args.release_dir,
+            private_key_path=args.private_key,
+            public_key_path=args.public_key,
             upstream_fetcher=fetcher,
             sandbox_verifier=verifier,
         )
@@ -272,12 +281,7 @@ def test_prune_releases_protects_latest_and_active_component_snapshot(tmp_path: 
     assert (rel / "codex-tg-3.0.2.tar.gz").is_file()
 
     # Apply pruning.
-    assert (
-        prune_releases.main(
-            ["--release-dir", str(rel), "--keep", "3", "--keep-components", "2", "--apply"]
-        )
-        == 0
-    )
+    assert prune_releases.main(["--release-dir", str(rel), "--keep", "3", "--keep-components", "2", "--apply"]) == 0
 
     # Protected Gateway releases: 3.0.7, 3.0.6, 3.0.5 (top 3) + 3.0.1 (latest.json) + latest.json(.sig).
     for kept in ("3.0.7", "3.0.6", "3.0.5", "3.0.1"):

@@ -1,48 +1,47 @@
 #!/usr/bin/env python3
-"""Conservative release retention for Gateway releases and archived component snapshots."""
+"""Conservative retention for signed Gateway releases and component snapshots."""
+
 from __future__ import annotations
 
-import argparse
 import json
 import re
+import sys
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Final
 
-ROOT: Final[Path] = Path(__file__).resolve().parents[1]
-DEFAULT_RELEASES: Final[Path] = ROOT / "releases"
-GATEWAY_MANIFEST_RE: Final[re.Pattern[str]] = re.compile(r"^codex-tg-(\d+)\.(\d+)\.(\d+)\.json$")
-COMPONENT_HISTORY_RE: Final[re.Pattern[str]] = re.compile(r"^components-(.+)\.json$")
-PROTECTED_ROOT_FILES: Final[frozenset[str]] = frozenset(
-    {"latest.json", "latest.json.sig", "components.json", "components.json.sig"}
-)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "release-tools"))
+
+from release import SEMVER, release_lock  # noqa: E402
+from release_fs import check_path, read_file  # noqa: E402
+from release_i18n import Parser, ToolError, arguments, run, text  # noqa: E402
+
+DEFAULT_RELEASES = ROOT / "releases"
+GATEWAY_MANIFEST_RE = re.compile(r"codex-tg-([0-9]+)\.([0-9]+)\.([0-9]+)\.json")
+COMPONENT_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}")
+COMPONENT_HISTORY_RE = re.compile(rf"components-({COMPONENT_ID.pattern})\.json")
 
 
 def gateway_versions(release_dir: Path) -> list[tuple[tuple[int, int, int], Path]]:
     values: list[tuple[tuple[int, int, int], Path]] = []
-    if not release_dir.is_dir():
+    if not check_path(release_dir, directory=True):
         return values
     for path in release_dir.glob("codex-tg-*.json"):
         match = GATEWAY_MANIFEST_RE.fullmatch(path.name)
-        if match:
-            ver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-            values.append((ver, path))
+        if match and SEMVER.fullmatch(".".join(match.groups())) and check_path(path):
+            values.append(((int(match[1]), int(match[2]), int(match[3])), path))
     return sorted(values, key=lambda item: item[0], reverse=True)
 
 
-def _active_component_release_id(release_dir: Path) -> str | None:
-    comp_file = release_dir / "components.json"
-    if not comp_file.is_file():
-        return None
+def _pointer(path: Path, key: str, pattern: re.Pattern[str]) -> str:
     try:
-        data = json.loads(comp_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if isinstance(data, dict):
-        release_id = data.get("release_id")
-        if isinstance(release_id, str):
-            return release_id
-    return None
+        value = json.loads(read_file(path))[key]
+        if not isinstance(value, str) or not pattern.fullmatch(value):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise ToolError("file.invalid", path=path) from None
+    return value
 
 
 def plan(
@@ -51,94 +50,66 @@ def plan(
     keep: int = 5,
     keep_components: int = 10,
 ) -> tuple[set[str], list[Path], set[str], list[Path]]:
-    keep = max(1, keep)
-    keep_components = max(1, keep_components)
-
     rows = gateway_versions(release_dir)
-    retained_gateway: set[str] = {".".join(map(str, version)) for version, _ in rows[:keep]}
-    latest_file = release_dir / "latest.json"
-    if latest_file.is_file():
-        try:
-            latest_ver = json.loads(latest_file.read_text(encoding="utf-8")).get("version")
-            if isinstance(latest_ver, str) and latest_ver:
-                retained_gateway.add(latest_ver)
-        except (OSError, ValueError):
-            pass
-
-    protected_gateway_files: set[str] = set(PROTECTED_ROOT_FILES)
-    for version in retained_gateway:
-        protected_gateway_files.update(
-            {
-                f"codex-tg-{version}.json",
-                f"codex-tg-{version}.json.sig",
-                f"codex-tg-{version}.tar.gz",
-            }
-        )
-
-    remove_gateway: list[Path] = []
-    if release_dir.is_dir():
-        for path in sorted(release_dir.iterdir()):
-            if path.name in protected_gateway_files or not path.is_file():
-                continue
-            if path.name.startswith("codex-tg-"):
-                remove_gateway.append(path)
-
-    retained_components: set[str] = set()
-    active_comp = _active_component_release_id(release_dir)
-    if active_comp:
-        retained_components.add(active_comp)
-
-    history_dir = release_dir / "history"
-    remove_components: list[Path] = []
-    if history_dir.is_dir():
-        manifests: list[tuple[float, str, Path]] = []
-        for path in history_dir.glob("components-*.json"):
+    versions = [".".join(map(str, version)) for version, _ in rows]
+    retained = set(versions[: max(1, keep)])
+    latest = release_dir / "latest.json"
+    if rows or check_path(latest):
+        retained.add(_pointer(latest, "version", SEMVER))
+    remove_gateway = [
+        p
+        for version in versions
+        if version not in retained
+        for suffix in (".json", ".json.sig", ".tar.gz")
+        if check_path(p := release_dir / f"codex-tg-{version}{suffix}")
+    ]
+    history = release_dir / "history"
+    manifests: list[tuple[int, str]] = []
+    if check_path(history, directory=True):
+        for path in history.glob("components-*.json"):
             match = COMPONENT_HISTORY_RE.fullmatch(path.name)
-            if match:
-                manifests.append((path.stat().st_mtime, match.group(1), path))
-        manifests.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        for _, rid, _ in manifests[:keep_components]:
-            retained_components.add(rid)
-
-        protected_history_files: set[str] = set()
-        for rid in retained_components:
-            protected_history_files.add(f"components-{rid}.json")
-            protected_history_files.add(f"components-{rid}.json.sig")
-
-        for path in sorted(history_dir.iterdir()):
-            if not path.is_file() or path.name in protected_history_files:
-                continue
-            if path.name.startswith("components-"):
-                remove_components.append(path)
-
-    return retained_gateway, remove_gateway, retained_components, remove_components
+            if match and check_path(path):
+                manifests.append((path.stat().st_mtime_ns, match[1]))
+    manifests.sort(reverse=True)
+    snapshots = {rid for _, rid in manifests[: max(1, keep_components)]}
+    live = release_dir / "components.json"
+    if manifests or check_path(live):
+        snapshots.add(_pointer(live, "release_id", COMPONENT_ID))
+    remove_components = [
+        p
+        for _, rid in manifests
+        if rid not in snapshots
+        for suffix in (".json", ".json.sig")
+        if check_path(p := history / f"components-{rid}{suffix}")
+    ]
+    return retained, remove_gateway, snapshots, remove_components
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Prune old Gateway releases and component history snapshots")
-    parser.add_argument("--release-dir", type=Path, default=DEFAULT_RELEASES)
-    parser.add_argument("--keep", type=int, default=5)
-    parser.add_argument("--keep-components", type=int, default=10)
-    parser.add_argument("--apply", action="store_true")
-    args = parser.parse_args(list(argv) if argv is not None else None)
-
-    retained_gw, remove_gw, retained_comp, remove_comp = plan(
-        args.release_dir,
-        keep=args.keep,
-        keep_components=args.keep_components,
-    )
-    all_remove = [*remove_gw, *remove_comp]
-    print("Retaining Gateway releases:", ", ".join(sorted(retained_gw)) or "(none)")
-    print("Retaining Component snapshots:", ", ".join(sorted(retained_comp)) or "(none)")
-    print("Removal candidates:", len(all_remove))
-    for path in all_remove:
-        print(path)
-    if args.apply:
-        for path in all_remove:
-            path.unlink(missing_ok=True)
-        print("Applied pruning. Protected latest.json(.sig), components.json(.sig), and active history snapshot.")
+    locale, raw = arguments(argv)
+    parser = Parser(locale=locale, description=text("prune.help", locale))
+    parser.add_argument("--release-dir", type=Path, default=DEFAULT_RELEASES, help=parser.t("release.dir"))
+    parser.add_argument("--keep", type=int, default=5, help=parser.t("prune.keep"))
+    parser.add_argument("--keep-components", type=int, default=10, help=parser.t("prune.components"))
+    parser.add_argument("--apply", action="store_true", help=parser.t("prune.apply"))
+    args = parser.parse_args(raw)
+    with release_lock(args.release_dir) if args.apply else nullcontext():
+        retained, gateway, components, history = plan(
+            args.release_dir, keep=args.keep, keep_components=args.keep_components
+        )
+        remove = [*gateway, *history]
+        print(parser.t("prune.gateway", items=", ".join(sorted(retained)) or parser.t("prune.none")))
+        print(parser.t("prune.history", items=", ".join(sorted(components)) or parser.t("prune.none")))
+        print(parser.t("prune.count", count=len(remove)))
+        for path in remove:
+            print(path)
+        if args.apply:
+            for path in remove:
+                if check_path(path):
+                    path.unlink()
+            print(parser.t("prune.done"))
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run(main)

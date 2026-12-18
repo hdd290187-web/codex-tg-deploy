@@ -1,0 +1,29 @@
+[Unit]
+Description=Isolated Codex TG compatibility probe
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=codex-deploy-probe
+WorkingDirectory=/opt/codex-deploy/current
+ExecStart=/opt/codex-deploy/current/.venv/bin/python -I -B /opt/codex-deploy/current/release-tools/component_probe.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=990
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+InaccessiblePaths=/opt/codex-deploy/keys /opt/codex-deploy/data /opt/codex-deploy/releases /etc/codex-deploy.env
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native

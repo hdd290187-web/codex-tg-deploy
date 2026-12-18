@@ -21,6 +21,7 @@ from .models import (
     VerificationReport,
     _host_arch,
     _import_gateway_config_modules,
+    _is_valid_https_url,
     _isolated_subprocess_env,
     resolve_package_attr,
 )
@@ -70,19 +71,21 @@ class IsolatedSandboxVerifier:
         expected_sha256: str,
         expected_size: int | None = None,
     ) -> None:
+        if not _is_valid_https_url(url):
+            raise RuntimeError("Untrusted component download origin")
         client = self._claude_client
         own_client = client is None
         if client is None:
             client = httpx.Client(
                 timeout=httpx.Timeout(120.0, connect=15.0),
-                follow_redirects=True,
+                follow_redirects=False,
                 trust_env=False,
                 headers={"User-Agent": "codex-tg-deploy/3.0"},
             )
         try:
             hasher = hashlib.sha256()
             total = 0
-            with client.stream("GET", url) as resp:
+            with client.stream("GET", url, follow_redirects=False) as resp:
                 resp.raise_for_status()
                 with target.open("wb") as output:
                     for chunk in resp.iter_bytes(chunk_size=1024 * 1024):

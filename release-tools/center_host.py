@@ -1,0 +1,616 @@
+#!/usr/bin/env python3
+"""Install and switch reviewed Deployment Center code. No real host path is touched on import."""
+
+from __future__ import annotations
+
+import http.client
+import importlib.util
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from center_source import (  # noqa: E402
+    BOOTSTRAP,
+    PROBES,
+    SOURCE,
+    SYSTEM_PATH,
+    TRIGGERS,
+    UNITS,
+    WEB,
+    WORKER,
+    center_url,
+    execute,
+    source_digest,
+    source_files,
+    stage_source,
+    version_number,
+)
+from release_fs import atomic_write, check_path, read_file, sync_directory, write_exclusive  # noqa: E402
+from release_i18n import Parser, ToolError, arguments, run, text  # noqa: E402
+
+WEB_USER = "codex-deploy"
+SIGNER = "codex-deploy-sync"
+DATA_GROUP = "codex-deploy-data"
+DATABASE_FILES = ("deploy.db", "deploy.db-wal", "deploy.db-journal")
+
+
+@dataclass(frozen=True)
+class Layout:
+    root: Path
+    env: Path
+    units: Path
+
+    def current(self) -> Path | None:
+        link = self.root / "current"
+        if not link.is_symlink() and not link.exists():
+            return None
+        if not link.is_symlink():
+            raise ToolError("host.conflict", path=link)
+        target = self.root / link.readlink()
+        if target.parent != self.root / "versions" or not check_path(target, directory=True):
+            raise ToolError("host.conflict", path=link)
+        return target
+
+
+def _admin(path: Path, *, directory: bool = False, private: bool = False) -> None:
+    if check_path(path, directory=directory):
+        info = path.lstat()
+        if info.st_uid or info.st_mode & (0o077 if private else 0o022):
+            raise ToolError("host.conflict", path=path)
+
+
+def _identity(*, create: bool, managed: bool) -> tuple[int, int, int, int]:
+    if sys.platform != "linux":
+        raise ToolError("host.platform")
+    import grp
+    import pwd
+
+    identities: dict[str, tuple[int, int]] = {}
+    # A pre-existing static account would defeat DynamicUser isolation.
+    if any(u.pw_name == "codex-deploy-probe" for u in pwd.getpwall()):
+        raise ToolError("host.account", name="codex-deploy-probe")
+    for name in (WEB_USER, SIGNER, DATA_GROUP):
+        try:
+            group = grp.getgrnam(name)
+        except KeyError:
+            group = None
+        try:
+            user = pwd.getpwnam(name)
+        except KeyError:
+            user = None
+        if group is None and user is None:
+            if not create:
+                identities[name] = (-1, -1)
+                continue
+            if name == DATA_GROUP:
+                execute(["groupadd", "--system", name])
+            else:
+                execute(
+                    [
+                        "useradd",
+                        "--system",
+                        "--user-group",
+                        "--no-create-home",
+                        "--home-dir",
+                        "/nonexistent",
+                        "--shell",
+                        "/usr/sbin/nologin",
+                        name,
+                    ]
+                )
+                user = pwd.getpwnam(name)
+            group = grp.getgrnam(name)
+        elif not managed:
+            raise ToolError("host.account", name=name)
+        if (
+            group is None
+            or not group.gr_gid
+            or group.gr_mem
+            or any(u.pw_name != name and u.pw_gid == group.gr_gid for u in pwd.getpwall())
+        ):
+            raise ToolError("host.account", name=name)
+        if name == DATA_GROUP:
+            if user is not None:
+                raise ToolError("host.account", name=name)
+            identities[name] = (-1, group.gr_gid)
+        elif (
+            user is None
+            or not user.pw_uid
+            or user.pw_gid != group.gr_gid
+            or user.pw_dir != "/nonexistent"
+            or user.pw_shell != "/usr/sbin/nologin"
+            or set(os.getgrouplist(name, user.pw_gid)) != {user.pw_gid}
+        ):
+            raise ToolError("host.account", name=name)
+        else:
+            identities[name] = (user.pw_uid, user.pw_gid)
+    return identities[WEB_USER][1], *identities[SIGNER], identities[DATA_GROUP][1]
+
+
+def _port_free() -> None:
+    import socket
+
+    try:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 8787))
+    except OSError:
+        raise ToolError("host.port") from None
+
+
+def _active(unit: str) -> bool:
+    result = subprocess.run(
+        ["systemctl", "is-active", unit],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": SYSTEM_PATH, "LANG": "C.UTF-8"},
+    )
+    return result.stdout.strip() in {"active", "activating", "reloading", "deactivating"}
+
+
+def _check_platform() -> None:
+    if (
+        sys.platform != "linux"
+        or os.geteuid()
+        or sys.version_info < (3, 10)
+        or platform.machine().lower() not in {"x86_64", "aarch64", "arm64", "amd64"}
+        or not Path("/run/systemd/system").is_dir()
+        or importlib.util.find_spec("ensurepip") is None
+        or any(shutil.which(tool, path=SYSTEM_PATH) is None for tool in ("systemctl", "useradd", "groupadd", "nginx"))
+    ):
+        raise ToolError("host.platform")
+
+
+def _verify_managed_source(path: Path) -> None:
+    """The versioned directory, its manifest and its recorded digest must agree."""
+    _admin(path, directory=True)
+    _admin(path / "source.sha256")
+    version, files = source_files(path, historical=True)
+    if (
+        not re.fullmatch(rf"{re.escape(version)}-[a-z0-9_-]+", path.name)
+        or not (path / "source.sha256").is_file()
+        or read_file(path / "source.sha256", 64) != source_digest(files).encode("ascii")
+    ):
+        raise ToolError("host.conflict", path=path)
+
+
+def preflight(layout: Layout, url: str | None) -> Path | None:
+    _check_platform()
+    base = layout.root
+    for directory in (base.parent, base, base / "versions", base / "keys", layout.env.parent, layout.units):
+        _admin(directory, directory=True)
+    _admin(base / "backups", directory=True, private=True)
+    _admin(layout.env, private=True)
+    marker = base / ".managed"
+    _admin(marker, private=True)
+    managed = marker.is_file() and read_file(marker, 32) == b"codex-deploy-v1\n"
+    if not managed and (base.exists() or layout.env.exists()):
+        raise ToolError("host.conflict", path=base if base.exists() else layout.env)
+    current = layout.current()
+    if current:
+        if not layout.env.exists():
+            raise ToolError("host.conflict", path=layout.env)
+        _verify_managed_source(current)
+    for unit in UNITS:
+        path = layout.units / unit
+        _admin(path)
+        if (not managed and (path.exists() or _active(unit))) or (layout.units / f"{unit}.d").exists():
+            raise ToolError("host.conflict", path=path)
+        if current:
+            prior = current / "deployment-center/systemd" / unit
+            if unit in PROBES and not check_path(prior) and not path.exists():
+                continue
+            if read_file(path) != read_file(prior):
+                raise ToolError("host.conflict", path=path)
+    for folder in (base / "data", base / "releases"):
+        check_path(folder, directory=True)
+    ids = _identity(create=False, managed=managed)
+    if current and min(ids) <= 0:
+        raise ToolError("host.account", name=WEB_USER)
+    if current is None:
+        _port_free()
+    if url is not None:
+        canonical = center_url(url)
+        if layout.env.is_file() and f'PUBLIC_BASE_URL="{canonical}"' not in read_file(layout.env).decode().splitlines():
+            raise ToolError("host.conflict", path=layout.env)
+    return current
+
+
+def _owner(path: Path, uid: int, gid: int, mode: int) -> None:
+    if sys.platform != "linux":
+        raise ToolError("host.platform")
+    os.chown(path, uid, gid, follow_symlinks=False)
+    path.chmod(mode)
+
+
+def _permissions(layout: Layout, ids: tuple[int, int, int, int], *, initialize: bool) -> None:
+    web_gid, sync_uid, sync_gid, shared_gid = ids
+    base = layout.root
+    keys = base / "keys"
+    entries = (
+        (base / "data", 0, shared_gid, 0o2770, True),
+        (base / "data/deploy.db", 0, shared_gid, 0o660, False),
+        (base / "releases", sync_uid, sync_gid, 0o755, True),
+        (keys, 0, 0, 0o711, True),
+        (keys / "config-template-private.pem", 0, web_gid, 0o640, False),
+        (keys / "release-private.pem", 0, sync_gid, 0o640, False),
+        (keys / "release-public.pem", 0, 0, 0o644, False),
+        (keys / "config-template-public.pem", 0, 0, 0o644, False),
+        (layout.env, 0, 0, 0o600, False),
+    )
+    if initialize and check_path(base / "releases/history", directory=True):
+        _owner(base / "releases/history", sync_uid, sync_gid, 0o755)
+    for path, uid, gid, mode, directory in entries:
+        exists = check_path(path, directory=directory)
+        if initialize:
+            if directory:
+                path.mkdir(exist_ok=True)
+            elif not exists and path.name == "deploy.db":
+                # SQLite otherwise creates 0644 & umask: the second service cannot write.
+                write_exclusive(path, b"", mode)
+            _owner(path, uid, gid, mode)
+        else:
+            if not exists:
+                raise ToolError("file.missing", path=path)
+            info = path.lstat()
+            if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (uid, gid, mode):
+                raise ToolError("host.conflict", path=path)
+
+
+def initialize(
+    layout: Layout, stage: Path, url: str, locale: str, password: str | None, backup: Path | None = None
+) -> None:
+    ids = _identity(create=True, managed=True)
+    keys = layout.root / "keys"
+    python = [str(stage / ".venv/bin/python"), "-I", "-B"]
+    if backup:
+        execute(
+            [
+                *python,
+                str(stage / "release-tools/bootstrap_center.py"),
+                "--locale",
+                locale,
+                "--public-base-url",
+                url,
+                "--output",
+                str(layout.env),
+                "--from-backup",
+                str(backup.absolute()),
+            ]
+        )
+        _permissions(layout, ids, initialize=True)
+        return
+    keys.mkdir(mode=0o700, exist_ok=True)
+    for kind, prefix in (("release", "release"), ("config", "config-template")):
+        pair = [check_path(keys / f"{prefix}-{part}.pem") for part in ("private", "public")]
+        if any(pair) and not all(pair):
+            raise ToolError("key.invalid", path=keys)
+        if not any(pair):
+            execute(
+                [
+                    *python,
+                    str(stage / "release-tools/bootstrap_keys.py"),
+                    "--keys-dir",
+                    str(keys),
+                    "--only",
+                    kind,
+                    "--locale",
+                    locale,
+                ]
+            )
+    if not check_path(layout.env):
+        execute(
+            [
+                *python,
+                str(stage / "release-tools/bootstrap_center.py"),
+                "--locale",
+                locale,
+                "--public-base-url",
+                url,
+                "--output",
+                str(layout.env),
+                "--data-dir",
+                str(layout.root / "data"),
+                "--keys-dir",
+                str(keys),
+                "--releases-dir",
+                str(layout.root / "releases"),
+                "--installer",
+                str(layout.root / "current/installer/install.sh"),
+            ],
+            password=password,
+        )
+    _permissions(layout, ids, initialize=True)
+
+
+def health(attempts: int = 30) -> dict[str, Any]:
+    for attempt in range(attempts):
+        client = http.client.HTTPConnection("127.0.0.1", 8787, timeout=3)
+        try:
+            client.request("GET", "/codex-deploy/health")
+            response = client.getresponse()
+            body = json.loads(response.read(65536))
+            if (
+                response.status == 200
+                and isinstance(body, dict)
+                and body.get("status") == "ok"
+                and body.get("database") is True
+                and body.get("schema_version")
+            ):
+                return body
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+        finally:
+            client.close()
+        if attempt + 1 < attempts:
+            time.sleep(1)
+    raise ToolError("host.health")
+
+
+def check_install(layout: Layout, current: Path, locale: str) -> None:
+    if not _active(WEB):
+        raise ToolError("host.health")
+    status = health(1)
+    if not (
+        status.get("release") and status.get("components_release") and status.get("components_signature_valid") is True
+    ):
+        raise ToolError("host.incomplete")
+    execute(
+        [
+            str(current / ".venv/bin/python"),
+            "-I",
+            "-B",
+            str(current / "release-tools/release.py"),
+            "verify",
+            "--require-runtime",
+            "--locale",
+            locale,
+            "--keys-dir",
+            str(layout.root / "keys"),
+            "--release-dir",
+            str(layout.root / "releases"),
+        ]
+    )
+    print(text("host.checked", locale, version=status["release"], components=status["components_release"]))
+
+
+def _switch(layout: Layout, target: Path) -> None:
+    if target.parent != layout.root / "versions" or not check_path(target, directory=True):
+        raise ToolError("host.conflict", path=target)
+    _admin(target, directory=True)
+    for name in UNITS:
+        source = target / "deployment-center/systemd" / name
+        if name in PROBES and not check_path(source):
+            # Rolling back to a verified snapshot predating the two isolated probe units.
+            (layout.units / name).unlink(missing_ok=True)
+        else:
+            atomic_write(layout.units / name, read_file(source))
+    temp = layout.root / (".next-" + uuid.uuid4().hex)
+    temp.symlink_to(target.relative_to(layout.root), target_is_directory=True)
+    try:
+        os.replace(temp, layout.root / "current")
+        sync_directory(layout.root)
+    finally:
+        temp.unlink(missing_ok=True)
+    execute(["systemctl", "daemon-reload"])
+    execute(["systemctl", "start", WEB])
+    health()
+
+
+def snapshot(layout: Layout, current: Path) -> Path:
+    """Both writers are stopped. Keep WAL and the original code reference together."""
+    name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
+    destination = layout.root / "backups" / name
+    destination.mkdir(mode=0o700)
+    for entry in DATABASE_FILES:
+        source = layout.root / "data" / entry
+        if check_path(source):
+            target = destination / entry
+            with source.open("rb") as original, target.open("xb") as handle:
+                shutil.copyfileobj(original, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            target.chmod(0o600)
+    if not (destination / "deploy.db").is_file():
+        raise ToolError("file.missing", path=destination / "deploy.db")
+    write_exclusive(destination / "version", current.name.encode("ascii"), 0o600)
+    sync_directory(destination)
+    return destination
+
+
+def snapshot_target(layout: Layout, name: str) -> tuple[Path, Path]:
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", name):
+        raise ToolError("host.conflict", path="--snapshot")
+    backup = layout.root / "backups" / name
+    _admin(backup, directory=True, private=True)
+    version = read_file(backup / "version", 128).decode("ascii")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+", version) or not check_path(backup / "deploy.db"):
+        raise ToolError("host.conflict", path=backup)
+    target = layout.root / "versions" / version
+    _verify_managed_source(target)
+    return backup, target
+
+
+def restore_database(layout: Layout, backup: Path) -> None:
+    data = layout.root / "data"
+    shared_gid = data.lstat().st_gid
+    for name in (*DATABASE_FILES, "deploy.db-shm"):
+        target = data / name
+        check_path(target)
+        if name != "deploy.db-shm" and check_path(backup / name):
+            temporary = layout.root / (".restore-" + uuid.uuid4().hex)
+            try:
+                shutil.copyfile(backup / name, temporary)
+                _owner(temporary, 0, shared_gid, 0o660)
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+        else:
+            target.unlink(missing_ok=True)
+    sync_directory(data)
+
+
+def activate(layout: Layout, current: Path | None, target: Path, locale: str, restore: Path | None = None) -> None:
+    """Rollback a failed activation before resuming any previously active triggers."""
+    triggers = [unit for unit in TRIGGERS if current and _active(unit)]
+    if triggers:
+        execute(["systemctl", "stop", *triggers])
+    resume = True
+    try:
+        if _active(WORKER) or _active(BOOTSTRAP):
+            raise ToolError("host.busy")
+        previous = None
+        if current:
+            execute(["systemctl", "stop", WEB])
+            try:
+                previous = snapshot(layout, current)
+                print(text("host.backup", locale, path=previous))
+            except BaseException:
+                execute(["systemctl", "start", WEB])
+                raise
+        try:
+            if restore is not None:
+                restore_database(layout, restore)
+            _switch(layout, target)
+            if not current:
+                execute(["systemctl", "enable", WEB])
+        except BaseException:
+            execute(["systemctl", "stop", WEB])
+            if current is None or previous is None:
+                (layout.root / "current").unlink(missing_ok=True)
+                raise
+            try:
+                restore_database(layout, previous)
+                _switch(layout, current)
+            except BaseException:
+                resume = False
+                raise ToolError("host.rollback_failed", path=previous) from None
+            raise ToolError("host.recovered") from None
+    finally:
+        if triggers and resume:
+            execute(["systemctl", "start", *triggers])
+
+
+def maintain(layout: Layout, args: Any, password: str | None) -> None:
+    current = preflight(layout, args.public_base_url)
+    if current:
+        _permissions(layout, _identity(create=False, managed=True), initialize=False)
+    if args.from_backup is not None:
+        backup = args.from_backup.absolute()
+        _admin(backup, directory=True, private=True)
+        if (
+            current
+            or args.action not in {"install", "preflight"}
+            or not backup.is_dir()
+            or layout.env.exists()
+            or any((layout.root / name).exists() for name in ("data", "keys", "releases"))
+        ):
+            raise ToolError("host.conflict", path=backup)
+        for name in (
+            "codex-deploy.env",
+            "deploy.db",
+            "releases/latest.json",
+            "releases/components.json",
+            "keys/config-template-public.pem",
+            "keys/config-template-private.pem",
+            "keys/release-public.pem",
+            "keys/release-private.pem",
+        ):
+            if not check_path(backup / name):
+                raise ToolError("file.missing", path=backup / name)
+    if args.action == "check":
+        if current is None:
+            raise ToolError("host.missing")
+        check_install(layout, current, args.locale)
+        return
+    if args.action == "rollback":
+        if current is None:
+            raise ToolError("host.missing")
+        backup, target = snapshot_target(layout, args.snapshot)
+        activate(layout, current, target, args.locale, backup)
+    else:
+        version, data = source_files(SOURCE)
+        if current and args.action in {"preflight", "upgrade"}:
+            installed = version_number(read_file(current / "VERSION", 128))
+            if version_number(data["VERSION"]) < installed:
+                raise ToolError("host.downgrade", installed=".".join(map(str, installed)), requested=version)
+        if args.wheelhouse is not None and not check_path(args.wheelhouse, directory=True):
+            raise ToolError("file.missing", path=args.wheelhouse)
+        if current is None and not args.public_base_url:
+            raise ToolError("host.require_url")
+        if args.action == "preflight":
+            print(text("host.preflight", args.locale, version=version))
+            return
+        if args.action == "upgrade" and current is None:
+            raise ToolError("host.missing")
+        if current and (
+            args.action == "install" or read_file(current / "source.sha256") == source_digest(data).encode()
+        ):
+            health(1)
+            print(text("host.installed", args.locale))
+            return
+        base = layout.root
+        if not base.exists():
+            base.mkdir(mode=0o755)
+            write_exclusive(base / ".managed", b"codex-deploy-v1\n", 0o600)
+        (base / "versions").mkdir(mode=0o755, exist_ok=True)
+        (base / "backups").mkdir(mode=0o700, exist_ok=True)
+        print(text("host.stage", args.locale, version=version), flush=True)
+        stage = stage_source(base / "versions", version, data, args.wheelhouse)
+        if current is None:
+            initialize(layout, stage, center_url(args.public_base_url), args.locale, password, args.from_backup)
+        activate(layout, current, stage, args.locale)
+    print(text("host.ready", args.locale))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    locale, raw = arguments(argv)
+    parser = Parser(locale=locale, description=text("host.help", locale))
+    parser.add_argument(
+        "action", choices=("preflight", "install", "upgrade", "check", "rollback"), help=parser.t("host.action")
+    )
+    parser.add_argument("--public-base-url", help=parser.t("env.url"), default=os.getenv("PUBLIC_BASE_URL"))
+    parser.add_argument("--wheelhouse", type=Path, help=parser.t("host.wheels"))
+    parser.add_argument("--from-backup", type=Path, help=parser.t("host.import"))
+    parser.add_argument("--snapshot", help=parser.t("host.snapshot"))
+    parser.add_argument("--accept-data-loss", action="store_true", help=parser.t("host.accept"))
+    args = parser.parse_args(raw)
+    if args.action == "rollback":
+        if not args.snapshot or not args.accept_data_loss:
+            parser.error("--snapshot --accept-data-loss")
+    elif args.snapshot is not None or args.accept_data_loss:
+        parser.error("--snapshot")
+    if sys.platform != "linux" or os.geteuid():
+        raise ToolError("host.platform")
+    import fcntl
+
+    layout = Layout(Path("/opt/codex-deploy"), Path("/etc/codex-deploy.env"), Path("/etc/systemd/system"))
+    password = os.environ.pop("CODEX_DEPLOY_BOOTSTRAP_PASSWORD", None)
+    os.environ["PATH"] = SYSTEM_PATH
+    os.umask(0o022)
+    # Lock an existing directory throughout maintenance without creating a file during preflight.
+    fd = os.open(layout.root.parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        maintain(layout, args, password)
+    finally:
+        os.close(fd)
+    return 0
+
+
+if __name__ == "__main__":
+    run(main)

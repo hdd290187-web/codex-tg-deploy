@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Final, Protocol, TypeVar, cast
 from urllib.parse import urlsplit
 
+from ...config import validated_base_url
+
 LOG = logging.getLogger("codex_deploy.component_sync")
 
 
@@ -46,7 +48,6 @@ CLAUDE_REQUIRED_HELP_FLAGS: Final[tuple[str, ...]] = (
     "--output-format",
     "stream-json",
     "--permission-mode",
-    "--dangerously-skip-permissions",
 )
 _WINDOWS_ENV_ALLOWLIST: Final[tuple[str, ...]] = (
     "SYSTEMROOT",
@@ -74,8 +75,13 @@ def _parse_semver(version: str) -> tuple[int, int, int] | None:
 
 
 def _is_valid_https_url(url: str) -> bool:
-    parsed = urlsplit(url)
-    return parsed.scheme == "https" and bool(parsed.netloc) and not parsed.username and not parsed.password
+    try:
+        parsed = urlsplit(validated_base_url(url))
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    return (parsed.scheme == "https" and "." in host and not host.startswith("127.")
+            and not host.endswith((".local", ".localhost", ".internal")))
 
 
 def _host_arch() -> str:

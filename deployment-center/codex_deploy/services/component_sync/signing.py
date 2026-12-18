@@ -35,8 +35,10 @@ def _read_and_verify_manifest(release_dir: Path, public_key_path: Path) -> dict[
     manifest: dict[str, Any] | None = None
     try:
         parsed = json.loads(raw_bytes.decode("utf-8"))
-        if isinstance(parsed, dict):
+        if isinstance(parsed, dict) and sig_valid:
             manifest = parsed
+        else:
+            sig_valid = False
     except (UnicodeDecodeError, ValueError):
         manifest = None
         sig_valid = False

@@ -709,15 +709,15 @@ def test_component_sync_error_paths_and_download_verification(
     with httpx.Client(transport=httpx.MockTransport(dl_handler)) as dl_client:
         verifier = IsolatedSandboxVerifier(claude_download_client=dl_client)
         ok_target = tmp_path / "dl-ok"
-        verifier._download_verified("https://example.invalid/bin", ok_target, expected_sha, len(payload))
+        verifier._download_verified("https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude", ok_target, expected_sha, len(payload))
         assert ok_target.read_bytes() == payload
 
         with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
-            verifier._download_verified("https://example.invalid/bin", tmp_path / "dl-bad-sha", "0" * 64, len(payload))
+            verifier._download_verified("https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude", tmp_path / "dl-bad-sha", "0" * 64, len(payload))
 
         with pytest.raises(RuntimeError, match="size mismatch"):
             verifier._download_verified(
-                "https://example.invalid/bin",
+                "https://downloads.claude.ai/claude-code-releases/2.1.332/linux-x64/claude",
                 tmp_path / "dl-bad-size",
                 expected_sha,
                 len(payload) + 10,

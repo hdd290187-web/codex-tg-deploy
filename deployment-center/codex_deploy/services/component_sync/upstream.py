@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -30,7 +31,9 @@ def _extract_wheel_asset(item: dict[str, Any], arch: str) -> WheelAsset | None:
     sha256 = str(digests.get("sha256", "")).lower() if isinstance(digests, dict) else ""
     raw_size = item.get("size", 0)
     size = int(raw_size) if isinstance(raw_size, int) and not isinstance(raw_size, bool) else 0
-    if not filename.endswith(".whl") or not _is_valid_https_url(url) or not SHA256_RE.fullmatch(sha256):
+    if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+-]*\.whl", filename)
+            or not url.startswith("https://files.pythonhosted.org/packages/") or not _is_valid_https_url(url)
+            or not url.endswith("/" + filename) or not SHA256_RE.fullmatch(sha256)):
         return None
     return WheelAsset(filename=filename, url=url, sha256=sha256, size=size, arch=arch)
 
@@ -84,6 +87,8 @@ class HttpUpstreamFetcher:
     ) -> None:
         self.pypi_base = pypi_base.rstrip("/")
         self.claude_base = claude_base.rstrip("/")
+        if not _is_valid_https_url(self.pypi_base) or not _is_valid_https_url(self.claude_base):
+            raise RuntimeError("Component origin is not HTTPS or is a local address")
         self.timeout = timeout
         self._client = client
         self.max_codex_fallback_versions = max_codex_fallback_versions
@@ -95,14 +100,14 @@ class HttpUpstreamFetcher:
             return
         with httpx.Client(
             timeout=httpx.Timeout(self.timeout, connect=10.0),
-            follow_redirects=True,
+            follow_redirects=False,
             trust_env=False,
             headers={"User-Agent": "codex-tg-deploy/3.0"},
         ) as client:
             yield client
 
     def _fetch_json(self, client: httpx.Client, url: str) -> dict[str, Any]:
-        resp = client.get(url)
+        resp = client.get(url, follow_redirects=False)
         resp.raise_for_status()
         parsed = resp.json()
         if not isinstance(parsed, dict):
@@ -119,7 +124,7 @@ class HttpUpstreamFetcher:
         if sdk_wheel is None:
             return None
         cli_url = f"{self.pypi_base}/openai-codex-cli-bin/{version}/json"
-        cli_resp = client.get(cli_url)
+        cli_resp = client.get(cli_url, follow_redirects=False)
         if cli_resp.status_code == 404:
             return None
         cli_resp.raise_for_status()
@@ -185,7 +190,7 @@ class HttpUpstreamFetcher:
         if pinned_version is not None:
             version = pinned_version.strip()
         else:
-            stable_resp = client.get(f"{self.claude_base}/stable")
+            stable_resp = client.get(f"{self.claude_base}/stable", follow_redirects=False)
             stable_resp.raise_for_status()
             version = stable_resp.text.strip()
 

@@ -28,6 +28,7 @@ from .storage import (
     sanitize_goal_detail,
     sanitize_metadata_json,
 )
+from .storage.sessions import _decode_metadata
 
 MAGIC = b"CTGCFG1\0"
 KEY_SIZE = 32
@@ -54,6 +55,39 @@ ALL_BACKUP_TABLES: tuple[str, ...] = (
     *(name for name, _ in _CORE_UPSERT_TABLES),
     *_SNAPSHOT_REPLACE_TABLES,
 )
+
+
+def _preserve_workspace_binding(record: dict[str, Any], current: dict[str, Any]) -> None:
+    """Restore preferences without changing the live (cwd, engine, session) binding."""
+    meta = _decode_metadata(current["metadata_json"])
+    saved = _decode_metadata(record.get("metadata_json"))
+    meta.update({k: v for k, v in saved.items() if k not in ("sessions", "cwd_sessions", "engine_settings")})
+
+    settings = meta.get("engine_settings")
+    if not isinstance(settings, dict):
+        settings = {}
+    saved_settings = saved.get("engine_settings")
+    for engine in ("codex", "claude"):
+        slot = saved_settings.get(engine) if isinstance(saved_settings, dict) else None
+        preferences = slot if isinstance(slot, dict) else {}
+        # The snapshot's columns describe only its active engine. Older snapshots
+        # may have those columns without a corresponding engine_settings entry.
+        changes = {}
+        for field in ("model", "effort", "plan_effort"):
+            source = record if engine == record.get("engine") and field in record else preferences
+            if field in source and (source[field] is None or isinstance(source[field], str)):
+                changes[field] = source[field]
+        if not changes:
+            continue
+        if not isinstance(settings.get(engine), dict):
+            settings[engine] = {}
+        settings[engine].update(changes)
+        if engine == current["engine"]:
+            current.update(changes)
+    if settings:
+        meta["engine_settings"] = settings
+    current["metadata_json"] = json.dumps(meta, ensure_ascii=False)
+    record.update(current)
 
 
 def _is_root() -> bool:
@@ -321,7 +355,7 @@ class Backups:
                         or (current["cwd"] != str(candidate)
                             and not Path(current["cwd"]).resolve().is_relative_to(boundary))):
                     raise ValueError(t("runtime.backup_boundary"))
-                record.update(dict(current))
+                _preserve_workspace_binding(record, dict(current))
                 self.preserved_locations += 1
                 if chat == owner_chat:
                     preserve_dm = True

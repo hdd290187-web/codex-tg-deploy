@@ -69,25 +69,38 @@ def venv_python_path(venv_dir: Path) -> Path:
     return win_candidate if win_candidate.exists() or not posix_candidate.exists() else posix_candidate
 
 
+def _select_base_python(*candidates: Path) -> Path:
+    active = Path(sys.prefix).resolve() if sys.prefix != sys.base_prefix else None
+    for candidate in candidates:
+        try:
+            # Python 3.10 can report current/.venv/bin/python as _base_executable.
+            # Resolve the entire chain while current still points at the old release.
+            python = candidate.resolve(strict=True)
+            if not python.is_file() or not os.access(python, os.X_OK):
+                continue
+            if active is not None and python.is_relative_to(active):
+                continue
+            # A copied venv interpreter still uses the adjacent pyvenv.cfg.
+            if (python.parent / "pyvenv.cfg").is_file() or (python.parent.parent / "pyvenv.cfg").is_file():
+                continue
+            return python
+        except (OSError, RuntimeError):  # Missing, inaccessible or cyclic link.
+            continue
+    raise RuntimeError("no usable base Python interpreter outside a virtual environment")
+
+
 def base_python_executable(current_python: Path | None = None) -> Path:
-    """Resolve the underlying non-venv Python binary to prevent nested virtualenvs."""
+    """Find a non-venv Python or preserve an explicit override for the caller."""
     if current_python is not None:
         return current_python
+    names = ("python.exe", "Scripts/python.exe") if os.name == "nt" else (
+        f"bin/python{sys.version_info.major}.{sys.version_info.minor}", "bin/python3", "bin/python",
+    )
+    candidates = [Path(sys.base_prefix) / name for name in names]
     base_exec = getattr(sys, "_base_executable", "")
-    if base_exec and Path(base_exec).is_file():
-        return Path(base_exec)
-    base_prefix = Path(sys.base_prefix)
-    if os.name == "nt":
-        for name in ("python.exe", "Scripts/python.exe"):
-            candidate = base_prefix / name
-            if candidate.is_file():
-                return candidate
-    else:
-        for name in ("bin/python3", "bin/python"):
-            candidate = base_prefix / name
-            if candidate.is_file():
-                return candidate
-    return Path(sys.executable)
+    if base_exec:
+        candidates.insert(0, Path(base_exec))
+    return _select_base_python(*candidates, Path(sys.executable))
 
 
 def filter_requirements_without_codex(requirements_path: Path, target_path: Path) -> Path:
@@ -261,11 +274,11 @@ def build_runtime_venv(
     credentials_path: Path | None = None,
 ) -> dict[str, Any] | None:
     """Create a fresh runtime venv using ``python -m venv`` and ``python -m pip`` only."""
+    creator = _select_base_python(base_python) if base_python is not None else base_python_executable()
     if target.exists():
         shutil.rmtree(target)
-    creator = base_python or base_python_executable()
     run_checked(
-        [str(creator), "-m", "venv", str(target)],
+        [str(creator), "-I", "-B", "-m", "venv", "--copies", str(target)],
         env=environment,
         timeout=180.0,
         credentials_path=credentials_path,

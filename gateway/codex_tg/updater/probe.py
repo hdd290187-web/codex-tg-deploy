@@ -7,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 
 import httpx
 
+from . import host
 from .io_ops import sanitize_detail
 from .models import UpdaterPaths
 
@@ -26,6 +28,58 @@ def isolated_selftest_env(
     extra: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Create an isolated copy of Gateway state & config files for non-destructive selftest."""
+    if paths.root == host.ROOT and sys.platform == "linux" and os.geteuid() == 0:
+        # The mutable Gateway database/configuration must only be opened by its own UID.
+        # Keep pip, the signed metadata and candidate code root-controlled.
+        work_dir.chmod(0o711)
+        work_dir = work_dir / "service-probe"
+        work_dir.mkdir(mode=0o700)
+        identity = host.service_identity()
+        os.chown(work_dir, identity["user"], identity["group"])
+        subprocess.run([
+            sys.executable, "-I", "-B", "-c",
+            "import sys;sys.path.insert(0,sys.argv[1]);from pathlib import Path;"
+            "from codex_tg.updater.probe import _copy_probe_data,UpdaterPaths;"
+            "_copy_probe_data(UpdaterPaths(),Path(sys.argv[2]))",
+            str(paths.current), str(work_dir),
+        ], check=True, timeout=60, cwd="/", env={"PATH": host.SYSTEM_PATH, "LANG": "C.UTF-8"}, **identity)
+    else:
+        _copy_probe_data(paths, work_dir)
+    target = work_dir / "selftest-data"
+    home = work_dir / "selftest-codex-home"
+    # This process drops from root to the service UID. Do not forward administrator
+    # credentials, installer configuration or executable/loader overrides to the child.
+    allowed = (
+        "TELEGRAM_BOT_TOKEN", "ALLOWED_USER_ID", "ALLOWED_CHAT_ID", "CODEX_TG_LANGUAGE", "CODEX_TG_BOT_LANGUAGE",
+        "CODEX_TG_TELEGRAM_API_BASE", "CODEX_TG_ALLOW_INSECURE_TEST_URLS", "CODEX_TG_FORCE_SELFTEST_FAIL",
+        "CODEX_TG_CLAUDE_BIN", "CODEX_TG_AUTH", "CODEX_TG_ENABLE_CLAUDE", "CODEX_TG_TIMEZONE", "CODEX_TG_MODEL",
+        "CODEX_TG_REASONING_EFFORT", "CODEX_TG_PLAN_REASONING_EFFORT", "CODEX_TG_CODEX_PROMPT_ENABLED",
+        "CODEX_TG_VERSION", "CODEX_TG_CONFIG_PUBLIC_KEY", "CODEX_TG_HEALTH_PORT", "CLAUDE_CODE_MODEL", "CLAUDE_CODE_EFFORT",
+    )
+    result = {key: base_env[key] for key in allowed if key in base_env}
+    if os.name == "nt":
+        result.update({key: base_env[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP") if key in base_env})
+    result.update(
+        {
+            "PATH": host.SYSTEM_PATH if os.name != "nt" else base_env.get("PATH", ""),
+            "LANG": "C.UTF-8",
+            "HOME": str(work_dir),
+            "CODEX_HOME": str(home),
+            "CODEX_TG_WORKSPACE_ROOT": str(work_dir / "workspaces"),
+            "CODEX_TG_EXECUTION_MODE": "workspace",
+            "CODEX_TG_DATABASE": str(target / "gateway.db"),
+            "CODEX_TG_UPLOAD_DIR": str(target / "uploads"),
+            "CODEX_TG_LOG_DIR": str(target / "logs"),
+            "CODEX_TG_ENV_FILE": str(work_dir / "unused.env"),
+        }
+    )
+    if extra:
+        result.update(extra)
+    return result
+
+
+def _copy_probe_data(paths: UpdaterPaths, work_dir: Path) -> None:
+    (work_dir / "workspaces").mkdir(mode=0o700, exist_ok=True)
     target = work_dir / "selftest-data"
     target.mkdir(parents=True, exist_ok=True)
     source = paths.data_dir
@@ -58,20 +112,6 @@ def isolated_selftest_env(
     if codex_cfg.exists() and codex_cfg.is_file():
         shutil.copy2(codex_cfg, home / "config.toml")
 
-    result = dict(base_env)
-    result.update(
-        {
-            "CODEX_HOME": str(home),
-            "CODEX_TG_DATABASE": str(target / "gateway.db"),
-            "CODEX_TG_UPLOAD_DIR": str(target / "uploads"),
-            "CODEX_TG_LOG_DIR": str(target / "logs"),
-            "CODEX_TG_ENV_FILE": str(paths.env_file),
-        }
-    )
-    if extra:
-        result.update(extra)
-    return result
-
 
 def run_candidate_selftest(
     python: Path,
@@ -97,14 +137,19 @@ def run_candidate_selftest(
         if model_call:
             arguments.append("--model-call")
 
+    identity: dict[str, Any] = {}
     cwd = "/" if os.name != "nt" else str(script.parent)
+    if sys.platform == "linux" and os.geteuid() == 0 and script.is_relative_to(host.ROOT):
+        identity = host.service_identity()
+        cwd = environment["CODEX_TG_WORKSPACE_ROOT"]
     result = subprocess.run(
-        [str(python), str(script), *arguments],
+        [str(python), "-I", "-B", str(script), *arguments],
         text=True,
         capture_output=True,
         cwd=cwd,
         env=dict(environment),
         timeout=timeout,
+        **identity,
     )
     if result.returncode == 0:
         return
@@ -125,7 +170,7 @@ def is_health_payload_ready(data: object, expected_version: str) -> bool:
         return False
     if "engines" in data:
         engines = data["engines"]
-        if not isinstance(engines, dict):
+        if not isinstance(engines, dict) or "codex" not in engines:
             return False
         return all(
             isinstance(entry, dict) and entry.get("healthy") is True for entry in engines.values()
@@ -136,13 +181,13 @@ def is_health_payload_ready(data: object, expected_version: str) -> bool:
 def _default_service_active() -> bool:
     proc = subprocess.run(
         ["systemctl", "is-active", "--quiet", "codex-tg.service"],
-        capture_output=True,
+        capture_output=True, timeout=5,
     )
     return proc.returncode == 0
 
 
-def _default_fetch_health(url: str) -> str:
-    with httpx.Client(trust_env=False, timeout=2.0) as client:
+def _default_fetch_health(url: str, timeout: float) -> str:
+    with httpx.Client(trust_env=False, timeout=timeout) as client:
         response = client.get(url)
         response.raise_for_status()
         return response.text
@@ -152,11 +197,14 @@ def wait_healthy(
     expected_version: str,
     health_port: int | None = None,
     *,
-    timeout_attempts: int = 30,
+    timeout_attempts: int = 45,
     poll_interval: float = 2.0,
+    timeout_seconds: float = 90,
+    expected_engines: set[str] | None = None,
     check_service_active: Callable[[], bool] | None = None,
     fetch_health: Callable[[str], str] | None = None,
     sleeper: Callable[[float], None] | None = None,
+    legacy_recovery: bool = False,
 ) -> dict[str, Any]:
     """Poll systemd and local ``/health`` endpoint until v3.0 readiness is confirmed."""
     port = (
@@ -166,25 +214,42 @@ def wait_healthy(
     )
     url = f"http://127.0.0.1:{port}/health"
     is_active = check_service_active or _default_service_active
-    fetcher = fetch_health or _default_fetch_health
     sleep_fn = sleeper or time.sleep
-
+    deadline = time.monotonic() + timeout_seconds
     last_payload = "no response"
     for attempt in range(max(1, int(timeout_attempts))):
+        if time.monotonic() >= deadline:
+            break
         if is_active():
             try:
-                raw = fetcher(url)
-                last_payload = raw[:1000]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                raw = fetch_health(url) if fetch_health else _default_fetch_health(url, min(remaining, 15.0))
                 parsed: object = json.loads(raw)
+                if isinstance(parsed, dict):
+                    version = str(parsed.get("version", ""))
+                    summary = {
+                        "version": version if len(version) <= 32 and host.VERSION_RE.fullmatch(version) else "invalid",
+                        "gateway": "ok" if parsed.get("gateway") == "ok" else "not ready",
+                        "db": parsed.get("db") is True,
+                    }
+                    last_payload = json.dumps(summary, separators=(",", ":"))
+                if (legacy_recovery and expected_version.startswith("2.") and isinstance(parsed, dict)
+                        and parsed.get("version") == expected_version and parsed.get("gateway") == "ok"
+                        and parsed.get("db") is True and "engines" not in parsed and "codex_runtime" not in parsed):
+                    return parsed
                 if is_health_payload_ready(parsed, expected_version):
                     assert isinstance(parsed, dict)
-                    return parsed
+                    if expected_engines is None or set(parsed.get("engines", {})) == expected_engines:
+                        return parsed
+                    last_payload += " (engine set mismatch)"
             except Exception as exc:
-                last_payload = f"{last_payload}; exception={exc}"
+                last_payload = f"{last_payload[:200]}; exception={type(exc).__name__}"
         else:
             last_payload = "service inactive"
         if attempt + 1 < max(1, int(timeout_attempts)):
-            sleep_fn(poll_interval)
+            sleep_fn(max(0.0, min(poll_interval, deadline - time.monotonic())))
     raise RuntimeError(
         f"Gateway health check failed for {expected_version}; last_response={last_payload}"
     )

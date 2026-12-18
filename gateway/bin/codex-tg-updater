@@ -6,36 +6,49 @@ import os
 import sys
 from pathlib import Path
 
+_INSTALLED = Path(__file__).absolute() == Path("/usr/local/bin/codex-tg-updater")
+
+
+def _current_root() -> Path:
+    if _INSTALLED:
+        return Path("/opt/codex-tg/current")
+    return Path(os.environ.get("CODEX_TG_ROOT", "/opt/codex-tg")) / "current"
+
 
 def _maybe_reexec_in_venv() -> None:
-    if os.environ.get("CODEX_TG_UPDATER_NO_REEXEC", "").strip() == "1":
+    if _INSTALLED:
+        os.chdir("/")
+        for key in ("CODEX_TG_ROOT", "CODEX_TG_ENV_FILE", "PYTHONPATH", "PYTHONHOME"):
+            os.environ.pop(key, None)
+        os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if not _INSTALLED and os.environ.get("CODEX_TG_UPDATER_NO_REEXEC", "").strip() == "1":
         return
-    if os.environ.get("CODEX_TG_UPDATER_REEXECED", "").strip() == "1":
+    if not _INSTALLED and os.environ.get("CODEX_TG_UPDATER_REEXECED", "").strip() == "1":
         return
-    current_root = Path(os.environ.get("CODEX_TG_ROOT", "/opt/codex-tg")) / "current"
+    current_root = _current_root()
     venv_dir = current_root / ".venv"
     venv_python = venv_dir / "bin" / "python"
     if not venv_python.is_file():
+        if _INSTALLED:
+            raise SystemExit("UPDATER_FAILED: NO_INSTALLATION")
         return
     try:
         # Compare sys.prefix against venv_dir rather than resolving sys.executable:
         # on Linux, .venv/bin/python is a symlink to /usr/bin/python3.X, so
         # Path(sys.executable).resolve() == venv_python.resolve() is True even
         # when running outside the virtual environment under system python3.
-        if Path(sys.prefix).resolve() == venv_dir.resolve():
+        if Path(sys.prefix).resolve() == venv_dir.resolve() and (sys.flags.isolated or not _INSTALLED):
             return
     except OSError:
         return
     os.environ["CODEX_TG_UPDATER_REEXECED"] = "1"
-    os.environ["PYTHONPATH"] = str(current_root)
-    os.execv(str(venv_python), [str(venv_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+    os.execv(str(venv_python), [str(venv_python), "-I", "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 def _ensure_import_path() -> None:
-    candidates = [
-        Path(__file__).resolve().parents[1],
-        Path(os.environ.get("CODEX_TG_ROOT", "/opt/codex-tg")) / "current",
-    ]
+    candidates = [_current_root()]
+    if not _INSTALLED:
+        candidates.append(Path(__file__).resolve().parents[1])
     for candidate in candidates:
         if (candidate / "codex_tg").is_dir():
             text = str(candidate)

@@ -2,11 +2,23 @@
 set -Eeuo pipefail
 
 SCENARIO="${1:-}"
-if [ -z "$SCENARIO" ]; then
-    printf 'Usage: %s <A|B|C|D|E>\n' "$0" >&2
+if ! [[ "$SCENARIO" =~ ^[A-H]$ ]]; then
+    printf 'Usage: %s <A|B|C|D|E|F|G|H>\n' "$0" >&2
     exit 2
 fi
 
+if [ "${MATRIX_ISOLATED:-0}" != 1 ] || [ "$(uname -s)" != Linux ] || [ "${EUID:-1}" != 0 ] ||
+    [ ! -f /matrix-data/fixtures/candidate ] || [ ! -d /matrix-src/gateway ] || [ -e /opt/codex-tg ] ||
+    [ -e /etc/codex-tg.env ] || [ -e /var/lib/codex-tg ] || [ -e /root/.codex ] || [ -e /root/.claude ] ||
+    [ -e /etc/systemd/system/codex-tg.service ] || [ -e /usr/local/bin/codex-tg-updater ] ||
+    [ -e /etc/systemd/system/codex-tg-update-request.socket ] || [ -e /usr/local/bin/codex-tg-update-request ] ||
+    [ -e /etc/systemd/system/codex-tg-update-request@.service ] || [ -e /run/codex-tg-update.sock ]; then
+    printf 'Refusing to run outside a clean, disposable Linux guest with MATRIX_ISOLATED=1.\n' >&2
+    exit 2
+fi
+CANDIDATE=$(cat /matrix-data/fixtures/candidate)
+PATCH_VERSION=$(cat /matrix-data/fixtures/patch)
+[[ "$CANDIDATE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [[ "$PATCH_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 2
 CENTER_HOST="127.0.0.1"
 CENTER_PORT="${MATRIX_CENTER_PORT:-18080}"
 CENTER_URL="http://${CENTER_HOST}:${CENTER_PORT}"
@@ -25,32 +37,60 @@ fail() {
     exit 1
 }
 
+diagnostic_tail() {
+    # Keep exit codes and failure context without echoing synthetic credentials into CI logs.
+    python3 -I -B - "$1" "${2:-40}" <<'PY'
+import collections, os, re, stat, sys
+
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+with os.fdopen(os.open(sys.argv[1], flags), 'rb') as file:
+    info = os.fstat(file.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise SystemExit('Unsafe log file type')
+    if info.st_size > 128 * 1024:
+        file.seek(-128 * 1024, os.SEEK_END)
+        file.readline()  # Skip a potentially truncated secret at the beginning of the excerpt.
+    lines = collections.deque(file, maxlen=int(sys.argv[2]))
+pattern = re.compile(r'\d{5,16}:[a-zA-Z0-9_-]{20,}|(?:sk-|tvly-)[\w.-]{8,}|matrix-(?:claim|install)-secret-'
+                     r'|matrix-(?:synthetic|rebound)|private-legacy-canary|preserved-oauth-token|owner-only-matrix-v320'
+                     r'|sub\.example\.com/secret|bearer\s+|(?:api_key|bot_token|auth_token|password)\W*[:=]', re.I)
+for raw in lines:
+    line = raw.decode('utf8', errors='replace').rstrip()
+    print('[redacted]' if pattern.search(line) else ''.join(c for c in line[:2048] if c.isprintable()))
+PY
+}
+
 cleanup() {
     local code=$?
     set +e
     if [ "$code" -ne 0 ]; then
         printf '\n===== DIAGNOSTICS (scenario %s exited %s) =====\n' "$SCENARIO" "$code" >&2
+        if [ "${MATRIX_REAL_SYSTEMD:-0}" = 1 ]; then
+            printf '%s\n' '--- systemd state before cleanup ---' >&2
+            systemctl show --no-pager --property=ActiveState,SubState,Result,MainPID,ExecMainCode,ExecMainStatus,NRestarts \
+                codex-tg.service codex-tg-update-request.socket codex-tg-update@normal.service >&2 || true
+        fi
         if [ -f /run/fake-systemd/codex-tg.service.log ]; then
             printf -- '--- codex-tg.service.log (tail) ---\n' >&2
-            tail -n 60 /run/fake-systemd/codex-tg.service.log >&2 || true
+            diagnostic_tail /run/fake-systemd/codex-tg.service.log 60 >&2 || true
         fi
         if [ -f /tmp/mock-center.log ]; then
             printf -- '--- mock-center.log (tail) ---\n' >&2
-            tail -n 40 /tmp/mock-center.log >&2 || true
+            diagnostic_tail /tmp/mock-center.log 40 >&2 || true
         fi
         if [ -f /opt/codex-tg/data/update-status.json ]; then
             printf -- '--- update-status.json ---\n' >&2
-            cat /opt/codex-tg/data/update-status.json >&2 || true
+            diagnostic_tail /opt/codex-tg/data/update-status.json >&2 || true
             printf '\n' >&2
         fi
         local extra_log
         for extra_log in \
-            /tmp/scenario-c4a.log /tmp/scenario-c4b.log /tmp/scenario-d1.log /tmp/scenario-d2.log \
+            /tmp/scenario-c4a.log /tmp/scenario-c4b.log /tmp/scenario-d1.log /tmp/scenario-d2.log /tmp/scenario-d2b.log \
             /tmp/scenario-e3.log /tmp/scenario-e2.log /tmp/scenario-e1.log \
             /tmp/scenario-e1-updater.log /tmp/scenario-e1-repeat.log; do
             if [ -f "$extra_log" ]; then
                 printf -- '--- %s (tail) ---\n' "$extra_log" >&2
-                tail -n 40 "$extra_log" >&2 || true
+                diagnostic_tail "$extra_log" 40 >&2 || true
             fi
         done
     fi
@@ -65,13 +105,35 @@ cleanup() {
 }
 trap cleanup EXIT
 
+real_check() {
+    if [ "${MATRIX_REAL_SYSTEMD:-0}" = 1 ]; then
+        python3 -I -B /matrix-bin/systemd_checks.py "$1"
+    fi
+}
+
+assert_no_request_files() {
+    local file
+    for file in /run/codex-tg-update.sock /usr/local/bin/codex-tg-update-request \
+        /etc/systemd/system/codex-tg-update-request.socket /etc/systemd/system/codex-tg-update-request@.service \
+        /etc/systemd/system/codex-tg.service.wants/codex-tg-update-request.socket; do
+        if [ -e "$file" ] || [ -L "$file" ]; then fail "Unexpected update trigger: $file"; fi
+    done
+}
+
 setup_environment() {
     export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-    install -d -m 0755 /usr/local/bin /etc/systemd/system "$STATE_DIR"
-    install -m 0755 /matrix-bin/fake-systemctl /usr/local/bin/systemctl
-    local resolved_systemctl
-    resolved_systemctl=$(command -v systemctl)
-    [ "$resolved_systemctl" = "/usr/local/bin/systemctl" ] || fail "systemctl resolved to $resolved_systemctl"
+    install -d -m 0755 /usr/local/bin /etc/systemd/system
+    install -d -m 0700 "$STATE_DIR"
+    if [ "${MATRIX_REAL_SYSTEMD:-0}" = 1 ]; then
+        [ "$(cat /proc/1/comm)" = systemd ] || fail "Expected systemd as PID 1"
+        [ ! -e /usr/local/bin/systemctl ] || fail "Unexpected systemctl override"
+        log "Real systemd: $(systemctl --version | head -n 1)"
+    else
+        [ -e /.dockerenv ] || fail "Enable MATRIX_REAL_SYSTEMD=1 on a disposable systemd guest"
+        install -m 0755 /matrix-bin/fake-systemctl /usr/local/bin/systemctl
+        [ "$(command -v systemctl)" = "/usr/local/bin/systemctl" ] || fail "fake-systemctl not found"
+        log 'Mock systemd, real service UID/GID'
+    fi
 
     local comp_source="upstream"
     if [ "$SCENARIO" != "A" ] && [ "${MATRIX_DIRECT_UPSTREAM:-0}" != "1" ] \
@@ -84,12 +146,12 @@ setup_environment() {
         /matrix-bin/mock_center.py
         --host "$CENTER_HOST"
         --port "$CENTER_PORT"
-        --installer /matrix-src/install.sh
-        --migrate-script /matrix-src/migrate-v3.sh
+        --installer /matrix-src/installer/install.sh
+        --migrate-script /matrix-src/installer/migrate-v3.sh
         --releases-dir /matrix-data/releases
         --fixtures-dir /matrix-data/fixtures
         --state-dir "$STATE_DIR"
-        --initial-version 3.0.0
+        --initial-version "${CANDIDATE}"
         --component-source "$comp_source"
     )
     if [ -d /matrix-data/cache ]; then
@@ -101,17 +163,20 @@ setup_environment() {
 
     local i=0
     while [ "$i" -lt 50 ]; do
-        if curl -fsS "${CENTER_URL}/_matrix/health" >/dev/null 2>&1; then
+        if curl -q --noproxy '*' --max-time 2 -fsS "${CENTER_URL}/_matrix/health" >/dev/null 2>&1; then
             break
         fi
         sleep 0.2
         i=$((i + 1))
     done
-    curl -fsS "${CENTER_URL}/_matrix/health" >/dev/null 2>&1 || fail "mock_center.py failed to start"
+    curl -q --noproxy '*' --max-time 2 -fsS "${CENTER_URL}/_matrix/health" >/dev/null 2>&1 || fail "mock_center.py failed to start"
 
+    export MATRIX_SCENARIO="$SCENARIO"
     export CODEX_TG_TELEGRAM_API_BASE="$CENTER_URL"
+    export CODEX_TG_LANGUAGE=zh-CN
+    unset CODEX_TG_BOT_LANGUAGE CODEX_HOME CODEX_TG_FORCE_SELFTEST_FAIL
     if [ "$SCENARIO" = "A" ]; then
-        unset CODEX_TG_ALLOW_INSECURE_TEST_URLS || true
+        export CODEX_TG_ALLOW_INSECURE_TEST_URLS=1
         export CODEX_TG_SKIP_APT=0
     else
         export CODEX_TG_ALLOW_INSECURE_TEST_URLS=1
@@ -148,45 +213,81 @@ PY
     eval "$exports"
 }
 
+wait_gateway_ready() {
+    # Type=simple may be active long before Python, SQLite and the engines are ready.
+    python3 -I - "$1" "$2" <<'PY'
+import json, re, subprocess, sys, time
+
+
+def readiness(data, version, mode):
+    # Never include raw health responses, operator input or exception messages in logs.
+    if not isinstance(data, dict):
+        return 'invalid response'
+    actual = str(data.get('version', ''))
+    if actual != version:
+        return 'version=' + (actual if re.fullmatch(r'[0-9]{1,8}\.[0-9]{1,8}\.[0-9]{1,8}', actual) else 'invalid')
+    if data.get('gateway') != 'ok':
+        return 'gateway not ready'
+    if data.get('db') is not True:
+        return 'database not ready'
+    if version == '2.4.1' and mode == 'legacy':
+        return None  # Only this historical fixture predates per-engine health.
+    engines = data.get('engines')
+    expected = {'codex'} if mode == 'codex' else {'codex', 'claude'}
+    if not isinstance(engines, dict) or set(engines) != expected:
+        return 'engine set mismatch'
+    for name in sorted(expected):
+        if not isinstance(engines[name], dict) or engines[name].get('healthy') is not True:
+            return name + ' not ready'
+    return None
+
+
+def probe(remaining):
+    # Bound the entire request, including response reads. Never follow redirects or inherit proxies.
+    result = subprocess.run(['curl', '-q', '--noproxy', '*', '-fsS', '--max-time', str(min(15, remaining)),
+                             '--max-filesize', '65536', 'http://127.0.0.1:17654/health'],
+                            capture_output=True, timeout=remaining, check=True)
+    return json.loads(result.stdout)
+
+
+def wait_ready(version, mode, fetch=probe, clock=time.monotonic, sleep=time.sleep):
+    start = clock()
+    deadline = start + 90
+    attempts = 0
+    last = 'no response'
+    while (remaining := deadline - clock()) > 0:
+        attempts += 1
+        try:
+            last = readiness(fetch(remaining), version, mode)
+        except subprocess.CalledProcessError as exc:
+            last = f'curl exit {exc.returncode}'
+        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            last = type(exc).__name__
+        if last is None:
+            print(f'Gateway ready after {clock() - start:.1f}s ({attempts} attempts, version={version}, engines={mode})')
+            return
+        sleep(max(0, min(1, deadline - clock())))
+    raise SystemExit(f'Gateway readiness timed out after 90s ({attempts} attempts, expected={version}, engines={mode}, last={last})')
+
+
+if __name__ == '__main__':
+    wait_ready(*sys.argv[1:])
+PY
+    systemctl is-active --quiet codex-tg.service || fail "Gateway inactive after readiness check ($1)"
+}
+
 assert_health() {
     local expected_version="$1"
-    local body
-    body=$(curl -fsS --noproxy '*' "http://127.0.0.1:17654/health")
-    PAYLOAD="$body" python3 - "$expected_version" <<'PY'
-import json, os, sys
-expected = sys.argv[1]
-data = json.loads(os.environ["PAYLOAD"])
-assert data.get("gateway") == "ok", f"unexpected gateway status: {data}"
-assert data.get("db") is True, f"db not healthy: {data}"
-assert str(data.get("version")) == expected, f"version mismatch: {data.get('version')} != {expected}"
-engines = data.get("engines")
-assert isinstance(engines, dict), f"missing engines map: {data}"
-for name in ("codex", "claude"):
-    entry = engines.get(name)
-    assert isinstance(entry, dict) and entry.get("healthy") is True, f"engine {name} unhealthy: {entry}"
-PY
-    log "Health check verified (version=$expected_version, gateway=ok, db=true, codex=healthy, claude=healthy)"
+    wait_gateway_ready "$expected_version" "${2:-dual}"
+    if [ "$expected_version" != 3.2.0 ]; then assert_service_boundaries; fi
+    log "Health check verified (version=$expected_version, gateway=ok, db=true, engines=${2:-dual})"
 }
 
 assert_legacy_health() {
-    local expected_version="$1"
-    local i=0 body=""
-    while [ "$i" -lt 25 ]; do
-        if body=$(curl -fsS --noproxy '*' "http://127.0.0.1:17654/health" 2>/dev/null); then
-            break
-        fi
-        sleep 0.2
-        i=$((i + 1))
-    done
-    [ -n "$body" ] || fail "legacy /health unreachable (expected version=$expected_version)"
-    PAYLOAD="$body" python3 - "$expected_version" <<'PY'
-import json, os, sys
-expected = sys.argv[1]
-data = json.loads(os.environ["PAYLOAD"])
-assert data.get("gateway") == "ok", f"unexpected legacy gateway status: {data}"
-assert str(data.get("version")) == expected, f"legacy version mismatch: {data.get('version')} != {expected}"
-PY
-    log "Legacy health check verified (version=$expected_version)"
+    local mode=dual
+    if [ "$1" = 2.4.1 ]; then mode=legacy; fi
+    wait_gateway_ready "$1" "$mode"
+    log "Legacy health check verified (version=$1, gateway=ok, db=true, engines=$mode)"
 }
 
 assert_config_audit_normal() {
@@ -195,7 +296,7 @@ from pathlib import Path
 from codex_cli_bin import bundled_codex_path
 from codex_tg.config_audit import audit_claude, audit_codex
 
-codex_res = audit_codex(Path("/root/.codex/config.toml"), runtime=str(bundled_codex_path()))
+codex_res = audit_codex(Path("/var/lib/codex-tg/.codex/config.toml"), runtime=str(bundled_codex_path()))
 assert codex_res.state == "正常", f"audit_codex failed: {codex_res}"
 
 claude_res = audit_claude(
@@ -222,9 +323,14 @@ for raw in pathlib.Path("/etc/codex-tg.env").read_text(encoding="utf-8").splitli
     key, value = line.split("=", 1)
     parts = shlex.split(value)
     env[key.strip()] = parts[0] if parts else ""
-env["CODEX_HOME"] = "/root/.codex"
+import pwd
+identity = pwd.getpwnam("codex-tg")
+env["CODEX_HOME"] = "/var/lib/codex-tg/.codex"
+env["HOME"] = "/var/lib/codex-tg"
 proc = subprocess.run(
-    ["/opt/codex-tg/current/.venv/bin/python", "/opt/codex-tg/current/bin/codex-tg-selftest"],
+    ["/opt/codex-tg/current/.venv/bin/python", "-I", "-B", "/opt/codex-tg/current/bin/codex-tg-selftest"],
+    user=identity.pw_uid, group=identity.pw_gid, extra_groups=[], umask=0o077,
+    cwd="/var/lib/codex-tg/workspaces",
     env=env,
     capture_output=True,
     text=True,
@@ -235,7 +341,7 @@ sys.stderr.write(proc.stderr)
 raise SystemExit(proc.returncode)
 PY
     )
-    printf '%s\n' "$output" | grep -q 'CODEX_TG_SELFTEST_OK' || fail "codex-tg-selftest missing CODEX_TG_SELFTEST_OK"
+    grep -q 'CODEX_TG_SELFTEST_OK' <<<"$output" || fail "codex-tg-selftest missing CODEX_TG_SELFTEST_OK"
     log "Real codex-tg-selftest passed (Telegram enabled)"
 }
 
@@ -332,13 +438,17 @@ install_from_center() {
     create_deployment "$version"
     local script_file="/tmp/install-${LAST_DEPLOY_ID}.sh"
     curl -fsSL --noproxy '*' "$LAST_INSTALL_URL" -o "$script_file"
-    bash "$script_file" >"$log_file" 2>&1
+    if [ "$version" = 3.2.0 ]; then
+        CODEX_TG_SELFTEST_ARGS='--only-engine codex' bash "$script_file" >"$log_file" 2>&1
+    else
+        bash "$script_file" --auth login --with-claude >"$log_file" 2>&1
+    fi
 }
 
 run_scenario_a() {
     log "Running Scenario A: Fresh install (direct upstream PyPI + Anthropic HTTPS)"
-    install_from_center 3.0.0 /tmp/scenario-a-install.log || {
-        cat /tmp/scenario-a-install.log >&2
+    install_from_center "${CANDIDATE}" /tmp/scenario-a-install.log || {
+        diagnostic_tail /tmp/scenario-a-install.log >&2
         fail "Scenario A install.sh exited non-zero"
     }
     grep -q 'Codex TG 部署成功' /tmp/scenario-a-install.log || fail "missing success banner"
@@ -366,14 +476,16 @@ PY
     [ "$repeat_code" = "410" ] || fail "repeat claim expected HTTP 410, got $repeat_code"
     log "Repeat claim returned HTTP 410"
 
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] \
-        || fail "current symlink does not point to 3.0.0"
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] \
+        || fail "current symlink does not point to ${CANDIDATE}"
     assert_env_file_clean
-    /root/.local/bin/codex --version | grep -q '0\.173\.' || fail "managed codex wrapper version check failed"
+    grep -qx 'CODEX_TG_AUTH="login"' /etc/codex-tg.env || fail 'A did not persist CLI login'
+    if grep -Eq '^CODEX_TG_(BOT_)?LANGUAGE=' /etc/codex-tg.env; then fail 'A terminal locale leaked into Telegram'; fi
+    grep -Fq "$(python3 -c 'import json; print(json.load(open("/matrix-data/fixtures/metadata.json"))["codex_version"])')" <<<"$(/usr/local/bin/codex-tg-codex --version)" || fail "managed codex wrapper version check failed"
     /opt/codex-tg/claude/current --version >/dev/null || fail "claude binary --version failed"
     assert_config_audit_normal
     run_real_selftest
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
 
     # Confirm Mock Telegram Bot API received real calls from selftest + Gateway startup
     local tg_json
@@ -381,11 +493,23 @@ PY
     PAYLOAD="$tg_json" python3 - <<'PY'
 import json, os
 counts = json.loads(os.environ["PAYLOAD"]).get("counts", {})
-for method in ("getMe", "deleteWebhook", "setMyCommands", "sendMessage"):
+assert counts.get("deleteWebhook", 0) == 0, "unconfirmed webhook takeover"
+for method in ("getMe", "getWebhookInfo", "setMyCommands", "sendMessage"):
     assert counts.get(method, 0) >= 1, f"Telegram {method} was not called: {counts}"
 PY
-    log "Mock Telegram API interactions verified (getMe/deleteWebhook/setMyCommands/sendMessage)"
+    log "Mock Telegram API interactions verified (getMe/getWebhookInfo/setMyCommands/sendMessage)"
     assert_no_secrets_leaked "$LAST_DEPLOY_ID" "$LAST_CLAIM_TOKEN" /tmp/scenario-a-install.log
+    real_check request
+    snapshot_hashes /tmp/a-retained.json /etc/codex-tg.env /opt/codex-tg/data/credentials.json \
+        /var/lib/codex-tg/.codex/config.toml /etc/codex-tg-release.pub
+    python3 -I /matrix-src/installer/self_host.py uninstall
+    assert_no_request_files
+    if systemctl is-active --quiet codex-tg.service; then fail 'A service still active after uninstall'; fi
+    python3 -I /matrix-src/installer/self_host.py install
+    verify_hashes /tmp/a-retained.json
+    assert_health "$CANDIDATE"
+    real_check listener
+    real_check journal
     log "Scenario A PASSED"
 }
 
@@ -471,10 +595,11 @@ SH
     chmod 0755 /opt/codex-tg-proxy/mihomo
     printf 'PROXY_OLD=1\n' >/etc/codex-tg-proxy.env
     chmod 0600 /etc/codex-tg-proxy.env
+    systemctl daemon-reload
     systemctl enable --now codex-tg-proxy.service
     systemctl is-active --quiet codex-tg-proxy.service || fail "legacy proxy stub failed to start"
     systemctl enable --now codex-tg.service
-    systemctl is-active --quiet codex-tg.service || fail "legacy v2.4.1 service failed to start"
+    assert_legacy_health 2.4.1
 
     # 3. Seed user Codex / Claude sessions, memories, auth, .env, and business files
     mkdir -p /root/.codex/sessions /root/.codex/memories /root/.claude/projects/demo /root/my-business-app
@@ -487,7 +612,18 @@ SH
     printf '{"customLocalFlag":true}\n' >/root/.claude/settings.local.json
     printf 'print("user business app intact")\n' >/root/my-business-app/main.py
 
+    cat >/root/.codex/config.toml <<'TOML'
+sandbox_mode = "read-only"
+[mcp_servers.private]
+command = "private-legacy-canary"
+TOML
+    mkdir -p /opt/codex-tg/data/claude /opt/codex-tg/data/permission-backups /opt/codex-tg/data/config-template-state
+    printf '%s\n' '{"permissions":{"deny":["Read(/private/**)"]},"env":{"PRIVATE":"private-legacy-canary"}}' \
+        >/opt/codex-tg/data/claude/settings.json
+    printf '%s\n' 'private-legacy-canary' >/opt/codex-tg/data/permission-backups/legacy.toml
+    printf '%s\n' 'private-legacy-canary' >/opt/codex-tg/data/config-template-state/codex.toml
     local preserved_files=(
+        /root/.codex/config.toml
         /root/.codex/sessions/legacy-session.jsonl
         /root/.codex/memories/notes.md
         /root/.codex/auth.json
@@ -499,17 +635,17 @@ SH
     snapshot_hashes /tmp/scenario-b-preserved.json "${preserved_files[@]}"
 
     # 4. Run v3.0 install.sh over legacy installation
-    install_from_center 3.0.0 /tmp/scenario-b-install.log || {
-        cat /tmp/scenario-b-install.log >&2
+    install_from_center "${CANDIDATE}" /tmp/scenario-b-install.log || {
+        diagnostic_tail /tmp/scenario-b-install.log >&2
         fail "Scenario B install.sh exited non-zero"
     }
 
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] \
-        || fail "current symlink not upgraded to 3.0.0"
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] \
+        || fail "current symlink not upgraded to ${CANDIDATE}"
     assert_env_file_clean
     assert_config_audit_normal
     run_real_selftest
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
 
     # 5. Assert all legacy proxy units, drop-ins, binaries, and scripts were removed
     local legacy_item
@@ -535,136 +671,167 @@ SH
     # 6. Assert byte-level SHA-256 preservation of all user files & unrelated .env line
     verify_hashes /tmp/scenario-b-preserved.json
     grep -qx 'UNRELATED_CUSTOM=keep-me' /root/.codex/.env || fail "UNRELATED_CUSTOM=keep-me lost from .env"
-    log "All 7 user Codex/Claude/business files SHA-256 byte-for-byte preserved"
+    /opt/codex-tg/current/.venv/bin/python -I -B - <<'PY'
+import json, pathlib, tomlkit
+root = pathlib.Path('/opt/codex-tg')
+config = pathlib.Path('/var/lib/codex-tg/.codex/config.toml')
+assert tomlkit.loads(config.read_text())['sandbox_mode'] == 'read-only'
+assert 'Read(/private/**)' in json.loads((root / 'data/claude/settings.json').read_bytes())['permissions']['deny']
+for path in [config, *(root / 'data').rglob('*')]:
+    if path.is_file():
+        assert b'private-legacy-canary' not in path.read_bytes(), 'B exposed a private legacy file'
+receipt = json.loads((root / 'installation.json').read_bytes())
+saved = root / 'backups' / receipt['previous']
+assert (saved / 'legacy-config.toml').read_bytes() == pathlib.Path('/root/.codex/config.toml').read_bytes()
+assert (saved / 'data/permission-backups/legacy.toml').read_text().strip() == 'private-legacy-canary'
+PY
+    log "B preserved 8 personal files, read-only and deny rules, without copying private configuration"
 
-    # 7. Assert backup snapshots exist under both /root/.codex/backups and /opt/codex-tg/backups
+    # 7. Administrator snapshots live outside both the personal and service home.
     local codex_backups opt_backups
-    codex_backups=$(find /root/.codex/backups -mindepth 1 -maxdepth 1 -type d | wc -l)
+    codex_backups=$(find /opt/codex-tg/backups -name legacy-auth.json -type f | wc -l)
     opt_backups=$(find /opt/codex-tg/backups -mindepth 1 -maxdepth 1 -type d | wc -l)
-    [ "$codex_backups" -ge 1 ] || fail "missing backup snapshot in /root/.codex/backups"
+    [ "$codex_backups" -ge 1 ] || fail "missing protected backup of old auth.json"
     [ "$opt_backups" -ge 1 ] || fail "missing backup snapshot in /opt/codex-tg/backups"
     log "Backup snapshots verified (codex=$codex_backups, opt=$opt_backups)"
 
     assert_no_secrets_leaked "$LAST_DEPLOY_ID" "$LAST_CLAIM_TOKEN" /tmp/scenario-b-install.log
+    real_check journal
     log "Scenario B PASSED"
 }
 
 run_scenario_c() {
-    log "Running Scenario C: Tampered signatures / SHA-256 interception with zero damage to v3.0.0"
+    log "Running Scenario C: Tampered signatures / SHA-256 interception with zero damage to v${CANDIDATE}"
 
-    install_from_center 3.0.0 /tmp/scenario-c-base.log || {
-        cat /tmp/scenario-c-base.log >&2
-        fail "Scenario C baseline 3.0.0 install failed"
+    install_from_center "${CANDIDATE}" /tmp/scenario-c-base.log || {
+        diagnostic_tail /tmp/scenario-c-base.log >&2
+        fail "Scenario C baseline ${CANDIDATE} install failed"
     }
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
     run_real_selftest
 
     local managed_files=(
         /etc/codex-tg.env
-        /root/.codex/config.toml
+        /var/lib/codex-tg/.codex/config.toml
         /opt/codex-tg/data/claude/settings.json
         /etc/systemd/system/codex-tg.service
         /etc/systemd/system/codex-tg-update@.service
+        /etc/systemd/system/codex-tg-update-request.socket
+        /etc/systemd/system/codex-tg-update-request@.service
+        /usr/local/bin/codex-tg-update-request
+        /opt/codex-tg/installation.json
         /usr/local/bin/codex-tg-updater
         /etc/codex-tg-release.pub
-        /root/.local/bin/codex
+        /usr/local/bin/codex-tg-codex
     )
     snapshot_hashes /tmp/scenario-c-baseline.json "${managed_files[@]}"
 
-    # C1: Tampered codex-tg-3.0.1.json.sig
-    log "C1: Testing tampered codex-tg-3.0.1.json.sig interception"
-    set_center_control 3.0.1 bad-release-sig
-    if install_from_center 3.0.1 /tmp/scenario-c1.log; then
+    # C1: Tampered codex-tg-${PATCH_VERSION}.json.sig
+    log "C1: Testing tampered codex-tg-${PATCH_VERSION}.json.sig interception"
+    set_center_control "${PATCH_VERSION}" bad-release-sig
+    if install_from_center "${PATCH_VERSION}" /tmp/scenario-c1.log; then
         fail "C1 unexpectedly succeeded with tampered release manifest signature"
     fi
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] || fail "C1 altered current symlink"
+    grep -Eq 'Ed25519 .*manifest' /tmp/scenario-c1.log || fail 'c1 failed before the intended check'
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] || fail "C1 altered current symlink"
     verify_hashes /tmp/scenario-c-baseline.json
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
 
     # C2: Tampered components.json.sig
     log "C2: Testing tampered components.json.sig interception"
-    set_center_control 3.0.1 bad-components-sig
-    if install_from_center 3.0.1 /tmp/scenario-c2.log; then
+    set_center_control "${PATCH_VERSION}" bad-components-sig
+    if install_from_center "${PATCH_VERSION}" /tmp/scenario-c2.log; then
         fail "C2 unexpectedly succeeded with tampered components.json.sig"
     fi
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] || fail "C2 altered current symlink"
+    grep -Eq 'Ed25519 .*components' /tmp/scenario-c2.log || fail 'c2 failed before the intended check'
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] || fail "C2 altered current symlink"
     verify_hashes /tmp/scenario-c-baseline.json
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
 
-    # C3: Tampered codex-tg-3.0.1.tar.gz (broken SHA-256)
-    log "C3: Testing tampered codex-tg-3.0.1.tar.gz SHA-256 interception"
-    set_center_control 3.0.1 bad-tarball-sha256
-    if install_from_center 3.0.1 /tmp/scenario-c3.log; then
+    # C3: Tampered codex-tg-${PATCH_VERSION}.tar.gz (broken SHA-256)
+    log "C3: Testing tampered codex-tg-${PATCH_VERSION}.tar.gz SHA-256 interception"
+    set_center_control "${PATCH_VERSION}" bad-tarball-sha256
+    if install_from_center "${PATCH_VERSION}" /tmp/scenario-c3.log; then
         fail "C3 unexpectedly succeeded with tampered tarball SHA-256"
     fi
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] || fail "C3 altered current symlink"
+    grep -Eq 'SHA-256 .*校验|SHA-256 mismatch' /tmp/scenario-c3.log || fail 'c3 failed before the intended check'
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] || fail "C3 altered current symlink"
     verify_hashes /tmp/scenario-c-baseline.json
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
 
     # C4a: Updater --mode normal against tampered latest.json.sig
     log "C4a: Testing codex-tg-updater --mode normal against tampered latest.json.sig"
-    set_center_control 3.0.1 bad-latest-sig
+    set_center_control "${PATCH_VERSION}" bad-latest-sig
+    real_check tamper
     if /usr/local/bin/codex-tg-updater --mode normal >/tmp/scenario-c4a.log 2>&1; then
         fail "C4a updater unexpectedly succeeded with tampered latest.json.sig"
     fi
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] || fail "C4a altered current symlink"
+    grep -Eq 'signature verification failed' /tmp/scenario-c4a.log || fail 'c4a failed before the intended check'
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] || fail "C4a altered current symlink"
     python3 - <<'PY'
 import json, pathlib
 data = json.loads(pathlib.Path("/opt/codex-tg/data/update-status.json").read_text(encoding="utf-8"))
-assert data.get("state") == "FAILED", f"expected FAILED update status, got {data}"
+assert data.get("state") == "FAILED", "expected FAILED update status"
 PY
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
 
     # C4b: Updater --mode codex against tampered components.json.sig
     log "C4b: Testing codex-tg-updater --mode codex against tampered components.json.sig"
-    set_center_control 3.0.1 bad-components-sig
+    set_center_control "${PATCH_VERSION}" bad-components-sig
     if /usr/local/bin/codex-tg-updater --mode codex >/tmp/scenario-c4b.log 2>&1; then
         fail "C4b updater unexpectedly succeeded with tampered components.json.sig"
     fi
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] || fail "C4b altered current symlink"
+    grep -Eq 'signature verification failed' /tmp/scenario-c4b.log || fail 'c4b failed before the intended check'
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] || fail "C4b altered current symlink"
     python3 - <<'PY'
 import json, pathlib
 data = json.loads(pathlib.Path("/opt/codex-tg/data/update-status.json").read_text(encoding="utf-8"))
-assert data.get("state") == "FAILED", f"expected FAILED update status, got {data}"
+assert data.get("state") == "FAILED", "expected FAILED update status"
 PY
     verify_hashes /tmp/scenario-c-baseline.json
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
     run_real_selftest
+    real_check journal
     log "Scenario C PASSED"
 }
 
 run_scenario_d() {
     log "Running Scenario D: Simulated selftest failure -> automatic atomic rollback (installer + updater)"
 
-    install_from_center 3.0.0 /tmp/scenario-d-base.log || {
-        cat /tmp/scenario-d-base.log >&2
-        fail "Scenario D baseline 3.0.0 install failed"
+    install_from_center "${CANDIDATE}" /tmp/scenario-d-base.log || {
+        diagnostic_tail /tmp/scenario-d-base.log >&2
+        fail "Scenario D baseline ${CANDIDATE} install failed"
     }
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
     run_real_selftest
 
     local managed_files=(
         /etc/codex-tg.env
-        /root/.codex/config.toml
+        /var/lib/codex-tg/.codex/config.toml
         /opt/codex-tg/data/claude/settings.json
         /etc/systemd/system/codex-tg.service
         /etc/systemd/system/codex-tg-update@.service
+        /etc/systemd/system/codex-tg-update-request.socket
+        /etc/systemd/system/codex-tg-update-request@.service
+        /usr/local/bin/codex-tg-update-request
+        /opt/codex-tg/installation.json
         /usr/local/bin/codex-tg-updater
         /etc/codex-tg-release.pub
         /etc/codex-tg-config.pub
-        /root/.local/bin/codex
+        /usr/local/bin/codex-tg-codex
     )
     snapshot_hashes /tmp/scenario-d-baseline.json "${managed_files[@]}"
 
-    # D1: Installer upgrade 3.0.0 -> 3.0.1 with CODEX_TG_FORCE_SELFTEST_FAIL=1 must roll back atomically
+    # D1: Installer upgrade ${CANDIDATE} -> ${PATCH_VERSION} with CODEX_TG_FORCE_SELFTEST_FAIL=1 must roll back atomically
     log "D1: Testing install.sh automatic atomic rollback on forced selftest failure"
-    set_center_control 3.0.1 none
-    create_deployment 3.0.1
+    set_center_control "${PATCH_VERSION}" none
+    create_deployment "${PATCH_VERSION}"
     local d1_script="/tmp/install-d1.sh"
     curl -fsSL --noproxy '*' "$LAST_INSTALL_URL" -o "$d1_script"
-    if CODEX_TG_FORCE_SELFTEST_FAIL=1 bash "$d1_script" >/tmp/scenario-d1.log 2>&1; then
+    if CODEX_TG_FORCE_SELFTEST_FAIL=1 bash "$d1_script" --auth login --with-claude >/tmp/scenario-d1.log 2>&1; then
         fail "D1 install.sh unexpectedly succeeded despite CODEX_TG_FORCE_SELFTEST_FAIL=1"
     fi
+    grep -Eq 'CODEX_TG_FORCE_SELFTEST_FAIL' /tmp/scenario-d1.log || fail 'd1 failed before the intended check'
 
     local d1_dep_json
     d1_dep_json=$(curl -fsS "${CENTER_URL}/_matrix/deployments/${LAST_DEPLOY_ID}")
@@ -674,24 +841,24 @@ dep = json.loads(os.environ["PAYLOAD"])
 finish = dep.get("finish")
 assert isinstance(finish, dict) and finish.get("success") is False, f"expected finish(success=false): {finish}"
 PY
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] \
-        || fail "D1 did not roll back /opt/codex-tg/current to 3.0.0"
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] \
+        || fail "D1 did not roll back /opt/codex-tg/current to ${CANDIDATE}"
     verify_hashes /tmp/scenario-d-baseline.json
-    systemctl is-active --quiet codex-tg.service || fail "D1 rolled-back codex-tg.service is not active"
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
     run_real_selftest
     log "D1 installer atomic rollback verified"
 
-    # D2: Updater --mode normal from 3.0.0 -> 3.0.1 with CODEX_TG_FORCE_SELFTEST_FAIL=1 must roll back cleanly
+    # D2: Updater --mode normal from ${CANDIDATE} -> ${PATCH_VERSION} with CODEX_TG_FORCE_SELFTEST_FAIL=1 must roll back cleanly
     log "D2: Testing codex-tg-updater --mode normal automatic rollback on forced selftest failure"
-    set_center_control 3.0.1 none
+    set_center_control "${PATCH_VERSION}" none
     if CODEX_TG_FORCE_SELFTEST_FAIL=1 /usr/local/bin/codex-tg-updater --mode normal \
         >/tmp/scenario-d2.log 2>&1; then
         fail "D2 updater unexpectedly succeeded despite CODEX_TG_FORCE_SELFTEST_FAIL=1"
     fi
+    grep -Eq 'CODEX_TG_FORCE_SELFTEST_FAIL' /tmp/scenario-d2.log || fail 'd2 failed before the intended check'
 
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.0.0" ] \
-        || fail "D2 did not preserve/roll back /opt/codex-tg/current to 3.0.0"
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] \
+        || fail "D2 did not preserve/roll back /opt/codex-tg/current to ${CANDIDATE}"
     verify_hashes /tmp/scenario-d-baseline.json
     [ -f /opt/codex-tg/data/update-status.json ] || fail "D2 missing update-status.json"
     [ "$(stat -c %a /opt/codex-tg/data/update-status.json)" = "600" ] \
@@ -699,19 +866,62 @@ PY
     python3 - <<'PY'
 import json, pathlib
 data = json.loads(pathlib.Path("/opt/codex-tg/data/update-status.json").read_text(encoding="utf-8"))
-assert data.get("state") == "FAILED", f"D2 expected update-status FAILED, got {data}"
+assert data.get("state") == "FAILED", "D2 expected update-status FAILED"
 PY
-    systemctl is-active --quiet codex-tg.service || fail "D2 codex-tg.service is not active"
-    assert_health 3.0.0
+    assert_health "${CANDIDATE}"
     run_real_selftest
-    log "D2 updater atomic rollback verified"
+    log 'D2a verified rejection before switching. D2b will reject a ready candidate after switching.'
+    if /opt/codex-tg/current/.venv/bin/python -I -B - "$PATCH_VERSION" "$CANDIDATE" >/tmp/scenario-d2b.log 2>&1 <<'PY'
+import sys
+from pathlib import Path
+base = Path('/opt/codex-tg')
+sys.path.insert(0, str((base / 'current').resolve()))
+from codex_tg.updater.cli import main
+from codex_tg.updater.workflows import UpdaterService
+original = UpdaterService._default_wait_healthy
+
+def probe(self, version):
+    payload = original(self, version)
+    assert (base / 'current/VERSION').read_text().strip() == version == payload['version']
+    assert (base / 'pending.json').is_file()
+    if version == sys.argv[1]:
+        print('MATRIX_NEW_RELEASE_READY', flush=True)
+        raise RuntimeError('MATRIX_REJECT_AFTER_SWITCH')
+    assert version == sys.argv[2]
+    print('MATRIX_OLD_RELEASE_READY', flush=True)
+    return payload
+
+UpdaterService._default_wait_healthy = probe
+raise SystemExit(main(['--mode', 'normal']))
+PY
+    then
+        fail 'D2b accepted a forced post-switch probe failure'
+    fi
+    grep -qx MATRIX_NEW_RELEASE_READY /tmp/scenario-d2b.log || fail 'D2b never reached the ready patch'
+    grep -qx MATRIX_OLD_RELEASE_READY /tmp/scenario-d2b.log || fail 'D2b never verified the recovered release'
+    [ ! -e /opt/codex-tg/pending.json ] || fail 'D2b recovery still pending'
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] || fail 'D2b pointer changed'
+    python3 -I - <<'PY'
+import json, pathlib
+status = json.loads(pathlib.Path('/opt/codex-tg/data/update-status.json').read_bytes())
+assert status['state'] == 'FAILED' and 'MATRIX_REJECT_AFTER_SWITCH' in status['detail']
+PY
+    verify_hashes /tmp/scenario-d-baseline.json
+    assert_health "${CANDIDATE}"
+    real_check listener
+    assert_no_secrets_leaked "$LAST_DEPLOY_ID" "$LAST_CLAIM_TOKEN" /tmp/scenario-d*.log
+    log 'D2b verified rollback after a real switch and both health probes'
+    real_check journal
     log "Scenario D PASSED"
 }
 
 run_scenario_e() {
     log "Running Scenario E: Realistic v2.4.1 in-place migration via migrate-v3.sh (E3 preflight -> E2 rollback -> E1 migrate)"
 
-    local bot_token
+    local bot_token codex_key claude_key
+    # Generate fixed synthetic credentials for both the historical inputs and all comparisons.
+    printf -v codex_key 'sk-%s-secret-%d' legacy-codex 999
+    printf -v claude_key 'sk-ant-%s-secret-%d' legacy 888
     bot_token=$(python3 - <<'PY'
 import json, pathlib
 meta = json.loads(pathlib.Path("/matrix-data/fixtures/metadata.json").read_text(encoding="utf-8"))
@@ -995,10 +1205,10 @@ PY
 TELEGRAM_BOT_TOKEN="${bot_token}"
 ALLOWED_USER_ID=10001
 ALLOWED_CHAT_ID=10001
-CODEX_TG_API_KEY=sk-legacy-codex-secret-999
+CODEX_TG_API_KEY=${codex_key}
 CODEX_TG_BASE_URL=https://relay.example.com/v1
 ANTHROPIC_BASE_URL=https://claude-relay.example.com
-ANTHROPIC_API_KEY=sk-ant-legacy-secret-888
+ANTHROPIC_API_KEY=${claude_key}
 CODEX_TG_NETWORK_MODE=proxy
 CODEX_TG_TELEGRAM_NETWORK=PROXY
 MIHOMO_SUB_URL=https://sub.example.com/secret
@@ -1039,7 +1249,7 @@ args = ["-y", "tavily-mcp@latest"]
 TOML
     chmod 0600 /root/.codex/config.toml
 
-    cat >/opt/codex-tg/data/credentials.json <<'JSON'
+    cat >/opt/codex-tg/data/credentials.json <<JSON
 {
   "active": {
     "codex": "rev-legacy-codex",
@@ -1049,13 +1259,13 @@ TOML
     "rev-legacy-codex": {
       "engine": "codex",
       "base_url": "https://relay.example.com/v1",
-      "api_key": "sk-legacy-codex-secret-999",
+      "api_key": "${codex_key}",
       "auth": "api_key"
     },
     "rev-legacy-claude": {
       "engine": "claude",
       "base_url": "https://claude-relay.example.com",
-      "api_key": "sk-ant-legacy-secret-888",
+      "api_key": "${claude_key}",
       "auth": "api_key"
     }
   }
@@ -1085,10 +1295,10 @@ JSON
     printf '{"session":"cl_legacy_002","note":"preserve-claude-session"}\n' >/root/.claude/projects/demo/keep.jsonl
     printf 'preserved-upload-payload-v241\n' >/opt/codex-tg/data/uploads/keep.txt
 
+    systemctl daemon-reload
     systemctl enable --now codex-tg-proxy.service
     systemctl is-active --quiet codex-tg-proxy.service || fail "E seed: codex-tg-proxy.service failed to start"
     systemctl enable --now codex-tg.service
-    systemctl is-active --quiet codex-tg.service || fail "E seed: codex-tg.service failed to start"
     assert_legacy_health 2.4.1
 
     local full_snapshot_files=(
@@ -1122,8 +1332,8 @@ JSON
     snapshot_hashes /tmp/scenario-e-full.json "${full_snapshot_files[@]}"
     snapshot_hashes /tmp/scenario-e-user.json "${user_preserved_files[@]}"
 
-    # Switch mock center release to 3.1.1 and fetch public migrate-v3.sh
-    set_center_control 3.1.1 none
+    # Switch mock center release to ${CANDIDATE} and fetch public migrate-v3.sh
+    set_center_control "${CANDIDATE}" none
     curl -fsSL --noproxy '*' "${CENTER_URL}/codex-deploy/migrate-v3.sh" -o /tmp/migrate-v3.sh
     bash -n /tmp/migrate-v3.sh || fail "fetched migrate-v3.sh failed bash -n"
 
@@ -1138,7 +1348,7 @@ JSON
         || fail "E3 missing Telegram reference in abort message"
     verify_hashes /tmp/scenario-e-full.json
     [ ! -e /etc/codex-tg-config.pub ] || fail "E3 unexpectedly created /etc/codex-tg-config.pub"
-    [ ! -e /opt/codex-tg/releases/3.1.1 ] || fail "E3 unexpectedly created /opt/codex-tg/releases/3.1.1"
+    [ ! -e "/opt/codex-tg/releases/${CANDIDATE}" ] || fail "E3 unexpectedly created /opt/codex-tg/releases/${CANDIDATE}"
     [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/2.4.1" ] \
         || fail "E3 altered /opt/codex-tg/current"
     systemctl is-active --quiet codex-tg-proxy.service || fail "E3 stopped codex-tg-proxy.service"
@@ -1151,27 +1361,26 @@ JSON
     if CODEX_TG_FORCE_SELFTEST_FAIL=1 bash /tmp/migrate-v3.sh >/tmp/scenario-e2.log 2>&1; then
         fail "E2 migrate-v3.sh unexpectedly succeeded despite CODEX_TG_FORCE_SELFTEST_FAIL=1"
     fi
+    grep -Eq 'CODEX_TG_FORCE_SELFTEST_FAIL' /tmp/scenario-e2.log || fail 'e2 failed before the intended check'
     [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/2.4.1" ] \
         || fail "E2 did not roll back /opt/codex-tg/current to 2.4.1"
     verify_hashes /tmp/scenario-e-full.json
     [ ! -e /etc/codex-tg-config.pub ] || fail "E2 left /etc/codex-tg-config.pub behind after rollback"
     systemctl is-active --quiet codex-tg-proxy.service \
         || fail "E2 did not restore active codex-tg-proxy.service"
-    systemctl is-active --quiet codex-tg.service \
-        || fail "E2 did not restore active codex-tg.service"
     assert_legacy_health 2.4.1
     log "E2 byte-for-byte atomic rollback to v2.4.1 verified"
 
-    # E1: Full in-place migration v2.4.1 -> v3.1.1
-    log "E1: Running normal v2.4.1 -> v3.1.1 in-place migration"
+    # E1: Full in-place migration v2.4.1 -> v${CANDIDATE}
+    log "E1: Running normal v2.4.1 -> v${CANDIDATE} in-place migration"
     bash /tmp/migrate-v3.sh >/tmp/scenario-e1.log 2>&1 || {
-        cat /tmp/scenario-e1.log >&2
+        diagnostic_tail /tmp/scenario-e1.log >&2
         fail "E1 migrate-v3.sh exited non-zero"
     }
 
-    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/3.1.1" ] \
-        || fail "E1 current symlink does not point to 3.1.1"
-    assert_health 3.1.1
+    [ "$(readlink -f /opt/codex-tg/current)" = "/opt/codex-tg/releases/${CANDIDATE}" ] \
+        || fail "E1 current symlink does not point to ${CANDIDATE}"
+    assert_health "${CANDIDATE}"
     assert_config_audit_normal
     run_real_selftest
 
@@ -1198,7 +1407,7 @@ JSON
 
     # Verify /etc/codex-tg.env permissions, retained credentials, new config key, and stripped legacy vars
     assert_env_file_clean
-    BOT_TOKEN="$bot_token" python3 - <<'PY'
+    FIXTURE_CODEX="$codex_key" FIXTURE_CLAUDE="$claude_key" BOT_TOKEN="$bot_token" python3 - <<'PY'
 import os, pathlib, shlex
 
 env_map = {}
@@ -1215,11 +1424,14 @@ expected_exact = {
     "TELEGRAM_BOT_TOKEN": os.environ["BOT_TOKEN"],
     "ALLOWED_USER_ID": "10001",
     "ALLOWED_CHAT_ID": "10001",
-    "CODEX_TG_API_KEY": "sk-legacy-codex-secret-999",
+    "CODEX_TG_API_KEY": os.environ["FIXTURE_CODEX"],
     "CODEX_TG_BASE_URL": "https://relay.example.com/v1",
     "ANTHROPIC_BASE_URL": "https://claude-relay.example.com",
-    "ANTHROPIC_API_KEY": "sk-ant-legacy-secret-888",
+    "ANTHROPIC_API_KEY": os.environ["FIXTURE_CLAUDE"],
     "CODEX_TG_CONFIG_PUBLIC_KEY": "/etc/codex-tg-config.pub",
+    "CODEX_TG_BOT_LANGUAGE": "zh-CN",
+    "CODEX_TG_EXECUTION_MODE": "workspace",
+    "CODEX_TG_TIMEZONE": "Asia/Shanghai",
 }
 for key, want in expected_exact.items():
     got = env_map.get(key)
@@ -1250,12 +1462,12 @@ PY
         || fail "E1 /etc/codex-tg-config.pub content does not match fixture public key"
     log "E1 /etc/codex-tg-config.pub verified (mode 644, exact public key match)"
 
-    # Verify /root/.codex/config.toml restored real relay base_url and stripped all legacy keys
+    # Verify the migrated service config restored real relay base_url and stripped all legacy keys
     /opt/codex-tg/current/.venv/bin/python - <<'PY'
 import pathlib
 import tomlkit
 
-text = pathlib.Path("/root/.codex/config.toml").read_text(encoding="utf-8")
+text = pathlib.Path("/var/lib/codex-tg/.codex/config.toml").read_text(encoding="utf-8")
 doc = tomlkit.parse(text)
 base_url = doc["model_providers"]["codex_tg"]["base_url"]
 assert base_url == "https://relay.example.com/v1", f"unexpected codex base_url: {base_url!r}"
@@ -1263,7 +1475,7 @@ for forbidden in ("127.0.0.1", "multi_agent =", "supports_websockets = false", "
     assert forbidden not in text, f"legacy codex config remnant found: {forbidden}"
 assert "tavily" not in text.lower(), "legacy tavily remnant found in config.toml"
 PY
-    log "E1 /root/.codex/config.toml verified (real relay base_url restored, zero legacy remnants)"
+    log "E1 service config.toml verified (real relay base_url restored, zero legacy remnants)"
 
     # Verify byte-level SHA-256 preservation of all user data files
     verify_hashes /tmp/scenario-e-user.json
@@ -1276,7 +1488,8 @@ import sqlite3
 conn = sqlite3.connect("/opt/codex-tg/data/gateway.db")
 try:
     ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-    assert int(ver) == 6, f"expected gateway.db schema version 6, got {ver}"
+    assert int(ver) == 6, f"expected gateway.db schema 6, got {ver}"
+    assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert {"goal_spec_json", "reply_pending"} <= {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
 
     ws = conn.execute(
@@ -1302,32 +1515,32 @@ PY
 
     # Verify new codex-tg-updater works cleanly
     /usr/local/bin/codex-tg-updater --mode normal >/tmp/scenario-e1-updater.log 2>&1 || {
-        cat /tmp/scenario-e1-updater.log >&2
+        diagnostic_tail /tmp/scenario-e1-updater.log >&2
         fail "E1 new codex-tg-updater --mode normal failed"
     }
     log "E1 new /usr/local/bin/codex-tg-updater --mode normal passed"
 
     # Verify idempotent repeat invocation without --force exits 0 and points user to /update
     bash /tmp/migrate-v3.sh >/tmp/scenario-e1-repeat.log 2>&1 || {
-        cat /tmp/scenario-e1-repeat.log >&2
+        diagnostic_tail /tmp/scenario-e1-repeat.log >&2
         fail "E1 repeat migrate-v3.sh without --force exited non-zero"
     }
-    grep -q '/update' /tmp/scenario-e1-repeat.log \
+    grep -q '/update check' /tmp/scenario-e1-repeat.log \
         || fail "E1 repeat migrate-v3.sh did not advise using /update"
     log "E1 repeat migrate-v3.sh idempotency guard verified"
 
     # Strict zero-secret-leakage verification across all Scenario E logs, gateway logs, service log, and /health
     local e_health_json=""
     e_health_json=$(curl -fsS --noproxy '*' "http://127.0.0.1:17654/health" 2>/dev/null || true)
-    BOT_TOKEN="$bot_token" HEALTH_JSON="$e_health_json" python3 - \
+    FIXTURE_CODEX="$codex_key" FIXTURE_CLAUDE="$claude_key" BOT_TOKEN="$bot_token" HEALTH_JSON="$e_health_json" python3 - \
         /tmp/scenario-e3.log /tmp/scenario-e2.log /tmp/scenario-e1.log \
         /tmp/scenario-e1-updater.log /tmp/scenario-e1-repeat.log <<'PY'
 import os, pathlib, sys
 
 secrets = [
     os.environ["BOT_TOKEN"],
-    "sk-legacy-codex-secret-999",
-    "sk-ant-legacy-secret-888",
+    os.environ["FIXTURE_CODEX"],
+    os.environ["FIXTURE_CLAUDE"],
     "tvly-legacy-12345",
     "https://sub.example.com/secret",
 ]
@@ -1356,7 +1569,303 @@ for label, content in targets:
         assert secret not in content, f"secret leaked in {label}"
 PY
     log "E1 zero secret leakage verified across all migration logs, /opt/codex-tg/logs/*, service log, and /health"
+    real_check journal
     log "Scenario E PASSED"
+}
+
+
+assert_service_boundaries() {
+    local pid
+    if [ "${MATRIX_REAL_SYSTEMD:-0}" = 1 ]; then
+        pid=$(systemctl show --value --property=MainPID codex-tg.service)
+        [ "$(systemctl show --value --property=User codex-tg.service)" = codex-tg ] || fail 'wrong effective unit User'
+        [ "$(systemctl show --value --property=NoNewPrivileges codex-tg.service)" = yes ] || fail 'NoNewPrivileges inactive'
+    else
+        pid=$(cat /run/fake-systemd/codex-tg.service.pid)
+    fi
+    python3 - "$pid" <<'PY'
+import os, pathlib, pwd, sys
+pid = int(sys.argv[1])
+assert pid > 1
+uid = pwd.getpwnam('codex-tg').pw_uid
+proc = pathlib.Path('/proc') / str(pid)
+assert proc.stat().st_uid == uid != 0
+status = (proc / 'status').read_text()
+assert next(x for x in status.splitlines() if x.startswith('Uid:')).split()[1:] == [str(uid)] * 4
+assert int(next(x for x in status.splitlines() if x.startswith('CapEff:')).split()[1],16) == 0
+if os.environ.get('MATRIX_REAL_SYSTEMD') == '1':
+    assert next(x for x in status.splitlines() if x.startswith('NoNewPrivs:')).split()[1] == '1'
+# Read the process environment as the same user in unprivileged Docker containers.
+for name in ('/opt/codex-tg','/opt/codex-tg/current','/opt/codex-tg/current/.venv',
+             '/etc/codex-tg.env','/usr/local/bin/codex-tg-updater','/usr/local/bin/codex-tg-codex',
+             '/etc/systemd/system/codex-tg.service','/etc/systemd/system/codex-tg-update@.service'):
+    st = pathlib.Path(name).stat()
+    assert not st.st_uid and not st.st_mode & 0o022, name
+for name in ('/var/lib/codex-tg', '/var/lib/codex-tg/.codex', '/var/lib/codex-tg/workspaces',
+             '/opt/codex-tg/data', '/opt/codex-tg/data/gateway.db', '/opt/codex-tg/logs'):
+    st = pathlib.Path(name).stat()
+    assert st.st_uid == uid and not st.st_mode & 0o077, name
+PY
+    setpriv --reuid=codex-tg --regid=codex-tg --clear-groups python3 - "$pid" <<'PY'
+import os, pathlib, sys
+for path in ('/opt/codex-tg', '/opt/codex-tg/current', '/opt/codex-tg/current/.venv',
+             '/usr/local/bin/codex-tg-updater', '/etc/systemd/system/codex-tg.service', '/etc/codex-tg.env'):
+    assert not os.access(path, os.W_OK), path
+assert not os.access('/etc/codex-tg.env', os.R_OK)
+assert not os.access('/opt/codex-tg/backups', os.R_OK)
+root = pathlib.Path('/var/lib/codex-tg/workspaces')
+assert os.access(root, os.W_OK)
+proc = pathlib.Path('/proc') / sys.argv[1]
+env = dict(line.split(b'=',1) for line in (proc / 'environ').read_bytes().split(b'\0') if b'=' in line)
+assert env[b'HOME'] == b'/var/lib/codex-tg'
+assert env[b'CODEX_HOME'] == b'/var/lib/codex-tg/.codex'
+assert env[b'CODEX_TG_EXECUTION_MODE'] == b'workspace'
+assert env[b'CODEX_TG_WORKSPACE_ROOT'] == bytes(root)
+assert (proc / 'cwd').resolve() == root
+PY
+    log "Verified process UID, capabilities, HOME, workspace and file ownership"
+}
+
+run_scenario_f() {
+    log "Scenario F: actual 3.2.0 Gateway and installer -> $CANDIDATE"
+    install_from_center 3.2.0 /tmp/scenario-f-legacy.log || { diagnostic_tail /tmp/scenario-f-legacy.log 30 >&2; fail 'F historical install failed'; }
+    assert_health 3.2.0
+    systemctl stop codex-tg.service
+    python3 - <<'PY'
+import json, pathlib, sqlite3, time
+root = pathlib.Path('/opt/codex-tg/data')
+now = int(time.time())
+project = pathlib.Path('/srv/v320-maintainer')
+project.mkdir()
+(project / 'README.md').write_text('legacy worktree\n')
+with sqlite3.connect(root / 'gateway.db') as conn:
+    assert conn.execute('SELECT MAX(version) FROM schema_migrations').fetchone() == (6,)
+    conn.execute("UPDATE workspaces SET cwd=?,session_id='thread-v320' WHERE workspace_key='dm:10001'", (str(project),))
+    conn.execute("INSERT OR REPLACE INTO dm_cwd_sessions(chat_id,engine,cwd,session_id,updated_at) VALUES(10001,'codex',?,'thread-v320',?)", (str(project), now))
+    conn.execute("INSERT INTO tasks(chat_id,user_id,workspace_key,text,status,created_at,completed_at,final_response,cwd) VALUES(10001,10001,'dm:10001','legacy task','DONE',?,?,'preserved output',?)",(now,now,str(project)))
+    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('matrix-v320','retained')")
+(root / 'credentials.json').write_text(json.dumps({'active':{'codex':'legacy'},'versions':{'legacy':{
+        'api_key':'matrix-synthetic-v320','base_url':'https://api.example.invalid/v1','engine':'codex','auth':'api_key'}}}))
+(root / 'credentials.json').chmod(0o600)
+(root / 'uploads').mkdir(exist_ok=True)
+(root / 'uploads/v320.txt').write_text('legacy upload\n')
+pathlib.Path('/root/.codex/auth.json').write_text('{"test":"owner-only-matrix-v320"}')
+PY
+    /opt/codex-tg/current/.venv/bin/python -I -B - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, '/opt/codex-tg/current')
+import codex_tg
+from codex_tg.backups import Backups
+assert codex_tg.__version__ == '3.2.0'
+old = Backups(Path('/opt/codex-tg/data'), codex_home=Path('/root/.codex'))
+item = old.create('matrix-before-migration')
+assert old.read(item.name)['files']['environment']
+Path('/tmp/f-old-backup').write_text(item.name)
+Path('/tmp/f-old-backup').chmod(0o644)
+PY
+    snapshot_hashes /tmp/f-user.json /root/.codex/auth.json /root/.codex/config.toml /srv/v320-maintainer/README.md \
+        /opt/codex-tg/data/credentials.json /opt/codex-tg/data/uploads/v320.txt
+    snapshot_hashes /tmp/f-before.json /etc/codex-tg.env /opt/codex-tg/data/gateway.db \
+        /opt/codex-tg/data/backup.key "/opt/codex-tg/data/backups/$(cat /tmp/f-old-backup)" \
+        /etc/systemd/system/codex-tg.service /etc/systemd/system/codex-tg-update@.service /usr/local/bin/codex-tg-updater
+    set_center_control "$CANDIDATE" none
+    curl -fsS "$CENTER_URL/codex-deploy/migrate-v3.sh" -o /tmp/f-migrate.sh
+    if CODEX_TG_FORCE_SELFTEST_FAIL=1 bash /tmp/f-migrate.sh >/tmp/scenario-f-fail.log 2>&1; then
+        fail 'F forced self-test failure committed a release'
+    fi
+    grep -q 'CODEX_TG_FORCE_SELFTEST_FAIL' /tmp/scenario-f-fail.log || fail 'F did not reach injected failure'
+    verify_hashes /tmp/f-user.json
+    verify_hashes /tmp/f-before.json
+    [ "$(readlink -f /opt/codex-tg/current)" = /opt/codex-tg/releases/3.2.0 ] || fail 'F rollback target mismatch'
+    if systemctl is-active --quiet codex-tg.service; then fail 'F rollback enabled an inactive service'; fi
+    assert_no_request_files
+    bash /tmp/f-migrate.sh >/tmp/scenario-f-upgrade.log 2>&1 || { diagnostic_tail /tmp/scenario-f-upgrade.log 40 >&2; fail 'F migration failed'; }
+    assert_health "$CANDIDATE"
+    verify_hashes /tmp/f-user.json
+    [ ! -e /var/lib/codex-tg/.codex/auth.json ] || fail 'Personal root login was copied to the service'
+    python3 - <<'PY'
+import pathlib, shlex, sqlite3
+config = dict(shlex.split(line)[0].split('=',1) for line in pathlib.Path('/etc/codex-tg.env').read_text().splitlines() if '=' in line)
+for name, expected in [('CODEX_TG_BOT_LANGUAGE','zh-CN'), ('CODEX_TG_TIMEZONE','Asia/Shanghai'),
+                       ('CODEX_TG_EXECUTION_MODE','workspace'),('ALLOWED_USER_ID','10001'),('ALLOWED_CHAT_ID','10001')]:
+    assert config.get(name) == expected, name
+assert 'danger-full-access' not in pathlib.Path('/var/lib/codex-tg/.codex/config.toml').read_text()
+assert 'bypassPermissions' not in pathlib.Path('/opt/codex-tg/data/claude/settings.json').read_text()
+with sqlite3.connect('/opt/codex-tg/data/gateway.db') as db:
+    assert db.execute('PRAGMA integrity_check').fetchone()==('ok',)
+    assert db.execute("SELECT value FROM meta WHERE key='matrix-v320'").fetchone()==('retained',)
+    assert db.execute("SELECT final_response FROM tasks WHERE text='legacy task'").fetchone()==('preserved output',)
+    assert db.execute("SELECT session_id FROM dm_cwd_sessions WHERE cwd='/srv/v320-maintainer'").fetchone()==('thread-v320',)
+PY
+    real_check listener
+    systemctl stop codex-tg.service
+    snapshot_hashes /tmp/f-admin.json /etc/codex-tg.env /opt/codex-tg/data/inbox.key
+    setpriv --reuid=codex-tg --regid=codex-tg --clear-groups env HOME=/var/lib/codex-tg \
+        CODEX_HOME=/var/lib/codex-tg/.codex /opt/codex-tg/current/.venv/bin/python -I -B - <<'PY'
+import json, os, pwd, sqlite3, sys
+from pathlib import Path
+sys.path.insert(0, '/opt/codex-tg/current')
+from codex_tg.backups import Backups
+assert os.geteuid() == pwd.getpwnam('codex-tg').pw_uid != 0
+assert not os.access('/etc/codex-tg.env', os.R_OK) and not os.access('/opt/codex-tg/backups', os.R_OK)
+data = Path('/opt/codex-tg/data')
+home = Path('/var/lib/codex-tg')
+backup = Backups(data, codex_home=home / '.codex', workspace_root=home / 'workspaces', managed_environment=True)
+assert not (data / 'backups' / Path('/tmp/f-old-backup').read_text()).exists()
+with sqlite3.connect(data / 'gateway.db') as db:
+    db.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('locale:dm:10001','zh-CN')")
+item = backup.create('matrix-managed')
+assert item.stat().st_uid == os.geteuid() and not item.stat().st_mode & 0o077
+files = backup.read(item.name)['files']
+assert files['credentials'] and 'environment' not in files and 'inbox-key' not in files
+with sqlite3.connect(data / 'gateway.db') as db:
+    db.execute("UPDATE meta SET value='en' WHERE key='locale:dm:10001'")
+credentials = data / 'credentials.json'
+old = credentials.read_bytes()
+credentials.write_bytes(b'{"versions":{},"active":{}}')
+before = backup.restore(item.name, 10001, 10001)
+assert before.is_file() and before != item and credentials.read_bytes() == old
+assert json.loads((data / 'restore-status.json').read_bytes())['state'] == 'RESTORED'
+with sqlite3.connect(data / 'gateway.db') as db:
+    assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+    assert db.execute("SELECT value FROM meta WHERE key='locale:dm:10001'").fetchone() == ('zh-CN',)
+    assert db.execute("SELECT session_id FROM dm_cwd_sessions WHERE cwd='/srv/v320-maintainer'").fetchone() == ('thread-v320',)
+    assert db.execute("SELECT final_response FROM tasks WHERE text='legacy task'").fetchone() == ('preserved output',)
+PY
+    python3 -I - <<'PY'
+import json, pathlib
+root = pathlib.Path('/opt/codex-tg')
+private = root / 'backups' / json.loads((root / 'installation.json').read_bytes())['previous']
+assert (private / 'data/backups' / pathlib.Path('/tmp/f-old-backup').read_text()).is_file()
+assert (private / 'data/backup.key').read_bytes() != (root / 'data/backup.key').read_bytes()
+PY
+    verify_hashes /tmp/f-admin.json
+    verify_hashes /tmp/f-user.json
+    log 'F encrypted managed backup restored as service user, root environment and live inbox key unchanged'
+    systemctl restart codex-tg.service
+    assert_health "$CANDIDATE"
+    python3 -I /matrix-src/installer/self_host.py rollback --accept-rollback
+    assert_no_request_files
+    verify_hashes /tmp/f-user.json
+    verify_hashes /tmp/f-before.json
+    systemctl restart codex-tg.service
+    assert_legacy_health 3.2.0
+    assert_no_secrets_leaked "$LAST_DEPLOY_ID" "$LAST_CLAIM_TOKEN" /tmp/scenario-f-*.log
+    real_check journal
+    log 'Scenario F PASSED (including explicit rollback to the legacy service)'
+}
+
+run_scenario_g() {
+    log 'Scenario G: reviewed source, Codex only, no Deployment Center or release keys'
+    local entry=/matrix-src/installer/self_host.py
+    export CODEX_TG_LANGUAGE=en
+    python3 -I "$entry" preflight
+    python3 - <<'PY'
+import json, pathlib
+secret = json.loads(pathlib.Path('/matrix-data/fixtures/claim-template.json').read_bytes())['telegram_bot_token']
+p = pathlib.Path('/tmp/matrix-local.json')
+p.write_text(json.dumps({'telegram_bot_token':secret,'owner_id':10001,'api_key':'matrix-synthetic-official'}))
+p.chmod(0o600)
+PY
+    curl -fsS -H 'Content-Type: application/json' -d '{"webhook_active":true}' "$CENTER_URL/_matrix/control" >/dev/null
+    python3 -I "$entry" verify-bot --config /tmp/matrix-local.json
+    if python3 -I "$entry" install --auth api --config /tmp/matrix-local.json >/tmp/scenario-g-webhook.log 2>&1; then
+        fail 'G installed over an active webhook'
+    fi
+    grep -q WEBHOOK_PRESENT /tmp/scenario-g-webhook.log || fail 'G did not report an existing webhook'
+    if python3 -I "$entry" takeover --config /tmp/matrix-local.json --confirm-bot wrong_bot; then
+        fail 'G accepted the wrong confirmation'
+    fi
+    [ ! -e /opt/codex-tg ] || fail 'G webhook conflict mutated installation'
+    curl -fsS "$CENTER_URL/_matrix/telegram/calls" | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+assert state["webhook_active"] and not state["counts"].get("deleteWebhook")
+'
+    python3 -I "$entry" takeover --config /tmp/matrix-local.json --confirm-bot codex_tg_matrix_bot
+    python3 -I "$entry" install --auth api --config /tmp/matrix-local.json
+    curl -fsS "$CENTER_URL/_matrix/telegram/calls" | python3 -c '
+import json, sys
+state = json.load(sys.stdin)
+assert not state["webhook_active"] and state["kept_pending_updates"] == [True]
+assert state["counts"]["getWebhookInfo"] >= 6 and state["counts"]["deleteWebhook"] == 1
+'
+    python3 - <<'PY'
+import json, pathlib, shlex, sqlite3
+settings = dict(shlex.split(line)[0].split('=', 1) for line in pathlib.Path('/etc/codex-tg.env').read_text().splitlines())
+assert 'CODEX_TG_BOT_LANGUAGE' not in settings and 'CODEX_TG_LANGUAGE' not in settings
+assert settings['CODEX_TG_AUTH'] == 'api_key' and settings['CODEX_TG_ENABLE_CLAUDE'] == '0'
+assert settings['CODEX_TG_BASE_URL'] == 'https://api.openai.com/v1'
+vault = json.loads(pathlib.Path('/opt/codex-tg/data/credentials.json').read_bytes())
+assert vault['versions'][vault['active']['codex']]['base_url'] == settings['CODEX_TG_BASE_URL']
+with sqlite3.connect('/opt/codex-tg/data/gateway.db') as db:
+    assert db.execute("SELECT value FROM meta WHERE key='locale:dm:10001'").fetchone() is None
+PY
+    assert_health "$CANDIDATE" codex
+    if [ "${MATRIX_REAL_SYSTEMD:-0}" = 1 ]; then
+        systemctl stop codex-tg.service
+        python3 -I -B /matrix-bin/check_local_binding.py
+        systemctl start codex-tg.service
+        assert_health "$CANDIDATE" codex
+        python3 -I -B /matrix-bin/check_local_binding.py --verify-restart
+    fi
+    if [ -e /etc/codex-tg-release.pub ] || [ -e /opt/codex-tg/claude/current ]; then
+        fail 'unexpected remote source or Claude installation'
+    fi
+    snapshot_hashes /tmp/g-before.json /etc/codex-tg.env /opt/codex-tg/data/credentials.json /var/lib/codex-tg/.codex/config.toml
+    python3 -I "$entry" install --auth api --config /tmp/matrix-local.json
+    verify_hashes /tmp/g-before.json
+    python3 -I "$entry" check
+    if python3 -I "$entry" mode full; then fail 'G granted full access without confirmation'; fi
+    python3 -I "$entry" mode full --accept-full-access
+    grep -q 'CODEX_TG_EXECUTION_MODE="full"' /etc/codex-tg.env || fail 'G local opt-in did not persist'
+    python3 -I "$entry" mode workspace
+    assert_health "$CANDIDATE" codex
+    verify_hashes /tmp/g-before.json
+    assert_no_request_files
+    install -m 0600 /matrix-data/fixtures/release-public.pem /root/matrix-trusted.pem
+    python3 -I "$entry" upgrade --manifest "/matrix-data/releases/codex-tg-${PATCH_VERSION}.json" \
+        --public-key /root/matrix-trusted.pem
+    assert_health "$PATCH_VERSION" codex
+    cmp -s /etc/codex-tg-release.pub /root/matrix-trusted.pem || fail 'G signing key was not pinned'
+    assert_no_request_files
+    python3 -I "$entry" rollback --accept-rollback
+    assert_health "$CANDIDATE" codex
+    verify_hashes /tmp/g-before.json
+    [ ! -e /etc/codex-tg-release.pub ] || fail 'G rollback left the new signing key installed'
+    assert_no_request_files
+    python3 -I "$entry" uninstall
+    if systemctl is-active --quiet codex-tg.service; then fail 'G service still active'; fi
+    assert_no_request_files
+    verify_hashes /tmp/g-before.json
+    python3 -I "$entry" install
+    assert_health "$CANDIDATE" codex
+    assert_no_request_files
+    verify_hashes /tmp/g-before.json
+    python3 -I "$entry" uninstall
+    if systemctl is-active --quiet codex-tg.service; then fail 'G resumed service still active'; fi
+    verify_hashes /tmp/g-before.json
+    [ -s /opt/codex-tg/data/gateway.db ] || fail 'G database not retained'
+    real_check journal
+    log 'Scenario G PASSED'
+}
+
+run_scenario_h() {
+    log 'Scenario H: interactive first installation with a dedicated Bot and service-user login mode'
+    export CODEX_TG_LANGUAGE=en
+    python3 -I /matrix-src/installer/self_host.py preflight
+    python3 -I -B /matrix-bin/check_source_binding.py
+    assert_health "$CANDIDATE" codex
+    assert_no_request_files
+    systemctl restart codex-tg.service
+    assert_health "$CANDIDATE" codex
+    python3 -I -B /matrix-bin/check_source_binding.py --verify-restart
+    python3 -I /matrix-src/installer/self_host.py check
+    python3 -I /matrix-src/installer/self_host.py uninstall
+    if systemctl is-active --quiet codex-tg.service; then fail 'H service still active'; fi
+    real_check journal
+    log 'Scenario H PASSED'
 }
 
 setup_environment
@@ -1367,5 +1876,8 @@ case "$SCENARIO" in
     C) run_scenario_c ;;
     D) run_scenario_d ;;
     E) run_scenario_e ;;
-    *) fail "unsupported scenario: $SCENARIO (expected A, B, C, D, or E)" ;;
+    F) run_scenario_f ;;
+    G) run_scenario_g ;;
+    H) run_scenario_h ;;
+    *) fail "unsupported scenario: $SCENARIO (expected A through H)" ;;
 esac

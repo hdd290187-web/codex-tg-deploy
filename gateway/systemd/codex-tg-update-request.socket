@@ -1,0 +1,16 @@
+[Unit]
+Description=Local Codex TG signed update requests
+Before=codex-tg.service
+PartOf=codex-tg.service
+
+[Socket]
+ListenStream=/run/codex-tg-update.sock
+SocketUser=root
+SocketGroup=codex-tg
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes
+
+[Install]
+WantedBy=codex-tg.service

@@ -175,6 +175,7 @@ start_unit() {
     python3 - "$unit_file" "$pid_file" "$log_file" <<'PY'
 import os
 import pathlib
+import pwd
 import shlex
 import subprocess
 import sys
@@ -193,6 +194,7 @@ workdir = "/"
 exec_start = ""
 env_files = []
 extra_envs = []
+user = "root"
 
 config_files = [unit_path]
 if dropin_dir.is_dir():
@@ -206,7 +208,9 @@ for cfg_path in config_files:
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip()
-        if key == "EnvironmentFile":
+        if key == "User":
+            user = value
+        elif key == "EnvironmentFile":
             if not value:
                 env_files.clear()
             else:
@@ -220,6 +224,12 @@ for cfg_path in config_files:
             workdir = value
         elif key == "ExecStart":
             exec_start = value
+
+for item in extra_envs:
+    for assignment in shlex.split(item):
+        if "=" in assignment:
+            k, v = assignment.split("=", 1)
+            env[k] = v
 
 for env_file in env_files:
     optional = env_file.startswith("-")
@@ -236,21 +246,22 @@ for env_file in env_files:
         parts = shlex.split(v)
         env[k.strip()] = parts[0] if parts else ""
 
-for item in extra_envs:
-    for assignment in shlex.split(item):
-        if "=" in assignment:
-            k, v = assignment.split("=", 1)
-            env[k] = v
-
 if not exec_start:
     raise SystemExit(f"unit {unit_path} missing ExecStart")
 
 argv = shlex.split(exec_start)
+if "NoNewPrivileges=yes" in unit_path.read_text(encoding="utf-8").splitlines():
+    argv = ["/usr/bin/setpriv", "--no-new-privs", "--", *argv]
+identity = pwd.getpwnam(user)
 log_path.parent.mkdir(parents=True, exist_ok=True)
 with log_path.open("ab") as log_handle:
     proc = subprocess.Popen(
         argv,
-        cwd=workdir if pathlib.Path(workdir).is_dir() else "/",
+        cwd=workdir,
+        user=identity.pw_uid,
+        group=identity.pw_gid,
+        extra_groups=[],
+        umask=0o077,
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=log_handle,
@@ -263,6 +274,13 @@ PY
 }
 
 case "$ACTION" in
+    show)
+        if [ -n "$UNIT" ] && [[ " $* " = *' --property=MainPID '* ]]; then
+            cat "$STATE_DIR/$(normalize_unit "$UNIT").pid"
+        else
+            printf 'Version=simulated\n'
+        fi
+        ;;
     daemon-reload|reset-failed)
         exit 0
         ;;

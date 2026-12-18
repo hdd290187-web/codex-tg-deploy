@@ -195,7 +195,8 @@ def test_start_is_private_exact_single_use_and_cannot_race_reverification(
     assert not client.get(f"{API}/telegram/bind").json()["bound"]
     assert "getUpdates" not in bot.calls
     assert not client.post(f"{API}/telegram/bind", headers=headers).json()["bound"]
-    bot.updates = [message(1, start), message(7, start.replace("/start", "/start@local_test_bot"))]
+    bot.updates = [message(1, start), message(7, "old task"),
+                   message(8, start.replace("/start", "/start@local_test_bot")), message(9, "/status")]
     bound = client.post(f"{API}/telegram/bind", headers=headers).json()
     assert bound["bound"] and bound["user_id"] == bound["chat_id"] == 55
     assert "start_url" not in bound and "start_command" not in bound
@@ -203,6 +204,11 @@ def test_start_is_private_exact_single_use_and_cannot_race_reverification(
     assert "challenge" not in client.app.state.box.open(stored["token_encrypted"], purpose=f"telegram:{session}")
     assert client.post(f"{API}/telegram/bind", headers=headers).json() == bound
     assert bot.calls.count("getUpdates") == 2
+    assert stored["update_offset"] == 9
+    created = client.post(f"{API}/deployments", headers=headers, json={}).json()
+    token = created["command"].split("/i/")[1].split()[0]
+    claimed = client.post(f"{API}/install/claim/{token}", json={})
+    assert claimed.status_code == 200 and claimed.json()["telegram_offset"] == 9
     assert client.post(f"{API}/logout", headers=headers).status_code == 200
     assert db.binding(session) is None
 

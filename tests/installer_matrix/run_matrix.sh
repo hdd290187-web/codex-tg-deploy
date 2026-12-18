@@ -5,7 +5,7 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
 
 OS_CSV="ubuntu:22.04,ubuntu:24.04,debian:12"
-SCENARIOS_CSV="A,B,C,D,E"
+SCENARIOS_CSV="A,B,C,D,E,F,G,H"
 WORK_DIR=""
 DIRECT_UPSTREAM=0
 KEEP_WORK_DIR=0
@@ -20,7 +20,7 @@ Usage: run_matrix.sh [options]
 
 Options:
   --os <csv>            Comma-separated base OS images (default: ubuntu:22.04,ubuntu:24.04,debian:12)
-  --scenarios <csv>     Comma-separated scenarios from A,B,C,D,E (default: A,B,C,D,E)
+  --scenarios <csv>     Comma-separated scenarios from A,B,C,D,E,F,G,H (default: A,B,C,D,E,F,G,H)
   --work-dir <path>     Temporary working directory (default: /tmp/codex-tg-v3-matrix-XXXXXX)
   --direct-upstream     Disable shared asset cache; download upstream HTTPS in all scenarios
   --keep-work-dir       Do not delete the working directory on exit (debugging only)
@@ -78,7 +78,7 @@ cleanup() {
         rm -rf -- "$WORK_DIR"
     fi
 }
-trap cleanup EXIT
+
 
 command -v docker >/dev/null 2>&1 || { printf 'ERROR: docker is required\n' >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { printf 'ERROR: python3 is required\n' >&2; exit 1; }
@@ -86,8 +86,10 @@ command -v python3 >/dev/null 2>&1 || { printf 'ERROR: python3 is required\n' >&
 if [ -z "$WORK_DIR" ]; then
     WORK_DIR=$(mktemp -d /tmp/codex-tg-v3-matrix-XXXXXX)
 else
-    mkdir -p "$WORK_DIR"
+    mkdir -p -- "$WORK_DIR"
+    WORK_DIR=$(mktemp -d "${WORK_DIR%/}/codex-tg-matrix-XXXXXXXX")
 fi
+trap cleanup EXIT
 chmod 755 "$WORK_DIR"
 mkdir -p "$WORK_DIR/matrix" "$WORK_DIR/pip-cache" "$WORK_DIR/logs"
 
@@ -119,7 +121,7 @@ if [ "$DIRECT_UPSTREAM" -eq 1 ]; then
     PREPARE_ARGS+=(--direct-upstream)
 fi
 
-printf '[matrix] Preparing signed Gateway 3.0.0/3.0.1/3.1.1 releases and upstream components.json...\n'
+printf '[matrix] Preparing signed candidate, synthetic patch and historical v3.2.0 releases and upstream components.json...\n'
 "$HOST_PYTHON" "${PREPARE_ARGS[@]}"
 
 IFS=',' read -r -a OS_LIST <<<"$OS_CSV"
@@ -143,7 +145,7 @@ for os_image in "${OS_LIST[@]}"; do
 FROM ${os_image}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
-    && apt-get install -y -qq ca-certificates curl git iproute2 openssl python3 python3-venv tar >/dev/null \
+    && apt-get install -y -qq ca-certificates curl git iproute2 openssl python3 python3-venv tar passwd util-linux >/dev/null \
     && rm -rf /var/lib/apt/lists/*
 EOF
 
@@ -165,11 +167,13 @@ EOF
         docker run --rm \
             --name "$container_name" \
             -e PIP_CACHE_DIR=/pip-cache \
+            -e MATRIX_ISOLATED=1 \
             -e MATRIX_OS="$os_image" \
             -e MATRIX_SCENARIO="$scenario" \
             -e MATRIX_DIRECT_UPSTREAM="$DIRECT_UPSTREAM" \
-            -v "$REPO_ROOT/installer/install.sh:/matrix-src/install.sh:ro" \
-            -v "$REPO_ROOT/installer/migrate-v3.sh:/matrix-src/migrate-v3.sh:ro" \
+            -v "$REPO_ROOT/installer:/matrix-src/installer:ro" \
+            -v "$REPO_ROOT/gateway:/matrix-src/gateway:ro" \
+            -v "$REPO_ROOT/VERSION:/matrix-src/VERSION:ro" \
             -v "$SCRIPT_DIR:/matrix-bin:ro" \
             -v "$WORK_DIR/matrix:/matrix-data:ro" \
             -v "$WORK_DIR/pip-cache:/pip-cache" \

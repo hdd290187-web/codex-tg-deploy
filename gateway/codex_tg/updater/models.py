@@ -21,7 +21,11 @@ CLAUDE_REQUIRED_HELP_FLAGS: Final[tuple[str, ...]] = (
     "--output-format",
     "stream-json",
     "--permission-mode",
-    "--dangerously-skip-permissions",
+    "--permission-prompts",
+    "--strict-mcp-config",
+    "--restricted",
+    "--tools",
+    "dontAsk",
 )
 
 ARCH_TO_CLAUDE_PLATFORM: Final[dict[str, str]] = {
@@ -47,7 +51,7 @@ def _default_codex_home(env: Mapping[str, str] | None = None) -> Path:
     raw = source.get("CODEX_HOME", "").strip()
     if raw:
         return Path(raw)
-    return Path("/root/.codex")
+    return Path("/var/lib/codex-tg/.codex")
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,12 +64,24 @@ class UpdaterPaths:
     service_unit: Path = Path("/etc/systemd/system/codex-tg.service")
     update_unit: Path = Path("/etc/systemd/system/codex-tg-update@.service")
     updater_bin: Path = Path("/usr/local/bin/codex-tg-updater")
-    cli_wrapper: Path = Path("/root/.local/bin/codex")
+    cli_wrapper: Path = Path("/usr/local/bin/codex-tg-codex")
     env_file: Path = Path("/etc/codex-tg.env")
     codex_home: Path = field(default_factory=_default_codex_home)
     claude_root: Path | None = None
     update_status: Path | None = None
     updater_lock: Path | None = None
+
+    @property
+    def request_socket_unit(self) -> Path:
+        return self.service_unit.with_name("codex-tg-update-request.socket")
+
+    @property
+    def request_handler_unit(self) -> Path:
+        return self.service_unit.with_name("codex-tg-update-request@.service")
+
+    @property
+    def request_helper(self) -> Path:
+        return self.updater_bin.with_name("codex-tg-update-request")
 
     @property
     def current(self) -> Path:
@@ -145,8 +161,8 @@ class UpdaterPaths:
             or "/usr/local/bin/codex-tg-updater"
         )
         cli_wrapper = Path(
-            source.get("CODEX_TG_CLI_WRAPPER", "/root/.local/bin/codex")
-            or "/root/.local/bin/codex"
+            source.get("CODEX_TG_CLI_WRAPPER", "/usr/local/bin/codex-tg-codex")
+            or "/usr/local/bin/codex-tg-codex"
         )
         env_file = Path(source.get("CODEX_TG_ENV_FILE", "/etc/codex-tg.env") or "/etc/codex-tg.env")
         claude_root_raw = source.get("CODEX_TG_CLAUDE_ROOT", "").strip()

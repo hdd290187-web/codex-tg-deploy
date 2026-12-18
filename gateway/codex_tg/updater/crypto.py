@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 import tarfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -16,6 +15,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .host import extract_release
 from .models import (
     ARCH_TO_CLAUDE_PLATFORM,
     CLAUDE_PLATFORM_TO_ARCH,
@@ -49,13 +49,15 @@ def validate_download_url(url: str, *, allow_insecure: bool | None = None) -> st
     if not isinstance(url, str):
         raise ValueError("download URL must be a string")
     cleaned = url.strip()
-    if not cleaned or any(ch in cleaned for ch in "\r\n\x00"):
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ch == "\\" for ch in url):
         raise ValueError("invalid download URL")
     parsed = urlsplit(cleaned)
     if not parsed.netloc or not parsed.hostname:
         raise ValueError("download URL missing host")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError("download URL must not contain credentials")
+    if parsed.fragment or parsed.port == 0 or "%" in parsed.netloc or parsed.netloc.endswith(":"):
+        raise ValueError("invalid download URL")
     if parsed.scheme == "https":
         return cleaned
     allow_loopback = allow_insecure if allow_insecure is not None else allow_insecure_test_urls()
@@ -134,25 +136,8 @@ def verify_sha256_and_size(
 def safe_extract(archive: Path, destination: Path) -> None:
     """Extract a ``.tar.gz`` archive while strictly rejecting traversal and special entries."""
     destination.mkdir(parents=True, exist_ok=True)
-    destination_resolved = destination.resolve()
     with tarfile.open(archive, "r:gz") as bundle:
-        members = bundle.getmembers()
-        for member in members:
-            raw_name = member.name
-            if not raw_name or raw_name.startswith("/") or raw_name.startswith("\\"):
-                raise RuntimeError("unsafe archive path")
-            pure_parts = Path(raw_name).parts
-            if ".." in pure_parts:
-                raise RuntimeError("unsafe archive path")
-            target = (destination / raw_name).resolve()
-            if target != destination_resolved and destination_resolved not in target.parents:
-                raise RuntimeError("unsafe archive path")
-            if not (member.isfile() or member.isdir()):
-                raise RuntimeError("release archive contains unsupported special entry")
-        if sys.version_info >= (3, 12):
-            bundle.extractall(destination, members=members, filter="tar")
-        else:  # pragma: no cover - Python 3.10/3.11
-            bundle.extractall(destination, members=members)
+        extract_release(bundle, destination)
 
 
 def _decode_json_object(raw: bytes, label: str) -> dict[str, Any]:
@@ -173,7 +158,7 @@ def parse_gateway_manifest(raw: bytes) -> GatewayManifest:
     sha256 = str(data.get("sha256", "")).strip().lower()
     if (
         not SEMVER_RE.fullmatch(version)
-        or not archive
+        or not re.fullmatch(r"[a-zA-Z0-9_.-]+\.tar\.gz", archive)
         or "/" in archive
         or "\\" in archive
         or Path(archive).name != archive

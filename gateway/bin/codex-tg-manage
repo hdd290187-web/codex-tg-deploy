@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Root management entry point for verified or locally reviewed code only."""
+import sys
+from pathlib import Path
+
+if not sys.flags.isolated:
+    raise SystemExit("Use python -I")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from codex_tg.updater.deployment import main  # noqa: E402
+
+raise SystemExit(main())

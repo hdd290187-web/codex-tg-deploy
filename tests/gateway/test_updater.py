@@ -11,7 +11,7 @@ import sys
 import tarfile
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import Any
@@ -233,6 +233,24 @@ def _make_components_fixture(
     return manifest_path, sig_path, files
 
 
+def _record_commands(calls: list[list[str]]) -> Callable[[Sequence[str]], int]:
+    def control(args: Sequence[str]) -> int:
+        calls.append(list(args))
+        return 0
+    return control
+
+
+def _fake_components(version: str = "0.173.0") -> dict[str, Any]:
+    return {"sdk": version, "runtime_package": version, "runtime_version": f"codex-cli {version}", "paired": True}
+
+
+def _fake_metadata(release: Path, version: str = "0.173.0") -> None:
+    for name in ("openai_codex", "openai_codex_cli_bin"):
+        dist = release / ".venv/lib/python3.10/site-packages" / f"{name}-{version}.dist-info"
+        dist.mkdir(exist_ok=True, parents=True)
+        (dist / "METADATA").write_text(f"Name: {name.replace('_', '-')}\nVersion: {version}\n\n", encoding="ascii")
+
+
 def _build_paths(tmp_path: Path, pub_path: Path) -> UpdaterPaths:
     root = tmp_path / "opt-codex-tg"
     old_release = root / "releases" / "3.0.0"
@@ -242,6 +260,7 @@ def _build_paths(tmp_path: Path, pub_path: Path) -> UpdaterPaths:
     (old_release / ".venv/bin").mkdir(parents=True)
     (old_release / ".venv/bin/python").write_text("old-py", encoding="ascii")
     (old_release / ".venv/marker").write_text("old-venv", encoding="ascii")
+    _fake_metadata(old_release)
     (root / "data").mkdir(parents=True)
     (root / "logs").mkdir(parents=True)
     with UnifiedStorage(root / "data/gateway.db") as storage:
@@ -303,7 +322,7 @@ def _fake_venv_builder(
             "runtime_version": f"codex-cli {components.codex.cli_version}",
             "paired": True,
         }
-    return None
+    return _fake_components()
 
 
 def _make_fake_claude_script(directory: Path, name: str, version: str, help_flags: str) -> Path:
@@ -311,9 +330,11 @@ def _make_fake_claude_script(directory: Path, name: str, version: str, help_flag
         script = directory / f"{name}.cmd"
         script.write_text(
             "@echo off\r\n"
-            f'if "%~1"=="--version" (echo {version} (Claude Code)& exit /b 0)\r\n'
-            f'if "%~1"=="--help" (echo {help_flags}& exit /b 0)\r\n'
-            "exit /b 0\r\n",
+            'if "%~1"=="--version" goto version\r\n'
+            'if "%~1"=="--help" goto help\r\n'
+            "exit /b 0\r\n"
+            f":version\r\necho {version} (Claude Code)\r\nexit /b 0\r\n"
+            f":help\r\necho {help_flags}\r\nexit /b 0\r\n",
             encoding="ascii",
         )
         return script
@@ -443,16 +464,17 @@ def test_gateway_update_health_failure_rolls_back_all_state(tmp_path: Path) -> N
     service = UpdaterService(
         paths,
         "https://release.invalid",
-        systemctl=lambda args: (systemctl_calls.append(list(args)), 0)[1],
+        systemctl=_record_commands(systemctl_calls),
         downloader=fake_download,
         notifier=lambda _msg: True,
         health_checker=fake_health,
         selftest_runner=lambda *_a, **_kw: None,
         venv_builder=_fake_venv_builder,
+        codex_components_prober=lambda *_: _fake_components(),
         backup_runner=lambda *_a: None,
     )
 
-    with pytest.raises(RuntimeError, match="rolled back to 3.0.0"):
+    with pytest.raises(RuntimeError, match="已回退至 3.0.0"):
         service.update_gateway(force=False)
 
     assert resolve_link_target(paths.current) == old_target
@@ -489,12 +511,13 @@ def test_gateway_force_reinstall_and_selftest_failure_preserves_running_service(
     service = UpdaterService(
         paths,
         "https://release.invalid",
-        systemctl=lambda args: (systemctl_calls.append(list(args)), 0)[1],
+        systemctl=_record_commands(systemctl_calls),
         downloader=fake_download,
         notifier=lambda _msg: True,
         health_checker=lambda ver: {"gateway": "ok", "db": True, "version": ver, "engines": {}},
         selftest_runner=lambda *_a, **_kw: None,
         venv_builder=_fake_venv_builder,
+        codex_components_prober=lambda *_: _fake_components(),
         backup_runner=lambda *_a: None,
     )
     res_same = service.update_gateway(force=False)
@@ -505,12 +528,13 @@ def test_gateway_force_reinstall_and_selftest_failure_preserves_running_service(
     failing_service = UpdaterService(
         paths,
         "https://release.invalid",
-        systemctl=lambda args: (systemctl_calls.append(list(args)), 0)[1],
+        systemctl=_record_commands(systemctl_calls),
         downloader=fake_download,
         notifier=lambda _msg: True,
         health_checker=lambda ver: {"gateway": "ok", "db": True, "version": ver, "engines": {}},
         selftest_runner=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("candidate selftest failed: boom")),
         venv_builder=_fake_venv_builder,
+        codex_components_prober=lambda *_: _fake_components(),
         backup_runner=lambda *_a: None,
     )
     with pytest.raises(RuntimeError, match="candidate selftest failed"):
@@ -590,12 +614,12 @@ def test_codex_update_anti_downgrade_selftest_guard_and_rollback(tmp_path: Path)
     anti_service = UpdaterService(
         paths,
         "https://release.invalid",
-        systemctl=lambda args: (systemctl_calls.append(list(args)), 0)[1],
+        systemctl=_record_commands(systemctl_calls),
         downloader=fake_download,
         notifier=lambda _msg: True,
         venv_builder=_fake_venv_builder,
         backup_runner=lambda *_a: None,
-        codex_components_prober=lambda *_a: {"sdk": "0.180.0", "runtime_version": "codex-cli 0.180.0"},
+        codex_components_prober=lambda *_a: _fake_components("0.180.0"),
     )
     res_keep = anti_service.update_codex()
     assert "不自动降级" in res_keep.detail
@@ -605,13 +629,13 @@ def test_codex_update_anti_downgrade_selftest_guard_and_rollback(tmp_path: Path)
     selftest_fail_service = UpdaterService(
         paths,
         "https://release.invalid",
-        systemctl=lambda args: (systemctl_calls.append(list(args)), 0)[1],
+        systemctl=_record_commands(systemctl_calls),
         downloader=fake_download,
         notifier=lambda _msg: True,
         venv_builder=_fake_venv_builder,
         selftest_runner=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("codex selftest failed")),
         backup_runner=lambda *_a: None,
-        codex_components_prober=lambda *_a: {"sdk": "0.173.0", "runtime_version": "codex-cli 0.173.0"},
+        codex_components_prober=lambda *_a: _fake_components(),
     )
     with pytest.raises(RuntimeError, match="当前 CLI/SDK/Runtime 未切换"):
         selftest_fail_service.update_codex()
@@ -630,7 +654,7 @@ def test_codex_update_anti_downgrade_selftest_guard_and_rollback(tmp_path: Path)
     rollback_service = UpdaterService(
         paths,
         "https://release.invalid",
-        systemctl=lambda args: (systemctl_calls.append(list(args)), 0)[1],
+        systemctl=_record_commands(systemctl_calls),
         downloader=fake_download,
         notifier=lambda _msg: True,
         health_checker=fail_then_ok,
@@ -638,7 +662,7 @@ def test_codex_update_anti_downgrade_selftest_guard_and_rollback(tmp_path: Path)
         selftest_runner=lambda *_a, **_kw: None,
         backup_runner=lambda *_a: None,
         cli_wrapper_verifier=lambda *_a: None,
-        codex_components_prober=lambda *_a: {"sdk": "0.173.0", "runtime_version": "codex-cli 0.173.0"},
+        codex_components_prober=lambda *_a: _fake_components(),
     )
     with pytest.raises(RuntimeError, match="已回滚且健康检查通过"):
         rollback_service.update_codex()
@@ -658,7 +682,7 @@ def test_codex_update_anti_downgrade_selftest_guard_and_rollback(tmp_path: Path)
 def test_verify_claude_binary_requires_v3_flags_and_version(tmp_path: Path) -> None:
     good_flags = (
         "--autocompact --forward-subagent-text --effort --output-format stream-json "
-        "--permission-mode --dangerously-skip-permissions"
+        "--permission-mode --permission-prompts --strict-mcp-config --restricted --tools dontAsk"
     )
     good_bin = _make_fake_claude_script(tmp_path, "claude-good", "2.1.335", good_flags)
     good_sha = hashlib.sha256(good_bin.read_bytes()).hexdigest()
@@ -722,7 +746,7 @@ def test_claude_update_switch_and_rollback(tmp_path: Path, fail_health: bool) ->
         selftest_runner=lambda *_a, **_kw: None,
         backup_runner=lambda *_a: None,
         claude_preparer=fake_prepare,
-        claude_version_prober=lambda _bin: "2.1.332 (Claude Code)",
+        claude_version_prober=lambda binary: f"{binary.resolve().name} (Claude Code)",
     )
 
     if fail_health:
@@ -790,6 +814,10 @@ def test_update_all_executes_gateway_codex_and_claude_in_order(tmp_path: Path) -
         target.write_bytes(raw)
         return len(raw)
 
+    old_claude = paths.claude_dir / "versions/2.1.332"
+    old_claude.parent.mkdir(parents=True)
+    old_claude.write_bytes(b"old-claude")
+    switch_symlink(paths.claude_dir / "current", old_claude)
     service = UpdaterService(
         paths,
         "https://release.invalid",
@@ -801,7 +829,8 @@ def test_update_all_executes_gateway_codex_and_claude_in_order(tmp_path: Path) -
         venv_builder=_fake_venv_builder,
         backup_runner=lambda *_a: None,
         cli_wrapper_verifier=lambda *_a: None,
-        codex_components_prober=lambda *_a: {"sdk": "0.173.0", "runtime_version": "codex-cli 0.173.0"},
+        codex_components_prober=lambda *_a: _fake_components(),
+        claude_version_prober=lambda binary: f"{binary.resolve().name} (Claude Code)",
         claude_preparer=lambda cm, root, **kw: prepare_claude_binary(
             cm, root, arch="x86_64", downloader=kw["downloader"], verify_binary=False
         ),
@@ -1055,7 +1084,7 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
         )
         assert merged_claude["effortLevel"] == effort
         assert "modelSettings" not in merged_claude
-        assert merged_claude["permissions"]["defaultMode"] == "bypassPermissions"
+        assert merged_claude["permissions"]["defaultMode"] == "dontAsk"
 
     # Legacy modelSettings.effortLevel cleanup preserves sibling model-scoped entries when present
     merged_with_nested = json.loads(
@@ -1151,11 +1180,14 @@ def test_config_init_merges_authoritative_defaults_all_efforts_and_repeat_instal
     claude_cfg = json.loads(paths.claude_settings_path.read_text(encoding="utf-8"))
     assert claude_cfg["model"] == "claude-sonnet-4-6"
     assert claude_cfg["effortLevel"] == "max"
-    assert claude_cfg["permissions"]["defaultMode"] == "bypassPermissions"
+    assert claude_cfg["permissions"]["defaultMode"] == "dontAsk"
 
     dotenv_text = (paths.codex_home / ".env").read_text(encoding="utf-8")
     assert 'UNRELATED="keep-me"' in dotenv_text
-    assert 'CODEX_TG_API_KEY="sk-codex-secret-1234567890"' in dotenv_text
+    assert "CODEX_TG_API_KEY" not in dotenv_text
+    assert "sk-codex-secret-1234567890" not in dotenv_text
+    assert codex_cfg["sandbox_mode"] == "workspace-write"
+    assert "sk-codex-secret-1234567890" in paths.credentials_path.read_text(encoding="utf-8")
 
     env_text = paths.env_file.read_text(encoding="utf-8")
     assert "HTTP_PROXY=" not in env_text
@@ -1266,6 +1298,8 @@ def test_config_init_blank_claim_inherits_custom_templates_and_omits_placeholder
         "claude_effort": "high",
         "base_url": "https://override.relay.invalid/v1",
     }
+    with pytest.raises(ValueError):
+        initialize_configurations(override_claim, paths=paths)
     merged_codex = tomllib.loads(render_and_merge_codex_config(override_claim))
     assert merged_codex["model"] == "gpt-6.2-sol"
     assert merged_codex["model_reasoning_effort"] == "xhigh"
@@ -1293,9 +1327,9 @@ def test_config_init_blank_claim_inherits_custom_templates_and_omits_placeholder
         "release_base_url": "https://center.invalid/releases",
     }
     minimal_env = build_env_file_content(minimal_claim, paths=paths)
-    assert 'CODEX_TG_MODEL="gpt-6.3-astra"' in minimal_env
-    assert 'CODEX_TG_REASONING_EFFORT="xhigh"' in minimal_env
-    assert 'CODEX_TG_PLAN_REASONING_EFFORT="xhigh"' in minimal_env
+    assert 'CODEX_TG_MODEL="default"' in minimal_env
+    assert 'CODEX_TG_REASONING_EFFORT="medium"' in minimal_env
+    assert 'CODEX_TG_PLAN_REASONING_EFFORT="medium"' in minimal_env
     assert 'CLAUDE_CODE_MODEL="sonnet"' in minimal_env
     assert 'CLAUDE_CODE_EFFORT="high"' in minimal_env
 
@@ -1428,7 +1462,7 @@ def test_selftest_fault_injection_config_audit_and_redaction(
         tmp_path,
         "claude-selftest",
         "2.1.335",
-        "--autocompact --forward-subagent-text --effort --output-format stream-json --permission-mode --dangerously-skip-permissions",
+        "--autocompact --forward-subagent-text --effort --output-format stream-json --permission-mode --permission-prompts --strict-mcp-config --restricted --tools dontAsk",
     )
     monkeypatch.setenv("CODEX_HOME", str(good_codex_home))
     monkeypatch.setenv("CODEX_TG_CLAUDE_BIN", str(good_claude_bin))

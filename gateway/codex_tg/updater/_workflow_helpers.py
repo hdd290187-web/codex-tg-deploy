@@ -5,12 +5,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, NoReturn
 
 from ..backups import Backups
+from . import host
 from .claude_bin import activate_claude_binary
 from .crypto import (
     parse_components_manifest,
@@ -20,14 +23,15 @@ from .crypto import (
 )
 from .io_ops import (
     restore_file,
-    run_checked,
     scoped_install_network,
     switch_symlink,
 )
+from .messages import text
 from .models import (
     ComponentsManifest,
     GatewayManifest,
     UpdaterPaths,
+    parse_semver,
 )
 from .probe import current_version, isolated_selftest_env
 from .runtime import Downloader, restore_runtime_venv, venv_python_path
@@ -40,6 +44,108 @@ BackupRunner = Callable[[Path, str], None]
 ClaudePreparer = Callable[..., Path]
 CliWrapperVerifier = Callable[[Path, Mapping[str, str]], None]
 VersionProber = Callable[[Path], str]
+CodexProber = Callable[[Path, Path], dict[str, Any]]
+
+
+class CodexVersions(NamedTuple):
+    sdk: str
+    cli: str
+    runtime: str
+
+
+class DowngradeRefused(RuntimeError):
+    """A single-component request may keep a newer version. A combined switch must abort."""
+
+    def __init__(self, engine: str, installed: str, target: str, locale: str) -> None:
+        self.installed = installed
+        code = engine.upper().replace(" ", "_") + "_DOWNGRADE_REFUSED"
+        detail = text("update.older", locale, engine=engine, old=installed, version=target)
+        super().__init__(f"{code}: {detail}")
+
+
+def require_version(value: object, component: str) -> str:
+    if not isinstance(value, str) or len(value) > 64 or not host.VERSION_RE.fullmatch(value.strip()):
+        raise RuntimeError(f"{component}_VERSION_UNKNOWN")
+    return value.strip()
+
+
+def prevent_downgrade(engine: str, installed: str, target: str, locale: str) -> None:
+    old, new = parse_semver(installed), parse_semver(target)
+    if old is None or new is None:
+        raise RuntimeError(f"{engine.upper().replace(' ', '_')}_VERSION_UNKNOWN")
+    if old > new:
+        raise DowngradeRefused(engine, installed, target, locale)
+
+
+def codex_versions(data: object) -> CodexVersions:
+    # cli_version is an unrelated global PATH lookup. The updater replaces the bundled runtime.
+    if not isinstance(data, dict):
+        raise RuntimeError("CODEX_VERSION_UNKNOWN")
+    sdk = require_version(data.get("sdk"), "CODEX_SDK")
+    cli = require_version(data.get("runtime_package"), "CODEX_CLI")
+    runtime = data.get("runtime_version")
+    if not isinstance(runtime, str) or runtime.strip() not in (cli, f"codex-cli {cli}"):
+        raise RuntimeError("CODEX_CLI_VERSION_UNKNOWN")
+    if "paired" in data and data["paired"] is not (sdk == cli):
+        raise RuntimeError("CODEX_VERSION_UNKNOWN")
+    return CodexVersions(sdk, cli, runtime.strip())
+
+
+def probe_codex(release: Path, venv: Path, prober: CodexProber) -> CodexVersions:
+    python = venv_python_path(venv)
+    try:
+        if not python.is_file():
+            raise FileNotFoundError
+        data = prober(python, release)
+    except Exception:
+        # Never pass through untrusted tool output, paths or environment details.
+        raise RuntimeError("CODEX_VERSION_UNKNOWN") from None
+    return codex_versions(data)
+
+
+def check_codex_target(old: CodexVersions, sdk: str, cli: str, locale: str) -> None:
+    prevent_downgrade("Codex SDK", old.sdk, sdk, locale)
+    prevent_downgrade("Codex CLI", old.cli, cli, locale)
+    if sdk != cli:
+        raise RuntimeError("CODEX_CLI_VERSION_MISMATCH")
+
+
+def check_candidate(
+    release: Path, venv: Path, built: dict[str, Any] | None, prober: CodexProber, sdk: str, cli: str,
+) -> CodexVersions:
+    # Legacy lock-only builders return None. Probe the actual candidate, never fill in wanted versions.
+    actual = probe_codex(release, venv, prober) if built is None else codex_versions(built)
+    if (actual.sdk, actual.cli) != (sdk, cli):
+        raise RuntimeError("CODEX_CANDIDATE_VERSION_MISMATCH")
+    return actual
+
+
+def _locked_codex(release: Path) -> tuple[str, str]:
+    """Pre-v4 releases can use the authenticated archive's lock instead of signed wheels."""
+    pins: dict[str, str] = {}
+    try:
+        lines = (release / "requirements.lock").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        raise RuntimeError("CODEX_LOCK_VERSION_UNKNOWN") from None
+    for line in lines:
+        name, _, version = line.partition("#")[0].partition("==")
+        name = name.strip().lower().replace("_", "-")
+        if name in ("openai-codex", "openai-codex-cli-bin"):
+            if name in pins:
+                raise RuntimeError("CODEX_LOCK_VERSION_UNKNOWN")
+            pins[name] = require_version(version, "CODEX_LOCK")
+    return (require_version(pins.get("openai-codex"), "CODEX_SDK"),
+            require_version(pins.get("openai-codex-cli-bin"), "CODEX_CLI"))
+
+
+def probe_claude(target: Path | None, prober: VersionProber) -> str:
+    try:
+        if target is None or not target.is_file():
+            raise FileNotFoundError
+        output = prober(target).strip().removesuffix(" (Claude Code)")
+    except Exception:
+        raise RuntimeError("CLAUDE_VERSION_UNKNOWN") from None
+    return require_version(output, "CLAUDE")
 
 
 def default_systemctl(args: Sequence[str]) -> int:
@@ -52,6 +158,16 @@ def default_backup_for(paths: UpdaterPaths, reason: str) -> None:
     """Create an encrypted pre-update backup snapshot if ``gateway.db`` exists."""
     if not paths.database_path.is_file():
         return
+    if paths.root == host.ROOT and sys.platform == "linux" and os.geteuid() == 0:
+        # Never open writable agent state, or create a service backup key, as root.
+        subprocess.run([
+            sys.executable, "-I", "-B", "-c",
+            "import sys;sys.path.insert(0,sys.argv[1]);from pathlib import Path;"
+            "from codex_tg.backups import Backups;"
+            "Backups(Path(sys.argv[2]),codex_home=Path(sys.argv[3]),managed_environment=True).create(sys.argv[4])",
+            str(paths.current), str(paths.data_dir), str(paths.codex_home), reason,
+        ], check=True, timeout=120, cwd="/", env={"PATH": host.SYSTEM_PATH, "HOME": str(host.HOME)}, **host.service_identity())
+        return
     Backups(paths.data_dir, paths.env_file, codex_home=paths.codex_home).create(reason)
 
 
@@ -60,13 +176,48 @@ def default_verify_cli_wrapper(
     env: Mapping[str, str],
     credentials_path: Path,
 ) -> None:
-    """Verify the managed ``codex`` wrapper script executes cleanly."""
-    if os.name == "nt":
-        text = wrapper.read_text(encoding="utf-8")
-        if "codex_tg.components --exec-codex" not in text:
+    """Check the activated wrapper against the installed SDK and CLI pair."""
+    if sys.platform == "win32":
+        # Development hosts cannot execute the generated POSIX shell script.
+        lines = wrapper.read_text(encoding="utf-8").splitlines()
+        commands = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+        if (len(commands) != 1 or not commands[0].startswith('exec "')
+                or '/.venv/bin/python" -I -B "' not in commands[0]
+                or not commands[0].endswith('/codex_tg/components.py" --exec-codex "$@"')):
             raise RuntimeError("managed codex CLI wrapper content invalid")
         return
-    run_checked([wrapper, "--version"], env=env, timeout=20.0, credentials_path=credentials_path)
+    managed = sys.platform == "linux" and wrapper == host.WRAPPER
+    expected = host.installed_codex_version(host.ROOT / "current") if managed else None
+    try:
+        output = _probe_output(wrapper, ["--version"], env)
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise RuntimeError("CODEX_CLI_VERSION_UNKNOWN") from None
+    if expected is not None and output not in (expected, f"codex-cli {expected}"):
+        raise RuntimeError("CODEX_CLI_VERSION_MISMATCH")
+
+
+def _probe_output(executable: Path, args: list[str], env: Mapping[str, str]) -> str:
+    """Run a managed version probe without operator credentials, global tools or a real home."""
+    identity: dict[str, Any] = {}
+    is_wrapper = executable == host.WRAPPER
+    with tempfile.TemporaryDirectory(prefix="codex-tg-version-") as home:
+        if sys.platform == "linux" and (is_wrapper or (os.geteuid() == 0 and executable.is_relative_to(host.ROOT))):
+            identity = host.service_identity()
+            os.chown(home, identity["user"], identity["group"])
+        probe_env = {"PATH": "", "LANG": "C.UTF-8", "HOME": home, "USERPROFILE": home}
+        if is_wrapper:
+            probe_env.update(CODEX_HOME=home, OTEL_SDK_DISABLED="true", DO_NOT_TRACK="1")
+        if sys.platform == "win32":
+            probe_env.update({k: env[k] for k in ("SYSTEMROOT", "WINDIR") if k in env})
+        result: subprocess.CompletedProcess[str] = subprocess.run(
+            [str(executable), *args], check=True, capture_output=True, text=True,
+            timeout=20 if is_wrapper else 30, cwd=home, env=probe_env, **identity,
+        )
+        return result.stdout.strip()
+
+
+def default_probe_claude_version(binary: Path, env: Mapping[str, str]) -> str:
+    return _probe_output(binary, ["--version"], env)
 
 
 def default_probe_codex_components(
@@ -75,19 +226,19 @@ def default_probe_codex_components(
     env: Mapping[str, str],
     credentials_path: Path,
 ) -> dict[str, Any]:
-    """Query active Codex SDK & bundled runtime metadata via ``codex_tg.components``."""
-    probe_env = dict(env)
-    probe_env["PYTHONPATH"] = str(release)
-    raw = run_checked(
-        [python, "-m", "codex_tg.components"],
-        env=probe_env,
-        cwd=release,
-        timeout=30.0,
-        credentials_path=credentials_path,
-    )
-    parsed = json.loads(raw)
+    """Use the managed script directly. An empty PATH disables its optional global CLI lookup."""
+    # importlib.metadata.version alone can select the first of several installed distributions.
+    venv = python.parent.parent
+    managed = sys.platform == "linux" and release.is_relative_to(host.ROOT) and venv == release / ".venv"
+    expected = host.installed_codex_version(release) if managed else None
+    script = release / "codex_tg" / "components.py"
+    parsed = json.loads(_probe_output(python, ["-I", "-B", str(script)], env))
     if not isinstance(parsed, dict):
-        raise RuntimeError("codex_tg.components output must be a JSON object")
+        raise RuntimeError("CODEX_VERSION_UNKNOWN")
+    if expected is not None and (parsed.get("sdk"), parsed.get("runtime_package")) != (expected, expected):
+        raise RuntimeError("CODEX_VERSION_UNKNOWN")
+    if "runtime_path" in parsed and not Path(parsed["runtime_path"]).resolve().is_relative_to(venv.resolve()):
+        raise RuntimeError("CODEX_VERSION_UNKNOWN")
     return parsed
 
 
@@ -135,7 +286,9 @@ def stage_gateway_release(
     archive: Path,
     manifest: GatewayManifest,
     components: ComponentsManifest | None,
-    old_target: Path | None,
+    old_target: Path,
+    installed: CodexVersions,
+    prober: CodexProber,
     base_env: Mapping[str, str],
     allow_insecure: bool,
     downloader: Downloader,
@@ -156,10 +309,15 @@ def stage_gateway_release(
             raise RuntimeError(
                 f"release version mismatch: manifest={manifest.version}, archive={extracted_version}"
             )
-        backup_runner(old_target or staging, "before-gateway-update")
+        if components is None:
+            sdk, cli = _locked_codex(staging)
+            check_codex_target(installed, sdk, cli, base_env["CODEX_TG_LANGUAGE"])
+        else:
+            sdk, cli = components.codex.version, components.codex.cli_version
+        backup_runner(old_target, "before-gateway-update")
 
-        with scoped_install_network(paths.data_dir, base_env=base_env) as (update_env, net_root):
-            venv_builder(
+        with scoped_install_network(paths.root, base_env=base_env) as (update_env, net_root):
+            built = venv_builder(
                 staging,
                 staging / ".venv",
                 update_env,
@@ -169,18 +327,21 @@ def stage_gateway_release(
                 downloader=downloader,
                 credentials_path=paths.credentials_path,
             )
+            host.make_code_readable(staging)
+            check_candidate(staging, staging / ".venv", built, prober, sdk, cli)
             selftest_script = staging / "bin" / "codex-tg-selftest"
-            if selftest_script.is_file():
-                progress_cb("正在对候选 Gateway 执行隔离自检（运行中服务不中断）")
-                iso_env = isolated_selftest_env(update_env, paths, net_root)
-                selftest_runner(
-                    venv_python_path(staging / ".venv"),
-                    selftest_script,
-                    iso_env,
-                    skip_telegram=True,
-                    model_call=False,
-                    credentials_path=paths.credentials_path,
-                )
+            if not selftest_script.is_file():
+                raise RuntimeError("MISSING_CANDIDATE_SELFTEST")
+            progress_cb(text("update.test", base_env["CODEX_TG_LANGUAGE"], engine="Gateway"))
+            iso_env = isolated_selftest_env(base_env, paths, net_root)
+            selftest_runner(
+                venv_python_path(staging / ".venv"),
+                selftest_script,
+                iso_env,
+                skip_telegram=True,
+                model_call=False,
+                credentials_path=paths.credentials_path,
+            )
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
@@ -198,6 +359,7 @@ def rollback_gateway_switch(
     systemctl: SystemctlRunner,
     health_checker: HealthChecker,
     original_exc: Exception,
+    was_active: bool = True,
 ) -> None:
     """Restore previous release, systemd units, updater binary, and verify old version health."""
     service_bkp, update_bkp, updater_bkp, config_pub_bkp = backups
@@ -211,8 +373,8 @@ def rollback_gateway_switch(
     restore_file(updater_bkp, paths.updater_bin)
     restore_file(config_pub_bkp, paths.config_public_key)
     systemctl(["daemon-reload"])
-    if old_target is not None:
-        systemctl(["restart", "codex-tg.service"])
+    if old_target is not None and was_active:
+        systemctl(["restart", host.SERVICE])
         try:
             health_checker(old_version)
         except Exception as rollback_exc:
@@ -221,6 +383,23 @@ def rollback_gateway_switch(
             ) from original_exc
         raise RuntimeError(f"update failed ({original_exc}); rolled back to {old_version}") from original_exc
     raise original_exc
+
+
+def _finish_component_rollback(
+    paths: UpdaterPaths, engine: str, original_exc: Exception, locale: str, was_active: bool,
+    systemctl: SystemctlRunner, health_checker: HealthChecker,
+) -> NoReturn:
+    if not was_active:
+        raise RuntimeError(f"{engine}: {text('source.recovered', locale)} {original_exc}") from None
+    try:
+        if systemctl(["restart", host.SERVICE]) != 0:
+            raise RuntimeError("ROLLBACK_RESTART_FAILED")
+        health_checker(current_version(paths))
+    except Exception as rollback_exc:
+        raise RuntimeError(
+            text("update.rollback_error", locale, engine=engine, reason=original_exc, error=rollback_exc)
+        ) from None
+    raise RuntimeError(text("update.rollback", locale, engine=engine, reason=original_exc)) from None
 
 
 def rollback_codex_switch(
@@ -232,18 +411,17 @@ def rollback_codex_switch(
     systemctl: SystemctlRunner,
     health_checker: HealthChecker,
     original_exc: Exception,
-) -> None:
+    locale: str = "zh-CN",
+    activated: bool = True,
+    was_active: bool = True,
+) -> NoReturn:
     """Restore previous ``.venv`` and CLI wrapper after a failed Codex switch."""
-    restore_runtime_venv(release, venv_backup)
+    if activated:
+        if was_active and systemctl(["stop", host.SERVICE]) != 0:
+            raise RuntimeError("ROLLBACK_STOP_FAILED") from original_exc
+        restore_runtime_venv(release, venv_backup)
     restore_file(wrapper_backup, paths.cli_wrapper)
-    systemctl(["restart", "codex-tg.service"])
-    try:
-        health_checker(current_version(paths))
-    except Exception as rollback_exc:
-        raise RuntimeError(
-            f"Codex 切换失败：{original_exc}；已恢复旧文件，但旧版本健康检查失败：{rollback_exc}"
-        ) from None
-    raise RuntimeError(f"Codex 切换失败：{original_exc}；CLI / SDK / Runtime 已回滚且健康检查通过") from None
+    _finish_component_rollback(paths, "Codex", original_exc, locale, was_active, systemctl, health_checker)
 
 
 def rollback_claude_switch(
@@ -254,37 +432,44 @@ def rollback_claude_switch(
     systemctl: SystemctlRunner,
     health_checker: HealthChecker,
     original_exc: Exception,
-) -> None:
+    locale: str = "zh-CN",
+    was_active: bool = True,
+) -> NoReturn:
     """Restore previous ``claude/current`` binary link after a failed Claude switch."""
+    if was_active and systemctl(["stop", host.SERVICE]) != 0:
+        raise RuntimeError("ROLLBACK_STOP_FAILED") from original_exc
     if old_target is not None and old_target.exists():
         activate_claude_binary(old_target, claude_root)
     else:
         (claude_root / "current").unlink(missing_ok=True)
-    systemctl(["restart", "codex-tg.service"])
-    try:
-        health_checker(current_version(paths))
-    except Exception as rollback_exc:
-        raise RuntimeError(
-            f"Claude 更新失败：{original_exc}；已恢复旧文件，但健康检查失败：{rollback_exc}"
-        ) from None
-    raise RuntimeError(f"Claude 更新失败：{original_exc}；已回滚且健康检查通过") from None
+    _finish_component_rollback(paths, "Claude", original_exc, locale, was_active, systemctl, health_checker)
 
 
 __all__ = [
     "BackupRunner",
     "ClaudePreparer",
     "CliWrapperVerifier",
+    "CodexProber",
+    "CodexVersions",
+    "DowngradeRefused",
     "HealthChecker",
     "SelftestRunner",
     "SystemctlRunner",
     "VenvBuilder",
     "VersionProber",
+    "check_candidate",
+    "check_codex_target",
     "default_backup_for",
+    "default_probe_claude_version",
     "default_probe_codex_components",
     "default_systemctl",
     "default_verify_cli_wrapper",
     "fetch_signed_components_manifest",
     "fetch_signed_gateway_manifest",
+    "prevent_downgrade",
+    "probe_claude",
+    "probe_codex",
+    "require_version",
     "rollback_claude_switch",
     "rollback_codex_switch",
     "rollback_gateway_switch",

@@ -162,10 +162,12 @@ def verify_codex_components(
     credentials_path: Path | None = None,
 ) -> dict[str, Any]:
     """Verify bundled ``codex_cli_bin`` executable and paired ``codex_tg.components`` metadata."""
-    probe_env = dict(env)
-    probe_env["PYTHONPATH"] = str(release)
+    # Only the bundled binary is authoritative. The general diagnostics module
+    # also reports a global CLI when one is discoverable, so hide the caller's PATH.
+    probe_env = {key: env[key] for key in ("SYSTEMROOT", "WINDIR", "HOME", "LANG") if key in env}
+    probe_env["PATH"] = os.devnull
     raw = run_checked(
-        [python, "-m", "codex_tg.components"],
+        [python, "-I", "-B", release / "codex_tg/components.py"],
         env=probe_env,
         cwd=release,
         timeout=60.0,
@@ -181,7 +183,7 @@ def verify_codex_components(
     sdk_ver = str(versions.get("sdk", ""))
     runtime_pkg = str(versions.get("runtime_package", ""))
     runtime_ver = str(versions.get("runtime_version", ""))
-    paired = bool(versions.get("paired", False))
+    paired = versions.get("paired") is True
 
     if expected_version and sdk_ver != expected_version:
         raise RuntimeError(f"Codex SDK version mismatch: expected {expected_version}, got {sdk_ver}")
@@ -189,11 +191,16 @@ def verify_codex_components(
         raise RuntimeError(
             f"Codex CLI package mismatch: expected {expected_cli_version}, got {runtime_pkg}"
         )
-    if not paired or "不可执行" in runtime_ver:
+    if (not paired or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", sdk_ver) or sdk_ver != runtime_pkg
+            or runtime_ver.strip() not in {runtime_pkg, f"codex-cli {runtime_pkg}"}):
         raise RuntimeError(
             f"Codex SDK / bundled Runtime mismatch or not executable: sdk={sdk_ver}, "
             f"runtime_pkg={runtime_pkg}, runtime_version={runtime_ver}"
         )
+    runtime_path = versions.get("runtime_path")
+    if (not isinstance(runtime_path, str) or not Path(runtime_path).is_absolute() or not Path(runtime_path).is_file()
+            or not Path(runtime_path).resolve().is_relative_to(python.parent.parent.resolve())):
+        raise RuntimeError("UNMANAGED_CODEX_RUNTIME")
     return versions
 
 
@@ -219,7 +226,7 @@ def install_verified_codex_wheels(
         downloader=downloader,
     )
     run_checked(
-        [str(python), "-m", "pip", "install", "--upgrade", str(sdk_wheel), str(cli_wheel)],
+        [str(python), "-m", "pip", "install", "--no-index", "--no-deps", "--upgrade", str(sdk_wheel), str(cli_wheel)],
         env=env,
         timeout=300.0,
         credentials_path=credentials_path,
@@ -276,7 +283,7 @@ def build_runtime_venv(
                 filtered = filter_requirements_without_codex(req_lock, active_work / "requirements-base.lock")
                 if _has_requirement_entries(filtered):
                     run_checked(
-                        [str(python), "-m", "pip", "install", "-r", str(filtered)],
+                        [str(python), "-m", "pip", "install", "--only-binary=:all:", "--no-deps", "-r", str(filtered)],
                         env=environment,
                         timeout=300.0,
                         credentials_path=credentials_path,
@@ -294,7 +301,7 @@ def build_runtime_venv(
             )
         elif _has_requirement_entries(req_lock):
             run_checked(
-                [str(python), "-m", "pip", "install", "-r", str(req_lock)],
+                [str(python), "-m", "pip", "install", "--only-binary=:all:", "--no-deps", "-r", str(req_lock)],
                 env=environment,
                 timeout=300.0,
                 credentials_path=credentials_path,
@@ -373,8 +380,8 @@ def install_cli_wrapper(cli_wrapper: Path, current: Path) -> None:
     content = (
         "#!/bin/sh\n"
         "# Codex TG managed: uses exactly the Gateway SDK runtime.\n"
-        f'export PYTHONPATH="{current}"\n'
-        f'exec "{current}/.venv/bin/python" -m codex_tg.components --exec-codex "$@"\n'
+        "# Isolated equivalent of python -m codex_tg.components --exec-codex\n"
+        f'exec "{current}/.venv/bin/python" -I -B "{current}/codex_tg/components.py" --exec-codex "$@"\n'
     )
     atomic_write_bytes(cli_wrapper, content.encode("utf-8"), mode=0o755)
 

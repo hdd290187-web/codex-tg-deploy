@@ -5,15 +5,35 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/
+User=codex-tg
+Group=codex-tg
+WorkingDirectory=/var/lib/codex-tg/workspaces
 EnvironmentFile=/etc/codex-tg.env
-Environment=CODEX_HOME=/root/.codex
+Environment=HOME=/var/lib/codex-tg
+Environment=CODEX_HOME=/var/lib/codex-tg/.codex
+Environment=CODEX_TG_WORKSPACE_ROOT=/var/lib/codex-tg/workspaces
+Environment=CODEX_TG_EXECUTION_MODE=workspace
 Environment=PYTHONUNBUFFERED=1
-Environment=PYTHONPATH=/opt/codex-tg/current
-Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStart=/opt/codex-tg/current/.venv/bin/python -m codex_tg.app
-Restart=always
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONNOUSERSITE=1
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Isolated Python must never resolve a module in a chat-selected working directory.
+ExecStart=/opt/codex-tg/current/.venv/bin/python -I -B -u /opt/codex-tg/current/bin/codex-tg-gateway
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/codex-tg /opt/codex-tg/data /opt/codex-tg/logs
+Restart=on-failure
 RestartSec=5
 TimeoutStopSec=45
 KillSignal=SIGTERM

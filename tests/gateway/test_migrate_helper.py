@@ -44,7 +44,7 @@ def _sha256(path: Path) -> str:
 def test_parse_and_upgrade_env_preserves_secrets_strips_deprecated_and_normalizes_defaults(
     tmp_path: Path,
 ) -> None:
-    bot_token = "123456789:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    bot_token = "123456789:" + "UnitToken_" + "x" * 26
     codex_key = "sk-codex-super-secret-value-001"
     claude_key = "sk-ant-super-secret-value-002"
     tavily_key = "tvly-secret-key-should-be-stripped"
@@ -113,6 +113,7 @@ def test_parse_and_upgrade_env_preserves_secrets_strips_deprecated_and_normalize
 
     # Stripped key list must contain all deprecated keys and zero secret values.
     expected_stripped = {
+        "CUSTOM_USER_VAR",
         "HTTP_PROXY",
         "https_proxy",
         "ALL_PROXY",
@@ -150,7 +151,7 @@ def test_parse_and_upgrade_env_preserves_secrets_strips_deprecated_and_normalize
     assert new_env["CODEX_TG_CODEX_PROMPT_ENABLED"] == "1"
     assert new_env["CODEX_TG_UPLOAD_RETENTION_DAYS"] == "14"
     assert new_env["CODEX_TG_MAX_UPLOAD_BYTES"] == "52428800"
-    assert new_env["CUSTOM_USER_VAR"] == "keep me intact"
+    assert "CUSTOM_USER_VAR" not in new_env and "keep me intact" not in upgraded_text
 
     assert new_env["CODEX_TG_MODEL"] == DEFAULT_CODEX_MODEL
     assert new_env["CODEX_TG_REASONING_EFFORT"] == DEFAULT_CODEX_EFFORT
@@ -205,7 +206,7 @@ def test_loopback_detection_and_upstream_codex_base_url_resolution(tmp_path: Pat
     }
     creds_path.write_text(json.dumps(creds_payload), encoding="utf-8")
 
-    # 1. Valid non-loopback URL in config.toml wins over credentials and env.
+    # 1. The active credential pair wins over any imported URL.
     doc_remote = {
         "model_provider": "codex_tg",
         "model_providers": {"codex_tg": {"base_url": "https://config-relay.example.invalid/v1"}},
@@ -214,7 +215,7 @@ def test_loopback_detection_and_upstream_codex_base_url_resolution(tmp_path: Pat
         resolve_upstream_codex_base_url(
             doc_remote, creds_path, {"CODEX_TG_BASE_URL": "https://env-relay.example.invalid/v1"}
         )
-        == "https://config-relay.example.invalid/v1"
+        == "https://active-relay.example.invalid/v1"
     )
 
     # 2. Loopback ResponsesAdapter URL in config.toml falls back to active credentials.json.
@@ -229,10 +230,10 @@ def test_loopback_detection_and_upstream_codex_base_url_resolution(tmp_path: Pat
         == "https://active-relay.example.invalid/v1"
     )
 
-    # 3. Missing active revision falls back to latest non-loopback codex entry in versions.
+    # 3. A deleted active binding must never revive a historical endpoint.
     creds_payload["active"] = {}
     creds_path.write_text(json.dumps(creds_payload), encoding="utf-8")
-    assert resolve_upstream_codex_base_url(doc_adapter, creds_path, {}) == "https://active-relay.example.invalid/v1"
+    assert resolve_upstream_codex_base_url(doc_adapter, creds_path, {}) is None
 
     # 4. When credentials.json absent, falls back to non-loopback env CODEX_TG_BASE_URL.
     assert (
@@ -333,19 +334,19 @@ args = ["docs-mcp-server"]
     assert "model_context_window" not in parsed
     assert "model_auto_compact_token_limit" not in parsed
     assert parsed["approval_policy"] == "never"
-    assert parsed["sandbox_mode"] == "danger-full-access"
-    assert parsed["web_search"] == "live"
+    assert parsed["sandbox_mode"] == "read-only"
+    assert parsed["web_search"] == "disabled"
 
     assert "multi_agent" not in parsed["features"]
     assert parsed["features"]["multi_agent_v2"] is True
-    assert parsed["features"]["memories"] is True
-    assert parsed["features"]["custom_beta_flag"] is True
+    assert parsed["features"]["memories"] is False
+    assert "custom_beta_flag" not in parsed["features"]
 
     assert parsed["agents"]["max_threads"] == 8
     assert "max_concurrent_threads_per_session" not in parsed["agents"]
     assert "bogus_scalar" not in parsed["agents"]
     assert "broken_role" not in parsed["agents"]
-    assert parsed["agents"]["reviewer"]["description"] == "Independent code reviewer"
+    assert "reviewer" not in parsed["agents"] and "Independent code reviewer" not in rendered
 
     provider = parsed["model_providers"]["codex_tg"]
     assert provider["name"] == "My Custom Relay"
@@ -356,8 +357,8 @@ args = ["docs-mcp-server"]
     assert "supports_websockets" not in provider
     assert provider["request_max_retries"] == 6
 
-    assert "tavily" not in parsed["mcp_servers"]
-    assert parsed["mcp_servers"]["docs"]["command"] == "uvx"
+    assert "mcp_servers" not in parsed
+    assert "docs-mcp-server" not in rendered and "tavily-mcp" not in rendered
 
     # Must pass config_audit cleanly.
     cfg_path = tmp_path / "config.toml"
@@ -365,8 +366,9 @@ args = ["docs-mcp-server"]
     audit_res = audit_codex(cfg_path)
     assert audit_res.state == "正常", audit_res
     assert summary["base_url_source"] == "credentials"
-    assert summary["preserved_agent_roles"] == ["reviewer"]
-    assert summary["preserved_mcp_servers"] == ["docs"]
+    assert summary["preserved_agent_roles"] == []
+    assert summary["preserved_mcp_servers"] == []
+    assert {"mcp_servers", "agents.roles"} <= set(summary["stripped"])
 
 
 def test_upgrade_codex_config_preserves_custom_valid_window_and_explicit_ws_true(
@@ -428,24 +430,22 @@ def test_upgrade_claude_settings_migrates_effort_strips_tavily_and_passes_audit(
     for bool_key in CLAUDE_BOOL_KEYS:
         assert parsed[bool_key] is True
     assert parsed["permissions"] == {
-        "defaultMode": "bypassPermissions",
-        "allow": ["Read", "Bash(git status)"],
+        "defaultMode": "dontAsk",
         "deny": ["Bash(rm -rf /)"],
     }
     assert "effortLevel" not in parsed["modelSettings"]
     assert parsed["modelSettings"]["sonnet"] == {"effortLevel": "max"}
     assert "haiku" not in parsed["modelSettings"]
-    assert "tavily" not in parsed["mcpServers"]
-    assert "github" in parsed["mcpServers"]
-    assert parsed["hooks"] == {"PreToolUse": [{"matcher": "Bash"}]}
+    assert "mcpServers" not in parsed and "hooks" not in parsed
+    assert "@modelcontextprotocol/server-github" not in rendered and "tavily-mcp" not in rendered
 
     settings_path = tmp_path / "settings.json"
     settings_path.write_text(rendered, encoding="utf-8")
     audit_res = audit_claude(settings_path)
     assert audit_res.state == "正常", audit_res
-    assert summary["preserved_mcp_servers"] == ["github"]
+    assert summary["preserved_mcp_servers"] == []
     assert "modelSettings.effortLevel" in summary["stripped"]
-    assert "mcpServers.tavily" in summary["stripped"]
+    assert {"mcpServers", "hooks"} <= set(summary["stripped"])
 
 
 def test_cli_upgrade_configs_end_to_end_preserves_unmanaged_files_and_sanitizes_errors(
@@ -456,7 +456,7 @@ def test_cli_upgrade_configs_end_to_end_preserves_unmanaged_files_and_sanitizes_
     (root / "data" / "claude").mkdir(parents=True)
     (codex_home / "sessions").mkdir(parents=True)
 
-    bot_token = "987654321:ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210"
+    bot_token = "123456789:" + "ChangedLocal_" + "x" * 23
     api_key = "sk-cli-secret-do-not-leak-999"
     creds_path = root / "data" / "credentials.json"
     creds_path.write_text(

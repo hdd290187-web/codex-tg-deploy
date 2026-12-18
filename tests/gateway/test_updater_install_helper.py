@@ -663,9 +663,15 @@ def test_runtime_verify_codex_install_wheels_and_build_venv(
     def fake_run_checked(cmd: Any, **_kwargs: Any) -> str:
         argv = [str(x) for x in cmd]
         cmds.append(argv)
-        if "-m" in argv and "codex_tg.components" in argv:
+        if "-I" in argv and Path(argv[-1]).name == "components.py":
+            assert "-B" in argv and _kwargs["env"]["PATH"] == os.devnull
+            assert "PYTHONPATH" not in _kwargs["env"]
+            binary = Path(argv[0]).parent.parent / "codex-cli"
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.touch()
             return json.dumps(
-                {"sdk": "0.173.0", "runtime_package": "0.173.0", "runtime_version": "0.173.0", "paired": True}
+                {"sdk": "0.173.0", "runtime_package": "0.173.0", "runtime_version": "0.173.0", "paired": True,
+                 "runtime_path": str(binary)}
             )
         return "ok"
 
@@ -1256,3 +1262,31 @@ def test_config_init_cli_and_workflow_helpers(
             health_checker=lambda _v: (_ for _ in ()).throw(RuntimeError("unhealthy")),
             original_exc=RuntimeError("claude failed"),
         )
+
+
+@pytest.mark.parametrize("change", ["missing", "outside", "wrong_path_type", "wrong_pair_type", "prefix_match", "empty"])
+def test_build_probe_requires_matching_managed_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    release = tmp_path / "release"
+    python = release / ".venv/bin/python"
+    binary = release / ".venv/bin/codex-cli"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    output: dict[str, Any] = {"sdk": "0.173.0", "runtime_package": "0.173.0", "runtime_version": "codex-cli 0.173.0",
+                              "runtime_path": str(binary), "paired": True}
+    if change == "missing":
+        output.pop("runtime_path")
+    elif change == "outside":
+        external = tmp_path / "codex-cli"
+        external.touch()
+        output["runtime_path"] = str(external)
+    elif change == "wrong_path_type":
+        output["runtime_path"] = None
+    elif change == "wrong_pair_type":
+        output["paired"] = "true"
+    elif change == "prefix_match":
+        output["runtime_version"] += "-test"
+    else:
+        output.update(sdk="", runtime_package="", runtime_version="")
+    monkeypatch.setattr(runtime, "run_checked", lambda *_args, **_kwargs: json.dumps(output))
+    with pytest.raises(RuntimeError, match="UNMANAGED_CODEX_RUNTIME|not executable"):
+        runtime.verify_codex_components(python, release, {})

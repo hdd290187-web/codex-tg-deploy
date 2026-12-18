@@ -1,35 +1,42 @@
 """Compositional update workflows with Ed25519 verification, selftest, and atomic rollback."""
 from __future__ import annotations
 
-import contextlib
+import json
 import os
-import re
 import shutil
-import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from . import host, recovery
 from ._workflow_helpers import (
     BackupRunner,
     ClaudePreparer,
     CliWrapperVerifier,
+    CodexProber,
+    DowngradeRefused,
     HealthChecker,
     SelftestRunner,
     SystemctlRunner,
     VenvBuilder,
     VersionProber,
+    check_candidate,
+    check_codex_target,
     default_backup_for,
+    default_probe_claude_version,
     default_probe_codex_components,
     default_systemctl,
     default_verify_cli_wrapper,
     fetch_signed_components_manifest,
     fetch_signed_gateway_manifest,
+    prevent_downgrade,
+    probe_claude,
+    probe_codex,
+    require_version,
     rollback_claude_switch,
     rollback_codex_switch,
-    rollback_gateway_switch,
     stage_gateway_release,
 )
 from .claude_bin import activate_claude_binary, prepare_claude_binary
@@ -41,6 +48,7 @@ from .io_ops import (
     acquire_activity,
     acquire_updater_lock,
     atomic_copy,
+    atomic_write_bytes,
     backup_file,
     download_file,
     notify_telegram,
@@ -50,16 +58,16 @@ from .io_ops import (
     switch_symlink,
     write_update_status,
 )
+from .messages import text
 from .models import (
     SUPPORTED_UPDATE_MODES,
+    ComponentsManifest,
     UpdateOutcome,
     UpdaterPaths,
-    parse_semver,
 )
 from .probe import (
     current_version,
     isolated_selftest_env,
-    read_command_output,
     run_candidate_selftest,
     wait_healthy,
 )
@@ -92,11 +100,15 @@ class UpdaterService:
         claude_preparer: ClaudePreparer | None = None,
         cli_wrapper_verifier: CliWrapperVerifier | None = None,
         claude_version_prober: VersionProber | None = None,
-        codex_components_prober: Callable[[Path, Path], dict[str, Any]] | None = None,
+        codex_components_prober: CodexProber | None = None,
     ) -> None:
         self.paths = paths
         self.release_base_url = release_base_url.strip().rstrip("/")
         self.env: dict[str, str] = dict(env if env is not None else os.environ)
+        self.locale = self.env.get("CODEX_TG_LANGUAGE") or self.env.get("CODEX_TG_BOT_LANGUAGE") or (
+            "en" if "CODEX_TG_AUTH" in self.env else "zh-CN"
+        )
+        self.env["CODEX_TG_LANGUAGE"] = self.locale
         self._allow_insecure = allow_insecure_test_urls(self.env)
         self._systemctl: SystemctlRunner = systemctl or default_systemctl
         self._downloader: Downloader = downloader or self._default_download
@@ -114,12 +126,19 @@ class UpdaterService:
             lambda wrapper, run_env: default_verify_cli_wrapper(wrapper, run_env, self.paths.credentials_path)
         )
         self._claude_version_prober: VersionProber = claude_version_prober or (
-            lambda binary: read_command_output([binary, "--version"])
+            lambda binary: default_probe_claude_version(binary, self.env)
         )
         self._codex_components_prober = codex_components_prober or (
             lambda python, rel: default_probe_codex_components(python, rel, self.env, self.paths.credentials_path)
         )
         self._active_context: tuple[str, str] | None = None
+
+    def _t(self, key: str, **params: object) -> str:
+        return text(f"update.{key}", self.locale, **params)
+
+    @property
+    def _claude_enabled(self) -> bool:
+        return self.env.get("CODEX_TG_ENABLE_CLAUDE", "1").lower() not in {"0", "false", "off", "no"}
 
     def _default_download(self, url: str, target: Path, max_bytes: int) -> int:
         return download_file(url, target, max_bytes=max_bytes, allow_insecure=self._allow_insecure)
@@ -127,16 +146,38 @@ class UpdaterService:
     def _default_wait_healthy(self, expected_version: str) -> dict[str, Any]:
         port_raw = self.env.get("CODEX_TG_HEALTH_PORT", "17654")
         port = int(port_raw) if port_raw.strip().isdigit() else 17654
-        return wait_healthy(
+        expected = {"codex", "claude"} if self._claude_enabled else {"codex"}
+        payload = wait_healthy(
             expected_version,
             health_port=port,
+            expected_engines=expected if self.paths.root == host.ROOT else None,
             check_service_active=lambda: self._systemctl(["is-active", "--quiet", "codex-tg.service"]) == 0,
         )
+        if self.paths.root == host.ROOT:
+            host.verify_running_service()
+            if set(payload.get("engines", {})) != expected:
+                raise RuntimeError("ENABLED_ENGINES_MISMATCH")
+        return payload
 
     def _systemctl_checked(self, *args: str) -> None:
         code = self._systemctl(args)
         if code != 0:
             raise RuntimeError(f"systemctl {' '.join(args)} exited with {code}")
+
+    def _pause_service(self) -> bool:
+        """Sample immediately before the switch. Enablement is independent of activity."""
+        status = self._systemctl(["is-active", "--quiet", host.SERVICE])
+        if status == 3:
+            return False
+        if status != 0:
+            raise RuntimeError("GATEWAY_SERVICE_STATE_UNKNOWN")
+        self._systemctl_checked("stop", host.SERVICE)
+        return True
+
+    def _resume_service(self, was_active: bool, version: str) -> None:
+        if was_active:
+            self._systemctl_checked("restart", host.SERVICE)
+            self._health_checker(version)
 
     def _sanitize(self, text: str) -> str:
         return sanitize_detail(text, credentials_path=self.paths.credentials_path, env=self.env)
@@ -152,51 +193,89 @@ class UpdaterService:
 
     def _require_release_base(self) -> str:
         if not self.release_base_url:
-            raise RuntimeError("CODEX_TG_RELEASE_BASE_URL is missing")
+            raise RuntimeError(self._t("no_source"))
         return self.release_base_url
 
     def _components_url(self) -> str:
         base = self._require_release_base()
         return self.env.get("CODEX_TG_COMPONENTS_MANIFEST_URL", "").strip() or f"{base}/components.json"
 
+    def _release(self) -> tuple[Path, str]:
+        try:
+            release = resolve_link_target(self.paths.current)
+            if release is None or release.parent != self.paths.releases.resolve() or not release.is_dir():
+                raise RuntimeError("GATEWAY_VERSION_UNKNOWN")
+            return release, require_version(current_version(self.paths), "GATEWAY")
+        except (OSError, RuntimeError, UnicodeError):
+            raise RuntimeError("GATEWAY_VERSION_UNKNOWN") from None
+
+    def _signed_components(self) -> ComponentsManifest:
+        with tempfile.TemporaryDirectory(prefix="codex-tg-components-", dir=self.paths.root) as tmp:
+            components = fetch_signed_components_manifest(
+                self._components_url(), self.paths.release_public_key, Path(tmp), self._downloader,
+                allow_insecure=self._allow_insecure,
+            )
+        if components is None:
+            raise RuntimeError("MISSING_COMPONENTS_MANIFEST")
+        return components
+
+    def _check_claude(self, components: ComponentsManifest) -> Path:
+        root = self.paths.claude_dir
+        versions = root / "versions"
+        try:
+            target = resolve_link_target(root / "current", versions_dir=versions)
+            if target is None or target.parent != versions.resolve():
+                raise RuntimeError("CLAUDE_VERSION_UNKNOWN")
+        except (OSError, RuntimeError):
+            raise RuntimeError("CLAUDE_VERSION_UNKNOWN") from None
+        installed = probe_claude(target, self._claude_version_prober)
+        prevent_downgrade("Claude", installed, components.claude.version, self.locale)
+        return target
+
     def update_gateway(self, force: bool = False, *, notify_result: bool = True) -> UpdateOutcome:
         """Verify, stage, selftest, and atomically switch Gateway release with full rollback."""
+        return self._update_gateway(force, notify_result, None)
+
+    def _update_gateway(
+        self, force: bool, notify_result: bool, components: ComponentsManifest | None,
+    ) -> UpdateOutcome:
         base = self._require_release_base()
-        old_version = current_version(self.paths)
-        old_target = resolve_link_target(self.paths.current)
+        old_target, old_version = self._release()
         self.paths.data_dir.mkdir(parents=True, exist_ok=True)
         self.paths.releases.mkdir(parents=True, exist_ok=True)
 
-        with tempfile.TemporaryDirectory(prefix="codex-tg-update-", dir=self.paths.data_dir) as temp_name:
+        with tempfile.TemporaryDirectory(prefix="codex-tg-update-", dir=self.paths.root) as temp_name:
             temp = Path(temp_name)
             manifest = fetch_signed_gateway_manifest(
                 base, self.paths.release_public_key, temp, self._downloader
             )
+            prevent_downgrade("Gateway", old_version, manifest.version, self.locale)
             if manifest.version == old_version and not force:
-                message = f"当前已是最新版：{manifest.version}"
+                message = self._t("current", version=manifest.version)
                 notified = self._notifier(message) if notify_result else False
                 return UpdateOutcome("force" if force else "gateway", "SUCCESS", message, notified, manifest.version)
 
-            self._progress(f"正在更新 Codex TG Gateway：{old_version} → {manifest.version}", send_notification=notify_result)
+            if components is None:
+                components = fetch_signed_components_manifest(
+                    self._components_url(), self.paths.release_public_key, temp, self._downloader,
+                    allow_insecure=self._allow_insecure, optional=int(manifest.version.split(".")[0]) < 4,
+                )
+            installed = probe_codex(old_target, old_target / ".venv", self._codex_components_prober)
+            if components is not None:
+                check_codex_target(installed, components.codex.version, components.codex.cli_version, self.locale)
+
+            self._progress(self._t("gateway", old=old_version, version=manifest.version), send_notification=notify_result)
             archive = temp / manifest.archive
             self._downloader(f"{base}/{manifest.archive}", archive, 128 * 1024 * 1024)
             verify_sha256_and_size(archive, manifest.sha256, manifest.size)
-
-            components = fetch_signed_components_manifest(
-                self._components_url(),
-                self.paths.release_public_key,
-                temp,
-                self._downloader,
-                allow_insecure=self._allow_insecure,
-                optional=True,
-            )
-
             staging = stage_gateway_release(
                 self.paths,
                 archive=archive,
                 manifest=manifest,
                 components=components,
                 old_target=old_target,
+                installed=installed,
+                prober=self._codex_components_prober,
                 base_env=self.env,
                 allow_insecure=self._allow_insecure,
                 downloader=self._downloader,
@@ -206,86 +285,107 @@ class UpdaterService:
                 progress_cb=lambda msg: self._progress(msg, send_notification=False),
             )
 
-            final = self.paths.releases / manifest.version
-            displaced: Path | None = None
-            if final.exists():
-                displaced = self.paths.releases / f".{manifest.version}-previous-{time.time_ns()}"
-                final.replace(displaced)
-            staging.replace(final)
-
-            backups = (
-                backup_file(self.paths.service_unit, temp),
-                backup_file(self.paths.update_unit, temp),
-                backup_file(self.paths.updater_bin, temp),
-                backup_file(self.paths.config_public_key, temp),
-            )
-            try:
-                relocate_venv_scripts(staging / ".venv", final / ".venv")
-                if (final / "config-template-public.pem").is_file():
-                    atomic_copy(final / "config-template-public.pem", self.paths.config_public_key, 0o644)
-                switch_symlink(self.paths.current, final)
-                atomic_copy(final / "systemd" / "codex-tg.service", self.paths.service_unit, 0o644)
-                atomic_copy(final / "systemd" / "codex-tg-update@.service", self.paths.update_unit, 0o644)
-                atomic_copy(final / "bin" / "codex-tg-updater", self.paths.updater_bin, 0o755)
-                self._systemctl_checked("daemon-reload")
-                self._systemctl_checked("restart", "codex-tg.service")
-                self._health_checker(manifest.version)
-            except Exception as exc:
-                rollback_gateway_switch(
-                    self.paths,
-                    final=final,
-                    displaced=displaced,
-                    old_target=old_target,
-                    old_version=old_version,
-                    backups=backups,
-                    systemctl=self._systemctl,
-                    health_checker=self._health_checker,
-                    original_exc=exc,
-                )
-
-            message = f"Codex TG Gateway 更新完成\n{old_version} → {manifest.version}"
+            self._switch_gateway(staging, manifest.version, old_version)
+            message = self._t("complete", old=old_version, version=manifest.version)
             notified = self._notifier(message) if notify_result else False
             return UpdateOutcome("force" if force else "gateway", "SUCCESS", message, notified, manifest.version)
 
-    def update_codex(self, force: bool = False, *, notify_result: bool = True) -> UpdateOutcome:
-        """Upgrade Codex SDK + arch-matched CLI wheel from signed ``components.json`` with rollback."""
-        self._progress("正在检查签名组件清单与当前 Codex SDK / Runtime 版本", send_notification=notify_result)
-        release = resolve_link_target(self.paths.current)
-        if release is None or not release.is_dir():
-            raise RuntimeError(f"active Gateway release not found at {self.paths.current}")
+    def _switch_gateway(self, staging: Path, version: str, old_version: str) -> None:
+        # Keep an immutable previous target even for a forced same-version rebuild.
+        final = self.paths.releases / version
+        if final.exists():
+            final = self.paths.releases / f"{version}-{time.time_ns()}"
+        staging.replace(final)
+        relocate_venv_scripts(staging / ".venv", final / ".venv")
+        paths = self.paths
+        production = paths.root == host.ROOT
+        if production:
+            from .deployment import install_request_units, sync_request_socket, write_env
+            from .migrate_helper import parse_env_file
 
-        old: dict[str, Any] = {"sdk": "missing", "runtime_version": "missing", "cli_version": "missing"}
-        active_python = venv_python_path(release / ".venv")
-        if active_python.is_file():
-            try:
-                old = self._codex_components_prober(active_python, release)
-            except Exception as exc:
-                self._progress(f"旧 Codex 环境检测失败，将旁路重建：{self._sanitize(str(exc))[-300:]}", send_notification=False)
-
-        with scoped_install_network(self.paths.data_dir, base_env=self.env) as (update_env, net_root):
-            components = fetch_signed_components_manifest(
-                self._components_url(),
-                self.paths.release_public_key,
-                net_root,
-                self._downloader,
-                allow_insecure=self._allow_insecure,
-                optional=False,
+            unit = (final / "systemd" / host.SERVICE).read_text("utf-8").splitlines()
+            if [line for line in unit if line.startswith("User=")] != ["User=codex-tg"]:
+                raise RuntimeError("UNSAFE_GATEWAY_UNIT")
+        pending = paths.root / "pending.json"
+        was_active = self._pause_service()
+        try:
+            snapshot = recovery.capture(
+                paths, active=was_active, enabled=self._systemctl(["is-enabled", "--quiet", host.SERVICE]) == 0,
+                reason="signed-update",
             )
-            assert components is not None
-            target_ver = components.codex.version
-            old_semver = parse_semver(str(old.get("sdk", "")))
-            target_semver = parse_semver(target_ver)
-            if not force and old_semver is not None and target_semver is not None and old_semver > target_semver:
-                detail = f"当前 Codex SDK {old['sdk']} 新于签名审核版本 {target_ver}，保留当前版本，不自动降级"
-                notified = self._notifier(detail) if notify_result else False
-                return UpdateOutcome("codex", "SUCCESS", detail, notified, str(old["sdk"]))
+            atomic_write_bytes(pending, json.dumps({"previous": snapshot.name, "manager": final.name}).encode())
+        except BaseException:
+            if was_active:
+                self._systemctl_checked("restart", host.SERVICE)
+            raise
+        try:
+            if (final / "config-template-public.pem").is_file():
+                if production:
+                    from .crypto import load_ed25519_public_key
 
+                    load_ed25519_public_key(final / "config-template-public.pem")
+                atomic_copy(final / "config-template-public.pem", paths.config_public_key, 0o644)
+            if production:
+                config = parse_env_file(paths.env_file)
+                config["CODEX_TG_VERSION"] = version
+                write_env(paths.env_file, config)
+            switch_symlink(paths.current, final)
+            atomic_copy(final / "systemd" / host.SERVICE, paths.service_unit, 0o644)
+            atomic_copy(final / "systemd" / host.UPDATE, paths.update_unit, 0o644)
+            atomic_copy(final / "bin/codex-tg-updater", paths.updater_bin, 0o755)
+            if production:
+                install_request_units(paths, final, signed=True)
+            self._systemctl_checked("daemon-reload")
+            if production:
+                sync_request_socket(paths, enabled=True)
+            self._resume_service(was_active, version)
+            receipt = {"version": version, "previous": snapshot.name, "source": False}
+            if production:
+                receipt["update_request"] = True
+            atomic_write_bytes(paths.root / "installation.json", json.dumps(receipt).encode())
+            pending.unlink()
+        except BaseException as exc:
+            try:
+                if was_active:
+                    self._systemctl_checked("stop", host.SERVICE)
+                if production:
+                    sync_request_socket(paths, enabled=False)
+                recovery.restore(paths, snapshot)
+                self._systemctl_checked("daemon-reload")
+                if production:
+                    sync_request_socket(paths, enabled=None)
+                self._resume_service(was_active, old_version)
+                pending.unlink(missing_ok=True)
+            except BaseException as rollback_exc:
+                if not was_active:
+                    raise RuntimeError(text("source.recover_failed", self.locale, path=snapshot)) from rollback_exc
+                raise RuntimeError(self._t("rollback_error", engine="Gateway", reason=exc, error=rollback_exc)) from exc
+            raise RuntimeError(self._t("gateway_rollback", reason=exc, old=old_version)) from exc
+
+    def _keep_newer(self, mode: str, exc: DowngradeRefused, notify: bool) -> UpdateOutcome:
+        detail = str(exc)
+        return UpdateOutcome(mode, "SUCCESS", detail, self._notifier(detail) if notify else False, exc.installed)
+
+    def update_codex(self, force: bool = False, *, notify_result: bool = True) -> UpdateOutcome:
+        """Keep the force argument for callers. It never authorizes a component downgrade."""
+        self._progress(self._t("codex"), send_notification=notify_result)
+        try:
+            return self._update_codex(self._signed_components(), notify_result)
+        except DowngradeRefused as exc:
+            return self._keep_newer("codex", exc, notify_result)
+
+    def _update_codex(self, components: ComponentsManifest, notify_result: bool) -> UpdateOutcome:
+        release, gateway_version = self._release()
+        old = probe_codex(release, release / ".venv", self._codex_components_prober)
+        target = components.codex
+        check_codex_target(old, target.version, target.cli_version, self.locale)
+        with scoped_install_network(self.paths.root, base_env=self.env) as (update_env, net_root):
             self._backup_runner(release, "before-codex-update")
 
             candidate = release / f".venv.candidate-{os.getpid()}"
             try:
-                self._progress("构建候选 Python 环境并校验 Codex 官方 SHA-256（当前 Gateway 继续运行）", send_notification=False)
-                versions = self._venv_builder(
+                self._progress(self._t("build"), send_notification=False)
+                built = self._venv_builder(
                     release,
                     candidate,
                     update_env,
@@ -294,89 +394,75 @@ class UpdaterService:
                     allow_insecure=self._allow_insecure,
                     downloader=self._downloader,
                     credentials_path=self.paths.credentials_path,
-                ) or {"sdk": target_ver, "runtime_version": f"codex-cli {target_ver}"}
+                )
+                host.make_code_readable(candidate)
+                versions = check_candidate(
+                    release, candidate, built, self._codex_components_prober, target.version, target.cli_version,
+                )
 
                 selftest_script = release / "bin" / "codex-tg-selftest"
-                if selftest_script.is_file():
-                    self._progress("正在隔离验证候选 Codex CLI / SDK（不调用模型）", send_notification=False)
-                    iso_env = isolated_selftest_env(update_env, self.paths, net_root)
-                    self._selftest_runner(
-                        venv_python_path(candidate),
-                        selftest_script,
-                        iso_env,
-                        engine="codex",
-                        credentials_path=self.paths.credentials_path,
-                    )
+                if not selftest_script.is_file():
+                    raise RuntimeError("MISSING_CANDIDATE_SELFTEST")
+                self._progress(self._t("test", engine="Codex CLI / SDK"), send_notification=False)
+                iso_env = isolated_selftest_env(self.env, self.paths, net_root)
+                self._selftest_runner(
+                    venv_python_path(candidate),
+                    selftest_script,
+                    iso_env,
+                    engine="codex",
+                    credentials_path=self.paths.credentials_path,
+                )
             except Exception as exc:
                 shutil.rmtree(candidate, ignore_errors=True)
-                raise RuntimeError(f"候选验证失败；当前 CLI/SDK/Runtime 未切换：{self._sanitize(str(exc))}") from None
+                raise RuntimeError(self._t("rejected", reason=self._sanitize(str(exc)))) from None
 
             wrapper_backup = backup_file(self.paths.cli_wrapper, net_root)
-            self._progress("候选验证成功，正在原子切换 Codex SDK/Runtime 与 CLI 入口", send_notification=False)
-            self._systemctl_checked("stop", "codex-tg.service")
+            was_active = self._pause_service()
             venv_backup: Path | None = None
+            activated = False
             try:
+                if was_active:
+                    self._progress(self._t("switch", engine="Codex"), send_notification=False)
                 venv_backup = activate_runtime_venv(release, candidate)
+                activated = True
                 install_cli_wrapper(self.paths.cli_wrapper, self.paths.current)
                 self._cli_wrapper_verifier(self.paths.cli_wrapper, update_env)
-                self._systemctl_checked("restart", "codex-tg.service")
-                self._health_checker(current_version(self.paths))
+                self._resume_service(was_active, gateway_version)
             except Exception as exc:
                 rollback_codex_switch(
                     self.paths,
                     release=release,
                     venv_backup=venv_backup,
+                    activated=activated,
+                    was_active=was_active,
                     wrapper_backup=wrapper_backup,
                     systemctl=self._systemctl,
                     health_checker=self._health_checker,
                     original_exc=exc,
+                    locale=self.locale,
                 )
 
-        message = (
-            f"Codex 更新完成\nSDK {old.get('sdk', 'missing')} → {versions.get('sdk', target_ver)}\n"
-            f"Runtime {old.get('runtime_version', 'missing')} → {versions.get('runtime_version', target_ver)}\n"
-            f"CLI 入口：{self.paths.cli_wrapper}\nEndpoint / Key / 模型 / 会话 / Instructions 保留"
-        )
+        message = self._t("codex_ok", old=old.sdk, version=versions.sdk, previous=old.runtime,
+                          runtime=versions.runtime, wrapper=self.paths.cli_wrapper)
         notified = self._notifier(message) if notify_result else False
-        return UpdateOutcome("codex", "SUCCESS", message, notified, str(versions.get("sdk", target_ver)))
+        return UpdateOutcome("codex", "SUCCESS", message, notified, versions.sdk)
 
     def update_claude(self, force: bool = False, *, notify_result: bool = True) -> UpdateOutcome:
-        """Upgrade official Claude Code binary from signed ``components.json`` with rollback."""
-        self._progress("正在检查签名组件清单与官方稳定 Claude Code CLI", send_notification=notify_result)
-        release = resolve_link_target(self.paths.current)
-        if release is None or not release.is_dir():
-            raise RuntimeError(f"active Gateway release not found at {self.paths.current}")
+        """Upgrade the managed Claude binary without downgrading, including forced calls."""
+        if not self._claude_enabled:
+            raise RuntimeError(self._t("disabled"))
+        self._progress(self._t("claude"), send_notification=notify_result)
+        try:
+            return self._update_claude(self._signed_components(), notify_result)
+        except DowngradeRefused as exc:
+            return self._keep_newer("claude", exc, notify_result)
 
+    def _update_claude(self, components: ComponentsManifest, notify_result: bool) -> UpdateOutcome:
+        release, gateway_version = self._release()
         claude_root = self.paths.claude_dir
-        old_target = resolve_link_target(claude_root / "current", versions_dir=claude_root / "versions")
-
-        with scoped_install_network(self.paths.data_dir, base_env=self.env) as (net_env, net_root):
-            components = fetch_signed_components_manifest(
-                self._components_url(),
-                self.paths.release_public_key,
-                net_root,
-                self._downloader,
-                allow_insecure=self._allow_insecure,
-                optional=False,
-            )
-            assert components is not None
-            claude_manifest = components.claude
-            target_semver = parse_semver(claude_manifest.version)
-
-            if not force and old_target is not None and target_semver is not None:
-                with contextlib.suppress(OSError, subprocess.SubprocessError, RuntimeError):
-                    current_cli = self._claude_version_prober(old_target)
-                    match = re.search(r"(\d+\.\d+\.\d+)", current_cli)
-                    if match:
-                        installed_semver = parse_semver(match.group(1))
-                        if installed_semver is not None and installed_semver > target_semver:
-                            detail = (
-                                f"Claude 当前版本 {match.group(1)} 新于签名审核版本 "
-                                f"{claude_manifest.version}，保留当前版本，不自动降级。"
-                            )
-                            notified = self._notifier(detail) if notify_result else False
-                            return UpdateOutcome("claude", "SUCCESS", detail, notified, match.group(1))
-
+        old_target = self._check_claude(components)
+        claude_manifest = components.claude
+        with scoped_install_network(self.paths.root, base_env=self.env) as (_net_env, net_root):
             self._backup_runner(release, "before-claude-update")
 
             candidate = self._claude_preparer(
@@ -386,57 +472,67 @@ class UpdaterService:
                 downloader=self._downloader,
             )
 
+            if probe_claude(candidate, self._claude_version_prober) != claude_manifest.version:
+                raise RuntimeError("CLAUDE_CANDIDATE_VERSION_MISMATCH")
             selftest_script = release / "bin" / "codex-tg-selftest"
-            if selftest_script.is_file():
-                self._progress("正在隔离验证候选 Claude Code CLI（当前 Gateway 继续运行）", send_notification=False)
-                iso_env = isolated_selftest_env(
-                    net_env, self.paths, net_root, extra={"CODEX_TG_CLAUDE_BIN": str(candidate)}
+            if not selftest_script.is_file():
+                raise RuntimeError("MISSING_CANDIDATE_SELFTEST")
+            self._progress(self._t("test", engine="Claude Code CLI"), send_notification=False)
+            iso_env = isolated_selftest_env(
+                self.env, self.paths, net_root, extra={"CODEX_TG_CLAUDE_BIN": str(candidate)}
+            )
+            try:
+                self._selftest_runner(
+                    venv_python_path(release / ".venv"),
+                    selftest_script,
+                    iso_env,
+                    engine="claude",
+                    credentials_path=self.paths.credentials_path,
                 )
-                try:
-                    self._selftest_runner(
-                        venv_python_path(release / ".venv"),
-                        selftest_script,
-                        iso_env,
-                        engine="claude",
-                        credentials_path=self.paths.credentials_path,
-                    )
-                except Exception as exc:
-                    raise RuntimeError(f"Claude 候选失败，旧版本未改变：{self._sanitize(str(exc))}") from None
+            except Exception as exc:
+                raise RuntimeError(self._t("claude_error", reason=self._sanitize(str(exc)))) from None
 
-        self._progress("Claude 候选验证通过，正在原子切换并检查 Gateway 健康状态", send_notification=False)
-        self._systemctl_checked("stop", "codex-tg.service")
+        was_active = self._pause_service()
         try:
+            if was_active:
+                self._progress(self._t("switch", engine="Claude"), send_notification=False)
             activate_claude_binary(candidate, claude_root)
-            self._systemctl_checked("restart", "codex-tg.service")
-            self._health_checker(current_version(self.paths))
+            self._resume_service(was_active, gateway_version)
         except Exception as exc:
             rollback_claude_switch(
                 self.paths,
                 claude_root=claude_root,
                 old_target=old_target,
+                was_active=was_active,
                 systemctl=self._systemctl,
                 health_checker=self._health_checker,
                 original_exc=exc,
+                locale=self.locale,
             )
 
-        detail = f"Claude Code CLI 更新完成：{claude_manifest.version}；Endpoint / Key / Session 保留"
+        detail = self._t("claude_ok", version=claude_manifest.version)
         notified = self._notifier(detail) if notify_result else False
         return UpdateOutcome("claude", "SUCCESS", detail, notified, claude_manifest.version)
 
     def update_all(self, force: bool = False) -> UpdateOutcome:
         """Sequentially upgrade Gateway → Codex → Claude with per-step rollback protection."""
-        self._progress("正在依次执行全量升级：Gateway → Codex → Claude", send_notification=True)
-        gw_res = self.update_gateway(force=force, notify_result=False)
-        codex_res = self.update_codex(force=force, notify_result=False)
-        claude_res = self.update_claude(force=force, notify_result=False)
-        summary = "\n\n".join(
-            [
-                "全量组件升级完成：",
-                f"1) Gateway：{gw_res.detail}",
-                f"2) Codex：{codex_res.detail}",
-                f"3) Claude：{claude_res.detail}",
-            ]
-        )
+        self._progress(self._t("all"), send_notification=True)
+        # All steps consume one verified manifest. Check Claude before the first Gateway swap.
+        # Gateway staging checks Codex, and the component step re-probes the now active venv.
+        components = self._signed_components()
+        if self._claude_enabled:
+            self._check_claude(components)
+        gw_res = self._update_gateway(force, False, components)
+        self._progress(self._t("codex"), send_notification=False)
+        codex_res = self._update_codex(components, False)
+        results = [("Gateway", gw_res), ("Codex", codex_res)]
+        if self._claude_enabled:
+            self._progress(self._t("claude"), send_notification=False)
+            results.append(("Claude", self._update_claude(components, False)))
+        summary = "\n\n".join([self._t("summary"), *(
+            self._t("entry", index=i, engine=name, detail=result.detail)
+            for i, (name, result) in enumerate(results, start=1)
+        )])
         notified = self._notifier(summary)
         return UpdateOutcome("all", "SUCCESS", summary, notified, gw_res.version)
 
@@ -452,7 +548,7 @@ class UpdaterService:
 
         updater_lock = acquire_updater_lock(self.paths.updater_lock_path)
         if updater_lock is None:
-            detail = "已有更新任务正在运行。"
+            detail = self._t("busy")
             notified = self._notifier(detail)
             return UpdateOutcome(normalized_mode, "SKIPPED", detail, notified)
 
@@ -460,11 +556,12 @@ class UpdaterService:
         try:
             with updater_lock:
                 write_update_status(
-                    self.paths.update_status_path, update_id, normalized_mode, "RUNNING", "更新任务正在执行"
+                    self.paths.update_status_path, update_id, normalized_mode, "RUNNING", self._t("running")
                 )
-                activity_lock = acquire_activity(self.paths.data_dir, exclusive=True)
+                activity_lock = (acquire_updater_lock(self.paths.data_dir / "activity.lock")
+                                 if self.paths.root == host.ROOT else acquire_activity(self.paths.data_dir, exclusive=True))
                 if activity_lock is None:
-                    detail = "当前 Agent 或文件交付仍在执行，更新未开始；请结束后重试。"
+                    detail = self._t("active")
                     notified = self._notifier(detail)
                     write_update_status(
                         self.paths.update_status_path, update_id, normalized_mode, "FAILED", detail, notified=notified
@@ -492,7 +589,7 @@ class UpdaterService:
                     return outcome
                 except Exception as exc:
                     safe_msg = self._sanitize(str(exc))
-                    detail = f"Codex TG 更新失败\n{safe_msg[:1200]}\n详细日志：{self.paths.logs_dir / 'updater.log'}"
+                    detail = self._t("failure", reason=safe_msg[:900], mode=normalized_mode)
                     notified = self._notifier(detail)
                     write_update_status(
                         self.paths.update_status_path, update_id, normalized_mode, "FAILED", detail, notified=notified

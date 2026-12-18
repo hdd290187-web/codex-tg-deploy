@@ -31,8 +31,18 @@ def test_installer_forces_official_codex_noninteractive_mode() -> None:
     assert "from codex_cli_bin import bundled_codex_path" in components
     assert "codex_tg.updater.install_helper install-codex" in installer
     assert "codex_tg.updater.install_helper install-claude" in installer
-    assert "codex_tg.updater.config_init" in installer
-    assert "codex_tg.components --exec-codex" in installer
+    # Follow the signed entry point. Matching a shell comment would allow the
+    # initialization and CLI setup to disappear without failing this test.
+    shell = "\n".join(line for line in installer.splitlines() if not line.lstrip().startswith("#"))
+    assert '"$STAGING_RELEASE/.venv/bin/python" -I -B "$STAGING_RELEASE/bin/codex-tg-manage"' in shell
+    assert 'activate deploy --claim "$TMP_DIR/claim.json"' in shell
+    manager = (ROOT / "gateway/bin/codex-tg-manage").read_text("utf-8")
+    assert "from codex_tg.updater.deployment import main" in manager
+    deployment = ast.parse((ROOT / "gateway/codex_tg/updater/deployment.py").read_text("utf-8"))
+    calls = {node.func.id for node in ast.walk(deployment) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    assert {"initialize_configurations", "install_cli_wrapper"} <= calls
+    runtime = (ROOT / "gateway/codex_tg/updater/runtime.py").read_text("utf-8")
+    assert 'exec "{current}/.venv/bin/python" -I -B "{current}/codex_tg/components.py" --exec-codex "$@"' in runtime
     assert "https://chatgpt.com/codex/install.sh" not in installer
     assert "sanitize_codex_install_log" in installer
     # Single authoritative config template source: install.sh must never duplicate default config.toml.
@@ -148,8 +158,10 @@ def test_deployment_ui_preserves_verified_bot_token_until_deployment() -> None:
 def test_installer_preserves_codex_pre_instructions_file() -> None:
     installer = (ROOT / "installer/install.sh").read_text("utf-8")
     config_init = (ROOT / "gateway/codex_tg/updater/config_init.py").read_text("utf-8")
-    assert "codex-pre-instructions.txt" in installer
-    assert "codex_tg.updater.config_init" in installer
+    manager = (ROOT / "gateway/codex_tg/updater/deployment.py").read_text("utf-8")
+    assert "codex-pre-instructions.txt" in manager
+    assert "from .config_init import initialize_configurations" in manager
+    assert "initialize_configurations(claim, paths=work, target_env=args.env_file)" in manager
     assert "CODEX_TG_CODEX_PROMPT_ENABLED" in config_init
     assert "codex_pre_instructions" in config_init
     # Staged env file must live under private 0700 TMP_DIR, never written to /etc/codex-tg.env.new.
@@ -166,8 +178,7 @@ def test_gateway_avoids_python311_only_imports() -> None:
     violations: list[str] = []
     py_targets = [
         *sorted((ROOT / "gateway").rglob("*.py")),
-        ROOT / "gateway/bin/codex-tg-updater",
-        ROOT / "gateway/bin/codex-tg-selftest",
+        *sorted((ROOT / "gateway/bin").glob("codex-tg-*")),
     ]
     for path in py_targets:
         tree = ast.parse(path.read_text("utf-8"), filename=str(path))

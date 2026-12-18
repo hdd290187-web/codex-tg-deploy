@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -20,9 +21,10 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..activity import ActivityLock, acquire_activity
-from ..credentials import Credentials
 from ..telegram import resolve_telegram_api_base
+from . import host
 from .crypto import allow_insecure_test_urls, validate_download_url
+from .messages import text as tr
 
 _fcntl: Any
 try:
@@ -67,10 +69,9 @@ if sys.platform == "win32":
     ]
     _kernel32.UnlockFileEx.restype = wintypes.BOOL
 
-_PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy"})
 _SENSITIVE_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
-_BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
+_BOT_TOKEN_RE = re.compile(r"(?<![0-9])[0-9]{6,15}:[A-Za-z0-9_-]{20,}")
 _API_KEY_RE = re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9._-]{12,}\b")
 _URL_CREDS_RE = re.compile(r"(https?://)[^\s/@]+:[^\s/@]+@")
 
@@ -89,11 +90,44 @@ def _fsync_dir(directory: Path) -> None:
             os.close(dir_fd)
 
 
+@contextlib.contextmanager
+def shared_state_lock(path: Path) -> Iterator[None]:
+    """Take the existing service lock without creating an inaccessible root-owned inode."""
+    if _fcntl is None:
+        yield
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        yield
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RuntimeError("UNSAFE_STATE_LOCK")
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("GATEWAY_BUSY") from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def acquire_updater_lock(lock_path: Path) -> ActivityLock | None:
     """Acquire a non-blocking cross-process exclusive lock compatible with ``is_updater_locked``."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if _fcntl is not None:
-        handle = lock_path.open("a", encoding="utf-8")
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            raise RuntimeError("UNSAFE_STATE_LOCK")
+        if sys.platform == "linux" and lock_path.parent == host.ROOT / "data" and info.st_uid == 0:
+            identity = host.service_identity()
+            os.fchown(fd, identity["user"], identity["group"])
+        handle = os.fdopen(fd, "a", encoding="utf-8")
         try:
             _fcntl.flock(handle, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
         except BlockingIOError:
@@ -152,9 +186,8 @@ def scoped_install_network(
         pip_config.chmod(0o600)
 
         source = base_env if base_env is not None else os.environ
-        environment: dict[str, str] = {
-            k: v for k, v in source.items() if k.lower() not in _PROXY_ENV_KEYS
-        }
+        environment = host.clean_build_env(source)
+        environment["HOME"] = str(root)
         environment["PIP_CONFIG_FILE"] = str(pip_config)
         environment["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
         for key in ("PIP_EXTRA_INDEX_URL", "PIP_TRUSTED_HOST", "PIP_FIND_LINKS", "PIP_NO_INDEX"):
@@ -185,6 +218,21 @@ def scoped_install_network(
         yield environment, root
 
 
+@contextlib.contextmanager
+def _validated_stream(client: httpx.Client, url: str, allow_insecure: bool | None) -> Iterator[httpx.Response]:
+    for _hop in range(6):
+        with client.stream("GET", url, follow_redirects=False) as response:
+            if not response.is_redirect:
+                yield response
+                return
+            location = response.headers.get("location")
+            if not location:
+                raise RuntimeError("redirect missing location")
+            next_url = str(response.url.join(location))
+            url = validate_download_url(next_url, allow_insecure=allow_insecure)
+    raise RuntimeError("too many redirects")
+
+
 def download_file(
     url: str,
     target: Path,
@@ -201,13 +249,13 @@ def download_file(
     owns_client = client is None
     active_client = client or httpx.Client(
         trust_env=False,
-        follow_redirects=True,
+        follow_redirects=False,
         timeout=httpx.Timeout(timeout, connect=15.0),
-        headers={"User-Agent": "codex-tg-updater/3.0"},
+        headers={"User-Agent": "codex-tg-updater"},
     )
     total = 0
     try:
-        with active_client.stream("GET", validated_url) as response:
+        with _validated_stream(active_client, validated_url, allow_insecure) as response:
             response.raise_for_status()
             # Ensure redirect targets also satisfy HTTPS policy.
             validate_download_url(str(response.url), allow_insecure=allow_insecure)
@@ -242,7 +290,7 @@ def download_file(
             active_client.close()
 
 
-def atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600) -> None:
+def atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600, *, service_owned: bool = False) -> None:
     """Atomically write ``data`` to ``target`` with ``fsync`` and explicit permissions."""
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
@@ -256,8 +304,14 @@ def atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600) -> None:
         with handle:
             handle.write(data)
             handle.flush()
+            if sys.platform == "linux":
+                os.fchmod(handle.fileno(), mode)
+                if service_owned:
+                    identity = host.service_identity()
+                    os.fchown(handle.fileno(), identity["user"], identity["group"])
             os.fsync(handle.fileno())
-        tmp_path.chmod(mode)
+        if sys.platform != "linux":
+            tmp_path.chmod(mode)
         os.replace(tmp_path, target)
         _fsync_dir(target.parent)
     finally:
@@ -385,7 +439,7 @@ def write_update_status(
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
-    atomic_write_bytes(status_path, payload, mode=0o600)
+    atomic_write_bytes(status_path, payload, mode=0o600, service_owned=status_path.parent == host.ROOT / "data")
 
 
 def sanitize_detail(
@@ -401,11 +455,21 @@ def sanitize_detail(
     for name, value in source_env.items():
         if value and len(value) >= 6 and any(marker in name.upper() for marker in _SENSITIVE_ENV_MARKERS):
             result = result.replace(value, "[REDACTED]")
-    if credentials_path is not None and credentials_path.is_file():
+    if credentials_path is not None:
+        # Read the same non-link inode we checked. Never block on a FIFO in the writable data directory.
         with contextlib.suppress(OSError, ValueError):
-            for secret in Credentials(credentials_path).secrets():
-                if secret and len(secret) >= 6:
-                    result = result.replace(secret, "[REDACTED]")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(credentials_path, flags), "rb") as handle:
+                info = os.fstat(handle.fileno())
+                limit = 8 * 1024 * 1024
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= limit:
+                    vault = json.loads(handle.read(limit + 1))
+                    versions = vault.get("versions") if isinstance(vault, dict) else None
+                    if isinstance(versions, dict):
+                        for entry in versions.values():
+                            key = entry.get("api_key") if isinstance(entry, dict) else None
+                            if isinstance(key, str) and len(key) >= 6:
+                                result = result.replace(key, "[REDACTED]")
     for secret in extra_secrets:
         if secret and len(secret) >= 6:
             result = result.replace(secret, "[REDACTED]")
@@ -477,11 +541,11 @@ def run_checked(
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"{label} 操作超时（{timeout:g} 秒）") from None
+        raise RuntimeError(tr("update.timeout", (env or {}).get("CODEX_TG_LANGUAGE", "zh-CN"), command=label, seconds=f"{timeout:g}")) from None
     combined = "\n".join(part for part in (result.stdout, result.stderr) if part)
     safe_output = sanitize_detail(combined, credentials_path=credentials_path, env=env)
     if result.returncode != 0:
-        raise RuntimeError(f"{label} 退出 {result.returncode}: {safe_output[-1600:]}")
+        raise RuntimeError(tr("update.exit", (env or {}).get("CODEX_TG_LANGUAGE", "zh-CN"), command=label, code=result.returncode, reason=safe_output[-1600:]))
     return (result.stdout or "").strip()
 
 

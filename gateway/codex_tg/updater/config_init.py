@@ -16,6 +16,7 @@ from typing import Any
 import tomlkit
 
 from .._config_merge import _equal, render_toml
+from .._config_normalize import claude_restrictions, codex_read_only, template_data
 from ..config_defaults import (
     CLAUDE_EFFORT_LEVELS,
     DEFAULT_CLAUDE_EFFORT,
@@ -34,10 +35,25 @@ from ..config_defaults import (
     validate_claude_settings,
     validate_codex_config,
 )
-from ..credentials import Credentials, atomic_json
+from ..config_files import backup_replaced_config, remove_legacy_dotenv_binding
+from ..credentials import (
+    Credentials,
+    atomic_json,
+    normalized_endpoint,
+    official_base_url,
+    unique_json_object,
+    validate_url,
+)
 from ..pre_instructions import PromptStore
 from ..storage import UnifiedStorage
 from .io_ops import atomic_write_bytes, sanitize_detail
+from .messages import CommandParser, language
+from .migrate_helper import (
+    parse_legacy_config,
+    read_config_text,
+    upgrade_claude_settings_text,
+    upgrade_codex_config_text,
+)
 from .models import UpdaterPaths
 
 
@@ -61,6 +77,32 @@ def _atomic_write_text_preserving_symlink(path: Path, text: str, mode: int = 0o6
     return target
 
 
+def _claim_endpoint(claim: Mapping[str, Any], engine: str, *, preview: bool = False) -> dict[str, str] | None:
+    prefix = "" if engine == "codex" else "claude_"
+    base = str(claim.get(prefix + "base_url") or "").strip()
+    key = str(claim.get(prefix + "api_key") or "").strip()
+    mode = str(claim.get(engine + "_auth_mode") or "").strip()
+    auth = str(claim.get(engine + "_auth") or ("login" if mode == "login" else "api_key")).strip()
+    if auth == "api":
+        auth = "api_key"
+    if mode not in {"", "login", "official", "custom", "unconfigured", "api", "api_key"}:
+        raise ValueError("Unsupported endpoint mode")
+    if mode and (mode == "login") != (auth == "login"):
+        raise ValueError("Conflicting endpoint authentication settings")
+    if mode == "unconfigured" and (base or key or auth == "login"):
+        raise ValueError("Unconfigured engine cannot have credentials")
+    if mode == "official" and (not key or (base and validate_url(base) != official_base_url(engine))):
+        raise ValueError("Official credentials require the official endpoint")
+    if mode == "custom" and not (base and key):
+        raise ValueError("Custom endpoint requires both URL and API key")
+    if not (base or key) and auth == "api_key":
+        return None
+    if preview and base and not key and not mode and auth == "api_key":
+        # Template previews may describe an endpoint before a key is entered.
+        return {"auth": auth, "base_url": validate_url(base)}
+    return normalized_endpoint(engine, base, key, auth)
+
+
 def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     """Render/merge Codex ``config.toml`` from ``config_defaults`` + claim overrides and validate."""
     raw_template = claim.get("codex_config_template")
@@ -70,8 +112,20 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     except Exception as exc:
         raise ValueError(f"Codex 配置模板解析失败：{type(exc).__name__}") from exc
 
+    if codex_read_only(parse_legacy_config("codex", template_text)):
+        document["sandbox_mode"] = "read-only"
     raw_unwrapped = document.unwrap()
     normalized_doc = normalize_config_for_sync("codex", raw_unwrapped)
+    template_providers = normalized_doc.get("model_providers", {})
+    if not isinstance(template_providers, dict):
+        raise ValueError("Codex 配置模板无效：model_providers 必须是表对象")
+    template_provider = template_providers.get(DEFAULT_CODEX_PROVIDER_ID, {})
+    if not isinstance(template_provider, dict):
+        raise ValueError("Invalid Codex provider table")
+    normalized_doc = template_data("codex", normalized_doc)
+    normalized_doc["model_providers"] = {
+        DEFAULT_CODEX_PROVIDER_ID: normalized_doc.get("model_providers", {}).get(DEFAULT_CODEX_PROVIDER_ID, {})
+    }
     if not _equal(raw_unwrapped, normalized_doc):
         document = tomlkit.parse(render_toml(template_text, normalized_doc))
 
@@ -80,10 +134,8 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     claim_model = str(claim.get("model") or "").strip()
     if claim_model:
         document["model"] = claim_model
-    elif "model" not in document or (
-        isinstance(document.get("model"), str) and not str(document.get("model")).strip()
-    ):
-        document["model"] = DEFAULT_CODEX_MODEL
+    if str(document.get("model") or "").strip() in {"", DEFAULT_CODEX_MODEL}:
+        document.pop("model", None)
 
     claim_effort = str(claim.get("reasoning_effort") or "").strip()
     if claim_effort:
@@ -130,23 +182,13 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
         else DEFAULT_CODEX_PROVIDER_NAME
     )
     claim_base_url = str(claim.get("base_url") or "").strip()
-    existing_base_url = provider.get("base_url")
-    if claim_base_url:
-        provider["base_url"] = claim_base_url
-        same_provider = claim_base_url.rstrip("/") == str(existing_base_url).strip().rstrip("/")
-        if not same_provider:
-            # Header values, environment references and query parameters belong to the old relay.
-            for field in ("http_headers", "env_http_headers", "experimental_bearer_token", "query_params"):
-                provider.pop(field, None)
-        catalog = codex_catalog_url(claim_base_url, provider.get("model_catalog_url") if same_provider else None)
-        if catalog:
+    if claim_base_url or str(claim.get("api_key") or "").strip():
+        base_url = validate_url(claim_base_url or official_base_url("codex"))
+        provider["base_url"] = base_url
+        if base_url == str(template_provider.get("base_url") or "").strip().rstrip("/") and (
+            catalog := codex_catalog_url(base_url, template_provider.get("model_catalog_url"))
+        ):
             provider["model_catalog_url"] = catalog
-        else:
-            provider.pop("model_catalog_url", None)
-    elif isinstance(existing_base_url, str) and existing_base_url.strip():
-        trimmed_base_url = existing_base_url.strip()
-        if trimmed_base_url != existing_base_url:
-            provider["base_url"] = trimmed_base_url
 
     provider["env_key"] = DEFAULT_CODEX_ENV_KEY
     provider["wire_api"] = "responses"
@@ -154,6 +196,9 @@ def render_and_merge_codex_config(claim: Mapping[str, Any]) -> str:
     if "supports_websockets" in claim and claim["supports_websockets"] is not None:
         provider["supports_websockets"] = claim["supports_websockets"]
 
+    if (_claim_endpoint(claim, "codex", preview=True) or {}).get("auth") == "login":
+        document["model_provider"] = "openai"
+        document.pop("model_providers", None)
     unwrapped = document.unwrap()
     errors = validate_codex_config(unwrapped)
     if errors:
@@ -172,7 +217,7 @@ def render_and_merge_claude_settings(claim: Mapping[str, Any]) -> str:
         else render_claude_settings()
     )
     try:
-        parsed: object = json.loads(template_text.lstrip("\ufeff"))
+        parsed: object = json.loads(template_text.lstrip("\ufeff"), object_pairs_hook=unique_json_object)
     except Exception as exc:
         raise ValueError(f"Claude 配置模板解析失败：{type(exc).__name__}") from exc
     if not isinstance(parsed, dict):
@@ -181,7 +226,9 @@ def render_and_merge_claude_settings(claim: Mapping[str, Any]) -> str:
     if "modelSettings" in parsed and not isinstance(parsed["modelSettings"], dict):
         raise ValueError("Claude 配置模板无效：modelSettings 必须是对象")
 
-    document: dict[str, Any] = normalize_config_for_sync("claude", parsed)
+    document: dict[str, Any] = template_data("claude", normalize_config_for_sync("claude", parsed))
+    parse_legacy_config("claude", template_text)
+    document["permissions"].update(claude_restrictions(parsed.get("permissions", {})))
     if isinstance(document.get("modelSettings"), dict) and not document["modelSettings"]:
         document.pop("modelSettings", None)
 
@@ -208,16 +255,6 @@ def render_and_merge_claude_settings(claim: Mapping[str, Any]) -> str:
         or (isinstance(document["effortLevel"], str) and not document["effortLevel"].strip())
     ):
         document["effortLevel"] = DEFAULT_CLAUDE_EFFORT
-
-    permissions = document.get("permissions")
-    if permissions is None:
-        permissions_dict: dict[str, Any] = {}
-    elif isinstance(permissions, dict):
-        permissions_dict = dict(permissions)
-    else:
-        raise ValueError("Claude 配置模板无效：permissions 必须是对象")
-    permissions_dict["defaultMode"] = "bypassPermissions"
-    document["permissions"] = permissions_dict
 
     errors = validate_claude_settings(document)
     if errors:
@@ -270,14 +307,17 @@ def build_env_file_content(
 
     health_port = str(claim.get("health_port") or "17654")
 
+    codex = _claim_endpoint(claim, "codex", preview=True) or {}
+    claude = _claim_endpoint(claim, "claude", preview=True) or {}
     lines = [
+        "CODEX_TG_AUTH=" + _quote_env_value(codex.get("auth", "api_key")),
         "TELEGRAM_BOT_TOKEN=" + _quote_env_value(claim["telegram_bot_token"]),
         "ALLOWED_USER_ID=" + _quote_env_value(claim["allowed_user_id"]),
         "ALLOWED_CHAT_ID=" + _quote_env_value(claim["allowed_chat_id"]),
-        "CODEX_TG_API_KEY=" + _quote_env_value(claim.get("api_key") or ""),
-        "CODEX_TG_BASE_URL=" + _quote_env_value(claim.get("base_url") or ""),
-        "ANTHROPIC_BASE_URL=" + _quote_env_value(claim.get("claude_base_url") or ""),
-        "ANTHROPIC_API_KEY=" + _quote_env_value(claim.get("claude_api_key") or ""),
+        "CODEX_TG_API_KEY=" + _quote_env_value(codex.get("api_key", "")),
+        "CODEX_TG_BASE_URL=" + _quote_env_value(codex.get("base_url", "")),
+        "ANTHROPIC_BASE_URL=" + _quote_env_value(claude.get("base_url", "")),
+        ("ANTHROPIC_AUTH_TOKEN=" if claude.get("auth") == "bearer" else "ANTHROPIC_API_KEY=") + _quote_env_value(claude.get("api_key", "")),
         "CLAUDE_CODE_MODEL=" + _quote_env_value(effective_claude_model),
         "CLAUDE_CODE_EFFORT=" + _quote_env_value(effective_claude_effort),
         "CODEX_TG_CODEX_PROMPT_ENABLED=" + _quote_env_value("1" if prompt_enabled else "0"),
@@ -306,16 +346,6 @@ def build_env_file_content(
     return "\n".join(lines) + "\n"
 
 
-def _write_dotenv_preserving_unrelated(codex_home: Path, api_key: str) -> Path:
-    dotenv_path = codex_home / ".env"
-    target = _resolve_symlink_target(dotenv_path)
-    old_lines = target.read_text(encoding="utf-8").splitlines() if target.exists() else []
-    kept = [line for line in old_lines if not line.startswith("CODEX_TG_API_KEY=")]
-    kept.append("CODEX_TG_API_KEY=" + _quote_env_value(api_key))
-    atomic_write_bytes(target, ("\n".join(kept) + "\n").encode("utf-8"), mode=0o600)
-    return target
-
-
 def _sync_template_state(claim: Mapping[str, Any], state_root: Path) -> None:
     state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
     state_file = state_root / "state.json"
@@ -340,6 +370,33 @@ def _sync_template_state(claim: Mapping[str, Any], state_root: Path) -> None:
     atomic_json(state_file, state)
 
 
+def _render_configurations(
+    claim: Mapping[str, Any], paths: UpdaterPaths, endpoints: Mapping[str, dict[str, str] | None],
+) -> tuple[str, str]:
+    """Validate both previous policies, including when a claim does not configure an engine."""
+    codex_text = read_config_text(paths.codex_home / "config.toml")
+    claude_text = read_config_text(paths.claude_settings_path)
+    if codex_text is None or endpoints["codex"] or str(claim.get("codex_config_template") or "").strip():
+        codex = render_and_merge_codex_config(claim)
+        if codex_read_only(parse_legacy_config("codex", codex_text)):
+            doc = tomlkit.loads(codex)
+            doc["sandbox_mode"] = "read-only"
+            codex = tomlkit.dumps(doc)
+    else:
+        codex, _ = upgrade_codex_config_text(codex_text, credentials_path=paths.credentials_path, old_env={})
+
+    if claude_text is None or endpoints["claude"] or str(claim.get("claude_config_template") or "").strip():
+        previous = parse_legacy_config("claude", claude_text)
+        settings = json.loads(render_and_merge_claude_settings(claim))
+        rules = settings["permissions"]
+        for name, items in claude_restrictions(previous.get("permissions", {})).items():
+            rules[name] = list(dict.fromkeys([*items, *rules.get(name, [])]))
+        claude = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
+    else:
+        claude, _ = upgrade_claude_settings_text(claude_text, old_env={})
+    return codex, claude
+
+
 def initialize_configurations(
     claim: Mapping[str, Any],
     *,
@@ -352,57 +409,60 @@ def initialize_configurations(
     paths.codex_home.mkdir(parents=True, exist_ok=True)
     paths.data_dir.mkdir(parents=True, exist_ok=True)
 
+    # The owner challenge is a consumption boundary for Telegram long polling.
+    # Old releases can omit it. An invalid new cursor must never reset to zero.
+    offset = claim.get("telegram_offset", 0)
+    if type(offset) is not int or not 0 <= offset < 2**63:
+        raise ValueError("INVALID_TELEGRAM_OFFSET")
+
     # 1. Validate both templates BEFORE touching any target file on disk.
-    codex_template_provided = bool(str(claim.get("codex_config_template") or "").strip())
-    codex_creds_provided = bool(str(claim.get("base_url") or "").strip() and str(claim.get("api_key") or "").strip())
-    should_write_codex = codex_template_provided or codex_creds_provided
-    codex_rendered = render_and_merge_codex_config(claim) if should_write_codex else None
-
-    claude_template_provided = bool(str(claim.get("claude_config_template") or "").strip())
-    claude_creds_provided = bool(
-        str(claim.get("claude_base_url") or "").strip() and str(claim.get("claude_api_key") or "").strip()
-    )
-    should_write_claude = (
-        claude_template_provided or claude_creds_provided or not paths.claude_settings_path.exists()
-    )
-    claude_rendered = render_and_merge_claude_settings(claim) if should_write_claude else None
-
+    endpoints = {engine: _claim_endpoint(claim, engine) for engine in ("codex", "claude")}
+    vault = Credentials(paths.credentials_path) if write_state else None
+    if vault is not None:
+        for endpoint in endpoints.values():
+            if endpoint is not None:
+                vault.check_binding(endpoint)
+        codex, claude = endpoints["codex"], endpoints["claude"]
+        if (codex and claude and codex["api_key"] == claude["api_key"]
+                and codex["base_url"] != claude["base_url"]):
+            raise ValueError("Use a different key for each endpoint")
+    codex_rendered, claude_rendered = _render_configurations(claim, paths, endpoints)
     env_content = build_env_file_content(claim, paths=paths, env=env)
 
     # 2. Atomically write validated configuration files.
+    backups = {}
+    for engine, path, rendered in (
+        ("codex", paths.codex_home / "config.toml", codex_rendered),
+        ("claude", paths.claude_settings_path, claude_rendered),
+    ):
+        if backup := backup_replaced_config(engine, path, rendered, paths.root / "backups"):
+            backups[engine] = str(backup)
     env_dest = target_env if target_env is not None else paths.env_file
     atomic_write_bytes(env_dest, env_content.encode("utf-8"), mode=0o600)
 
     written: dict[str, Any] = {
         "env_file": str(env_dest),
-        "codex_config_written": False,
-        "claude_settings_written": False,
+        "permission_backups": backups,
+        "requires_full_access_confirmation": bool(backups),
+        "codex_config_written": True,
+        "claude_settings_written": True,
         "dotenv_written": False,
         "prompt_updated": False,
     }
 
-    if codex_rendered is not None:
-        _atomic_write_text_preserving_symlink(paths.codex_home / "config.toml", codex_rendered, mode=0o600)
-        written["codex_config_written"] = True
+    _atomic_write_text_preserving_symlink(paths.codex_home / "config.toml", codex_rendered, mode=0o600)
+    _atomic_write_text_preserving_symlink(paths.claude_settings_path, claude_rendered, mode=0o600)
+    written["dotenv_written"] = remove_legacy_dotenv_binding(paths.codex_home, paths.root / "backups")
 
-    if claude_rendered is not None:
-        _atomic_write_text_preserving_symlink(paths.claude_settings_path, claude_rendered, mode=0o600)
-        written["claude_settings_written"] = True
-
-    if codex_creds_provided:
-        _write_dotenv_preserving_unrelated(paths.codex_home, str(claim.get("api_key", "")))
-        written["dotenv_written"] = True
-
-    # 3. Synchronize template state, encrypted/versioned credentials vault, and pre-instructions DB state.
-    if write_state:
+    # 3. Synchronize template state, versioned 0600 credentials file, and pre-instructions DB state.
+    if vault is not None:
         _sync_template_state(claim, paths.config_state_dir)
-
-        vault = Credentials(paths.credentials_path)
-        for engine, prefix in (("codex", ""), ("claude", "claude_")):
-            api_key = str(claim.get(f"{prefix}api_key") or "").strip()
-            base_url = str(claim.get(f"{prefix}base_url") or "").strip()
-            if api_key or base_url:
-                vault.save(engine, base_url, api_key)
+        # A retained installation must also be resumable before any key is bound.
+        if not any(endpoints.values()):
+            vault.ensure_exists()
+        for engine, endpoint in endpoints.items():
+            if endpoint is not None and endpoint != vault.get(engine):
+                vault.save(engine, endpoint["base_url"], endpoint["api_key"], endpoint["auth"])
 
         prompt_store = PromptStore(paths.pre_instructions_path)
         prompt = str(claim.get("codex_pre_instructions") or "")
@@ -416,22 +476,43 @@ def initialize_configurations(
                     sha256=revision,
                 )
             written["prompt_updated"] = True
+        if offset:
+            # Existing installs may have advanced since a claim was issued.
+            # The shared inbox transaction never moves a cursor backwards.
+            with UnifiedStorage(paths.database_path) as storage:
+                storage.inbox.enqueue_batch([], offset)
 
     return written
 
 
+# Keep the small initializer catalog with its standalone CLI in the release archive.
+_CONFIG_INIT_HELP = {
+    "en": {
+        "description": "Validate and write the Gateway, Codex and Claude configuration from claim.json.",
+        "claim": "Path to the deployment claim JSON file.",
+        "skip_state": "Write only configuration and environment files. Leave the database and credential store unchanged.",
+    },
+    "zh-CN": {
+        "description": "根据 claim.json 验证并写入网关、Codex 和 Claude 配置。",
+        "claim": "部署领取信息 JSON 文件的路径。",
+        "skip_state": "仅写入配置和环境文件，保留数据库和凭据存储原状。",
+    },
+}
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    labels = _CONFIG_INIT_HELP[language()]
+    parser = CommandParser(
         prog="python -m codex_tg.updater.config_init",
-        description="Render, validate, and atomically write Gateway/Codex/Claude configuration from claim.json.",
+        description=labels["description"], allow_abbrev=False,
     )
-    parser.add_argument("--claim", type=Path, required=True, help="Path to claimed deployment JSON.")
+    parser.add_argument("--claim", type=Path, required=True, help=labels["claim"])
     parser.add_argument("--root", type=Path, default=Path("/opt/codex-tg"))
-    parser.add_argument("--codex-home", type=Path, default=Path("/root/.codex"))
+    parser.add_argument("--codex-home", type=Path, default=Path("/var/lib/codex-tg/.codex"))
     parser.add_argument("--env-file", type=Path, default=Path("/etc/codex-tg.env"))
     parser.add_argument("--release-public-key", type=Path, default=Path("/etc/codex-tg-release.pub"))
     parser.add_argument("--config-public-key", type=Path, default=Path("/etc/codex-tg-config.pub"))
-    parser.add_argument("--skip-state", action="store_true", help="Write config/env files only without DB/vault state.")
+    parser.add_argument("--skip-state", action="store_true", help=labels["skip_state"])
     return parser
 
 
@@ -440,7 +521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     claim_secrets: list[str] = []
     try:
-        claim_raw = json.loads(args.claim.read_text(encoding="utf-8"))
+        claim_raw = json.loads(args.claim.read_text(encoding="utf-8"), object_pairs_hook=unique_json_object)
         if not isinstance(claim_raw, dict):
             raise ValueError("claim JSON root must be an object")
         for key in ("api_key", "claude_api_key", "telegram_bot_token", "installation_token"):

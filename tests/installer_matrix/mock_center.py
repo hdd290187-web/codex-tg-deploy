@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 import secrets
 import signal
 import threading
@@ -78,6 +79,12 @@ class MatrixState:
         self.telegram_counts: dict[str, int] = {}
         self.telegram_messages: list[dict[str, Any]] = []
         self._message_seq = 100
+        self.webhook_active = False
+        self.takeovers: list[bool] = []
+        self.updates: list[dict[str, Any]] = []
+        self.confirmation: tuple[int, str] | None = None
+        self.callback_alerts: dict[str, bool] = {}
+        self.latest_signatures = 0
 
     def _persist_locked(self) -> None:
         snapshot = {
@@ -126,7 +133,8 @@ class MatrixState:
             record = self.deployments[dep_id]
             if record["status"] != "WAITING":
                 return HTTPStatus.GONE, "deployment token expired or used\n"
-        template = self.installer_path.read_text(encoding="utf-8")
+        installer = (self.fixtures_dir / "install-3.2.0.sh") if record["version"] == "3.2.0" else self.installer_path
+        template = installer.read_text(encoding="utf-8")
         rendered = (
             template.replace("__PUBLIC_BASE_URL__", self.public_base_url)
             .replace("__CLAIM_TOKEN__", token)
@@ -168,6 +176,10 @@ class MatrixState:
                 "components_manifest_url": f"{self.public_base_url}/releases/components.json",
                 "gateway_version": version,
             }
+            if version == "3.2.0":
+                codex, claude = json.loads((self.fixtures_dir / "templates-3.2.0.json").read_bytes())
+                payload.update(codex_config_template=codex, claude_config_template=claude,
+                               model="gpt-6.3-astra", reasoning_effort="xhigh", plan_reasoning_effort="xhigh")
             self._persist_locked()
             return HTTPStatus.OK, payload
 
@@ -205,6 +217,8 @@ class MatrixState:
 
     def set_control(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         with self.lock:
+            if "webhook_active" in body:
+                self.webhook_active = body["webhook_active"] is True
             if "active_version" in body and body["active_version"]:
                 self.active_version = str(body["active_version"]).strip()
             if "tamper_mode" in body and body["tamper_mode"] is not None:
@@ -231,6 +245,8 @@ class MatrixState:
             active_ver = self.active_version
             tamper = self.tamper_mode
             source = self.component_source
+            if name == "latest.json.sig":
+                self.latest_signatures += 1
 
         if name == "latest.json":
             target = self.releases_dir / f"codex-tg-{active_ver}.json"
@@ -272,14 +288,72 @@ class MatrixState:
             return None
         return candidate if candidate.is_file() else None
 
+    def queue_binding(self, challenge: str) -> tuple[int, dict[str, Any]]:
+        """Only emit a fixed, local owner sequence. No caller-supplied instructions."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{24}", challenge):
+            return HTTPStatus.BAD_REQUEST, {"ok": False}
+        with self.lock:
+            if self.updates:
+                return HTTPStatus.CONFLICT, {"ok": False}
+            for index, text in enumerate(("/batch", "/start " + challenge, "/status"), start=501):
+                self.updates.append({
+                    "update_id": index,
+                    "message": {"message_id": index, "date": int(time.time()), "text": text,
+                                "from": {"id": 10001, "is_bot": False, "language_code": "en"},
+                                "chat": {"id": 10001, "type": "private"}},
+                })
+            return HTTPStatus.OK, {"ok": True}
+
+    def queue_update(self, action: str) -> tuple[int, dict[str, Any]]:
+        """The isolated guest may only enqueue a fixed owner command and its original button."""
+        with self.lock:
+            serial = len(self.updates) + 1
+            owner = {"id": 10001, "first_name": "Matrix", "is_bot": False, "language_code": "en"}
+            chat = {"id": owner["id"], "type": "private"}
+            update: dict[str, Any] = {"update_id": 100000 + serial}
+            if action == "request" and serial == 1:
+                update["message"] = {"message_id": 90, "date": int(time.time()), "from": owner, "chat": chat,
+                                     "text": "/update normal", "entities": [{"offset": 0, "length": 7, "type": "bot_command"}]}
+            elif (action, serial) in (("confirm", 2), ("replay", 3)) and self.confirmation:
+                message_id, data = self.confirmation
+                update["callback_query"] = {
+                    "id": "matrix-" + action, "from": owner, "chat_instance": "matrix", "data": data,
+                    "message": {"message_id": message_id, "chat": chat, "date": int(time.time()),
+                                "from": {"id": 999001, "is_bot": True, "first_name": "CodexTGMatrix"}},
+                }
+            else:
+                return HTTPStatus.CONFLICT, {"ok": False}
+            self.updates.append(update)
+            return HTTPStatus.OK, {"ok": True}
+
     def handle_telegram(self, token: str, method: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         if token != self.telegram_token:
             return HTTPStatus.UNAUTHORIZED, {"ok": False, "description": "Unauthorized"}
         with self.lock:
             self.telegram_counts[method] = self.telegram_counts.get(method, 0) + 1
+            if method == "getWebhookInfo":
+                url = "https://webhook.example.invalid/private" if self.webhook_active else ""
+                return HTTPStatus.OK, {"ok": True, "result": {"url": url, "pending_update_count": len(self.updates)}}
+            if method == "deleteWebhook":
+                self.takeovers.append(payload.get("drop_pending_updates") is False)
+                self.webhook_active = False
+            if method == "getUpdates":
+                offset = int(payload.get("offset") or 0)
+                updates = [item for item in self.updates if item["update_id"] >= offset]
+                if updates:
+                    return HTTPStatus.OK, {"ok": True, "result": updates}
+            if method == "answerCallbackQuery":
+                self.callback_alerts[str(payload.get("callback_query_id"))] = payload.get("show_alert") is True
             if method == "sendMessage":
                 self._message_seq += 1
                 msg_id = self._message_seq
+                markup = payload.get("reply_markup") or {}
+                if str(payload.get("chat_id")) == "10001" and isinstance(markup, dict):
+                    for row in markup.get("inline_keyboard", []):
+                        for button in row:
+                            data = button.get("callback_data", "")
+                            if data.startswith("upd:confirm:") and self.confirmation is None:
+                                self.confirmation = (msg_id, data)
                 self.telegram_messages.append(
                     {
                         "message_id": msg_id,
@@ -316,6 +390,11 @@ class MatrixState:
         with self.lock:
             return {
                 "counts": dict(self.telegram_counts),
+                "confirmation_ready": self.confirmation is not None,
+                "callback_alerts": dict(self.callback_alerts),
+                "latest_signatures": self.latest_signatures,
+                "webhook_active": self.webhook_active,
+                "kept_pending_updates": list(self.takeovers),
                 "send_messages": list(self.telegram_messages),
             }
 
@@ -443,6 +522,14 @@ def _make_handler(state: MatrixState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             path = urlsplit(self.path).path
             body = self._read_json_body()
+            if path == "/_matrix/telegram/binding":
+                status, resp = state.queue_binding(str(body.get("challenge", "")))
+                self._send_json(status, resp)
+                return
+            if path == "/_matrix/telegram/update":
+                status, resp = state.queue_update(str(body.get("action", "")))
+                self._send_json(status, resp)
+                return
             if path == "/_matrix/deployments":
                 created = state.create_deployment(body.get("version"))
                 self._send_json(HTTPStatus.OK, created)

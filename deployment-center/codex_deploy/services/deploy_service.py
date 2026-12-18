@@ -265,6 +265,7 @@ class DeploymentService:
             "telegram_bot_token": str(binding_secret["bot_token"]),
             "allowed_user_id": int(binding["user_id"]),
             "allowed_chat_id": int(binding["chat_id"]),
+            "telegram_offset": int(binding["update_offset"]),
             "gateway_version": gateway_version,
             "codex_config_template": str(templates["codex"]["content"]),
             "codex_config_template_version": int(templates["codex"]["version"]),

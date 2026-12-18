@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Start the installed Gateway without importing a user-controlled working directory."""
+import os
+import pwd
+import runpy
+import sys
+from pathlib import Path
+
+workspace = Path("/var/lib/codex-tg/workspaces")
+if not sys.flags.isolated or os.geteuid() == 0 or os.geteuid() != pwd.getpwnam("codex-tg").pw_uid:
+    raise SystemExit("UNSAFE_GATEWAY_USER: start codex-tg.service as codex-tg with Python -I")
+if (Path.cwd() != workspace or workspace.resolve(strict=True) != workspace
+        or os.environ.get("CODEX_TG_WORKSPACE_ROOT") != str(workspace)
+        or os.environ.get("HOME") != str(workspace.parent)
+        or os.environ.get("CODEX_HOME") != str(workspace.parent / ".codex")
+        or os.environ.get("CODEX_TG_EXECUTION_MODE") not in {"workspace", "full"}):
+    raise SystemExit("UNSAFE_GATEWAY_WORKSPACE")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+runpy.run_module("codex_tg.app", run_name="__main__")

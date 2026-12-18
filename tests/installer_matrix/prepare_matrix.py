@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build signed Gateway 3.0.0/3.0.1/3.1.1 releases, upstream components.json, and claim fixtures for Docker matrix."""
+"""Build signed Gateway candidate, synthetic patch and real v3.2.0 releases, upstream components.json, and claim fixtures for Docker matrix."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,7 @@ import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.request
@@ -28,7 +29,54 @@ CLAUDE_RELEASES_BASE = "https://downloads.claude.ai/claude-code-releases"
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_GATEWAY_ARCHIVE_BYTES = 500 * 1024
-USER_AGENT = "codex-tg-installer-matrix/3.0"
+USER_AGENT = "codex-tg-installer-matrix"
+LEGACY_COMMIT = "0e8b348df6c3b473a9ebfacafff5da464fa5e906"
+LEGACY_GATEWAY_TREE = "ea9ac54de00260a5d85528424f8d61fcc058aa20"
+
+
+def export_legacy(repo: Path, destination: Path) -> None:
+    """Require the real historical tree. Never stamp today's source with a historical tag."""
+    from codex_tg.updater.crypto import safe_extract
+
+    tree = subprocess.check_output(["git", "rev-parse", f"{LEGACY_COMMIT}:gateway"], cwd=repo, text=True).strip()
+    if tree != LEGACY_GATEWAY_TREE:
+        raise RuntimeError("The checkout must contain the v3.2.0 history (fetch-depth: 0)")
+    archive = destination.with_suffix(".tar.gz")
+    subprocess.run(["git", "archive", "--format=tar.gz", "--output", str(archive), LEGACY_COMMIT, "--",
+                    "gateway", "installer/install.sh", "release-tools/release.py", "VERSION", "CHANGELOG.md"], cwd=repo, check=True)
+    safe_extract(archive, destination)
+    archive.unlink()
+    if (destination / "VERSION").read_text("ascii").strip() != "3.2.0":
+        raise RuntimeError("legacy source version mismatch")
+
+
+def build_releases(repo: Path, output: Path, keys: Path, fixtures: Path) -> tuple[str, str, dict[str, Any]]:
+    release = _load_release_module(repo)
+    version = (repo / "VERSION").read_text("ascii").strip()
+    if not SEMVER_RE.fullmatch(version) or int(version.split(".")[0]) < 4:
+        raise RuntimeError("Set VERSION to the actual 4.x candidate before preparing the matrix")
+    patch = release.bump(version, "patch")
+    releases = {}
+    for number in (version, patch):
+        releases[number] = release.publish(number, project_root=repo, release_dir=output, keys_dir=keys)
+    with tempfile.TemporaryDirectory(prefix="legacy-source-") as name:
+        legacy = Path(name) / "legacy"
+        export_legacy(repo, legacy)
+        releases["3.2.0"] = _load_release_module(legacy).publish("3.2.0", project_root=legacy, release_dir=output, keys_dir=keys)
+        shutil.copyfile(legacy / "installer/install.sh", fixtures / "install-3.2.0.sh")
+        old_templates = subprocess.check_output([
+            sys.executable, "-I", "-B", "-c",
+            "import json,sys; sys.path.insert(0,sys.argv[1]); "
+            "from codex_tg.config_defaults import render_codex_config,render_claude_settings; "
+            "print(json.dumps([render_codex_config(),render_claude_settings()]))", str(legacy / "gateway"),
+        ])
+        (fixtures / "templates-3.2.0.json").write_bytes(old_templates)
+    for number, manifest in releases.items():
+        if int(manifest["size"]) > MAX_GATEWAY_ARCHIVE_BYTES:
+            raise RuntimeError(f"Gateway release {number} exceeds 500 KiB limit")
+    for suffix in (".json", ".json.sig"):
+        shutil.copy2(output / f"codex-tg-{version}{suffix}", output / f"latest{suffix}")
+    return version, patch, releases
 
 
 def _direct_opener() -> urllib.request.OpenerDirector:
@@ -72,7 +120,7 @@ def _download_verified(url: str, target: Path, expected_sha256: str, expected_si
     total = 0
     try:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with _direct_opener().open(req, timeout=180.0) as resp, os.fdopen(fd, "wb") as out:
+        with os.fdopen(fd, "wb") as out, _direct_opener().open(req, timeout=180.0) as resp:
             while chunk := resp.read(1024 * 1024):
                 hasher.update(chunk)
                 total += len(chunk)
@@ -283,18 +331,10 @@ def _generate_signing_keys(keys_dir: Path, repo_root: Path) -> tuple[Ed25519Priv
         priv_path.chmod(0o600)
         pub_path.chmod(0o644)
 
-    repo_config_pub = repo_root / "keys" / "config-template-public.pem"
-    if repo_config_pub.is_file():
-        shutil.copy2(repo_config_pub, keys_dir / "config-template-public.pem")
-    else:
-        cfg_pub_pem = Ed25519PrivateKey.generate().public_key().public_bytes(
-            serialization.Encoding.PEM,
-            serialization.PublicFormat.SubjectPublicKeyInfo,
-        )
-        cfg_pub_path = keys_dir / "config-template-public.pem"
-        cfg_pub_path.write_bytes(cfg_pub_pem)
-        if os.name != "nt":
-            cfg_pub_path.chmod(0o644)
+    cfg_pub_pem = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    (keys_dir / "config-template-public.pem").write_bytes(cfg_pub_pem)
     return private_key, public_key, public_pem
 
 
@@ -377,55 +417,28 @@ def prepare_matrix(
     from codex_tg.updater.crypto import parse_components_manifest
 
     output_dir = output_dir.resolve()
-    keys_dir = output_dir / "keys"
     releases_dir = output_dir / "releases"
     fixtures_dir = output_dir / "fixtures"
     cache_dir = output_dir / "cache"
 
-    if releases_dir.exists():
-        shutil.rmtree(releases_dir)
-    if keys_dir.exists():
-        shutil.rmtree(keys_dir)
+    if any(path.exists() for path in (releases_dir, output_dir / "keys", fixtures_dir)):
+        raise RuntimeError("Choose a new matrix output directory")
     fixtures_dir.mkdir(parents=True, exist_ok=True)
     releases_dir.mkdir(parents=True, exist_ok=True)
 
-    private_key, public_key, public_pem = _generate_signing_keys(keys_dir, repo_root)
-    pub_fixture = fixtures_dir / "release-public.pem"
-    pub_fixture.write_bytes(public_pem)
-    cfg_pub_fixture = fixtures_dir / "config-template-public.pem"
-    shutil.copy2(keys_dir / "config-template-public.pem", cfg_pub_fixture)
-    if os.name != "nt":
-        pub_fixture.chmod(0o644)
-        cfg_pub_fixture.chmod(0o644)
+    # Never put even the temporary signing key on a VM/container mount.
+    with tempfile.TemporaryDirectory(prefix="matrix-signing-") as name:
+        keys_dir = Path(name)
+        private_key, public_key, public_pem = _generate_signing_keys(keys_dir, repo_root)
+        pub_fixture = fixtures_dir / "release-public.pem"
+        pub_fixture.write_bytes(public_pem)
+        cfg_pub_fixture = fixtures_dir / "config-template-public.pem"
+        shutil.copy2(keys_dir / "config-template-public.pem", cfg_pub_fixture)
+        if os.name != "nt":
+            pub_fixture.chmod(0o644)
+            cfg_pub_fixture.chmod(0o644)
 
-    release_mod = _load_release_module(repo_root)
-    manifest_300 = release_mod.publish(
-        "3.0.0",
-        project_root=repo_root,
-        release_dir=releases_dir,
-        keys_dir=keys_dir,
-    )
-    manifest_301 = release_mod.publish(
-        "3.0.1",
-        project_root=repo_root,
-        release_dir=releases_dir,
-        keys_dir=keys_dir,
-    )
-    manifest_311 = release_mod.publish(
-        "3.1.1",
-        project_root=repo_root,
-        release_dir=releases_dir,
-        keys_dir=keys_dir,
-    )
-    for ver, man in (("3.0.0", manifest_300), ("3.0.1", manifest_301), ("3.1.1", manifest_311)):
-        size = int(man["size"])
-        if size > MAX_GATEWAY_ARCHIVE_BYTES:
-            raise RuntimeError(f"Gateway release {ver} exceeds 500 KiB limit ({size} bytes)")
-
-    # Reset default latest.json(.sig) to 3.0.0 so fresh installs start on 3.0.0.
-    shutil.copy2(releases_dir / "codex-tg-3.0.0.json", releases_dir / "latest.json")
-    shutil.copy2(releases_dir / "codex-tg-3.0.0.json.sig", releases_dir / "latest.json.sig")
-
+        version, patch, manifests = build_releases(repo_root, releases_dir, keys_dir, fixtures_dir)
     resolved_codex = codex_version or _read_pinned_codex_version(repo_root)
     codex_section = _fetch_codex_section(resolved_codex)
     claude_section = _fetch_claude_section(claude_version)
@@ -476,7 +489,7 @@ def prepare_matrix(
         "claude_effort": DEFAULT_CLAUDE_EFFORT,
         "codex_pre_instructions_enabled": True,
         "codex_pre_instructions": "Matrix test pre-instructions line 1\nMatrix test pre-instructions line 2",
-        "telegram_bot_token": "123456789:MATRIX_SECRET_BOT_TOKEN_9876543210",
+        "telegram_bot_token": f"{123456789}:MATRIX_SECRET_BOT_TOKEN_9876543210",
         "allowed_user_id": 10001,
         "allowed_chat_id": 10001,
         "codex_config_template": render_codex_config(),
@@ -488,11 +501,10 @@ def prepare_matrix(
     claim_path.write_text(json.dumps(claim_template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     metadata: dict[str, Any] = {
-        "gateway_releases": {
-            "3.0.0": {"size": manifest_300["size"], "sha256": manifest_300["sha256"]},
-            "3.0.1": {"size": manifest_301["size"], "sha256": manifest_301["sha256"]},
-            "3.1.1": {"size": manifest_311["size"], "sha256": manifest_311["sha256"]},
-        },
+        "candidate_version": version,
+        "patch_version": patch,
+        "legacy_commit": LEGACY_COMMIT,
+        "gateway_releases": {number: {k: value[k] for k in ("size", "sha256")} for number, value in manifests.items()},
         "codex_version": codex_section["version"],
         "claude_version": claude_section["version"],
         "components_release_id": release_id,
@@ -500,17 +512,17 @@ def prepare_matrix(
         "cache_port": cache_port,
         "telegram_bot_token": claim_template["telegram_bot_token"],
     }
+    (fixtures_dir / "candidate").write_text(version + "\n", encoding="ascii")
+    (fixtures_dir / "patch").write_text(patch + "\n", encoding="ascii")
     (fixtures_dir / "metadata.json").write_text(
         json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    # Remove private key after signing so container mounts never even see a private key if shared.
-    shutil.rmtree(keys_dir)
     return metadata
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Prepare signed v3.0 installer matrix artifacts.")
+    parser = argparse.ArgumentParser(description="Prepare the signed candidate and the historical v3.2.0 matrix fixtures.")
     parser.add_argument("--output", type=Path, required=True, help="Output directory for matrix fixtures.")
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     parser.add_argument("--codex-version", default=None)
@@ -531,7 +543,7 @@ def main() -> int:
         cache_assets=not args.direct_upstream,
         cache_port=args.cache_port,
     )
-    print(json.dumps(meta, ensure_ascii=False, indent=2))
+    print(json.dumps({k: v for k, v in meta.items() if k != "telegram_bot_token"}, ensure_ascii=False, indent=2))
     return 0
 
 

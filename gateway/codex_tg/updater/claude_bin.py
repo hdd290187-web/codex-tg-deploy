@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import platform
+import secrets
 import subprocess
 import tempfile
 from collections.abc import Callable
@@ -79,11 +80,9 @@ def verify_claude_binary(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"Claude --version execution failed: {type(exc).__name__}: {exc}") from exc
-        version_out = f"{ver_proc.stdout}\n{ver_proc.stderr}".strip()
-        if ver_proc.returncode != 0 or expected_version not in version_out:
-            raise RuntimeError(
-                f"Claude --version mismatch (expected {expected_version}, got {version_out[:180]!r})"
-            )
+        version_out = ver_proc.stdout.strip()
+        if ver_proc.returncode != 0 or version_out not in {expected_version, f"{expected_version} (Claude Code)"}:
+            raise RuntimeError(f"Claude --version mismatch (expected {expected_version})")
 
         try:
             help_proc = subprocess.run(
@@ -126,7 +125,10 @@ def prepare_claude_binary(
                 verify_claude_binary(target, claude_manifest.version)
             return target
         except RuntimeError:
-            pass
+            # A changed asset for the same version must never replace a live or rollback target.
+            current = claude_root / "current"
+            if current.exists() and os.path.samefile(current, target):
+                target = target.with_name(target.name + "-" + secrets.token_hex(6))
 
     temporary = target.with_name(f".{claude_manifest.version}.{os.getpid()}.tmp")
     fetch = downloader or _default_downloader(allow_insecure)

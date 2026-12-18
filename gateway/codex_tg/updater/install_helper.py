@@ -9,7 +9,9 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
+from . import host
 from .crypto import (
     parse_components_manifest,
     parse_gateway_manifest,
@@ -17,6 +19,7 @@ from .crypto import (
     verify_ed25519_file,
 )
 from .io_ops import atomic_write_bytes, sanitize_detail
+from .messages import CommandParser, language, text
 from .probe import wait_healthy
 from .runtime import (
     activate_claude_binary,
@@ -68,7 +71,8 @@ def _cmd_install_codex(args: argparse.Namespace) -> int:
     verify_ed25519_file(args.public_key, args.components_manifest, args.components_sig)
     components = parse_components_manifest(args.components_manifest.read_bytes())
     python = args.python or venv_python_path(args.release / ".venv")
-    env = {k: v for k, v in os.environ.items() if k.lower() not in {"http_proxy", "https_proxy", "all_proxy"}}
+    env = host.clean_build_env(os.environ)
+    env["HOME"] = str(args.release.parent)
     if args.work_dir is not None:
         versions = install_verified_codex_wheels(
             python,
@@ -140,12 +144,18 @@ def _cmd_sanitize_log(args: argparse.Namespace) -> int:
     return 0
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="python -m codex_tg.updater.install_helper",
-        description="Verified manifest, component, log sanitization, and health helpers for install.sh.",
+def _build_parser(locale: str | None = None) -> argparse.ArgumentParser:
+    parser = CommandParser(
+        prog="python -m codex_tg.updater.install_helper", locale=locale,
+        description=text("install_helper.help", locale), allow_abbrev=False,
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--locale", choices=("en", "zh-CN"), default=locale, help=text("source.locale", locale))
+
+    class SubcommandParser(CommandParser):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(locale=locale, allow_abbrev=False, **kwargs)
+
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=SubcommandParser)
 
     p_verify = sub.add_parser("verify-manifests")
     p_verify.add_argument("--public-key", type=Path, required=True)
@@ -194,14 +204,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--claim", type=Path, default=None)
     p_log.add_argument("--raw", type=Path, required=True)
     p_log.add_argument("--output", type=Path, required=True)
-    p_log.add_argument("--fallback", default="installer step exited without output")
+    p_log.add_argument("--fallback", default=text("install_helper.empty", locale))
     p_log.add_argument("--max-chars", type=int, default=260)
 
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = _build_parser()
+    lang = CommandParser(add_help=False, allow_abbrev=False)
+    lang.add_argument("--locale", choices=("en", "zh-CN"))
+    parser = _build_parser(language(lang.parse_known_args(argv)[0].locale))
     args = parser.parse_args(list(argv) if argv is not None else None)
     handlers = {
         "verify-manifests": _cmd_verify_manifests,
@@ -216,7 +228,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         return handlers[args.command](args)
     except Exception as exc:
-        print(f"INSTALL_HELPER_FAILED: {sanitize_detail(str(exc))}", file=sys.stderr)
+        print("INSTALL_HELPER_FAILED: " + text("install_helper.failed", args.locale, reason=sanitize_detail(str(exc))), file=sys.stderr)
         return 1
 
 

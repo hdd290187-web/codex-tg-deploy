@@ -8,6 +8,7 @@ import re
 import string
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Literal, NoReturn
@@ -15,6 +16,7 @@ from typing import Literal, NoReturn
 import bootstrap_center
 import bootstrap_keys
 import center_host as host
+import center_restore
 import center_source
 import component_sync_cli
 import gateway_archive
@@ -31,6 +33,7 @@ from codex_deploy.routes.releases import _PUBLIC_ASSET
 from codex_deploy.services.component_sync import ComponentSyncEngine, IsolatedSandboxVerifier
 
 from .conftest import ROOT, KeyMaterial, StaticSandboxVerifier, StaticUpstreamFetcher, make_component_candidate
+from .test_release_upgrade import _source
 
 URL = "https://center.example.invalid/codex-deploy"
 
@@ -54,7 +57,9 @@ def test_tool_catalogs_and_language_selection(monkeypatch: pytest.MonkeyPatch) -
     assert i18n.text("unknown.key", "zh-CN") == "unknown.key"
 
 
-@pytest.mark.parametrize("tool", [bootstrap_center, bootstrap_keys, release, component_sync_cli, prune_releases, host])
+@pytest.mark.parametrize(
+    "tool", [bootstrap_center, bootstrap_keys, release, component_sync_cli, prune_releases, host, center_restore]
+)
 @pytest.mark.parametrize(("locale", "heading"), [("zh-CN", "显示帮助并退出"), ("en", "Show this help and exit")])
 def test_cli_help_and_subcommands_are_localized(
     tool: ModuleType, locale: str, heading: str, capsys: pytest.CaptureFixture[str]
@@ -191,11 +196,18 @@ def test_staged_center_imports_from_an_isolated_checkout(tmp_path: Path, monkeyp
     assert any(str(stage / "requirements-center.lock") in call for call in executed)
     assert executed[-1][-2] == "-c"
     env = {k: os.environ[k] for k in ("SYSTEMROOT", "PATH", "WINDIR") if k in os.environ}
-    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), CODEX_HOME=str(tmp_path / "empty"))
+    env.update(
+        HOME=str(tmp_path),
+        USERPROFILE=str(tmp_path),
+        CODEX_HOME=str(tmp_path / "empty"),
+        TMP=str(tmp_path),
+        TEMP=str(tmp_path),
+    )
     subprocess.run([sys.executable, "-I", "-B", "-c", executed[-1][-1]], cwd=stage, env=env, check=True, timeout=30)
     for tool in (stage / "release-tools").glob("*.py"):
         if tool.stem not in {
             "center_host",
+            "center_restore",
             "release",
             "component_sync_cli",
             "bootstrap_center",
@@ -311,9 +323,19 @@ def test_failed_upgrade_restores_offline_database_and_trigger_state(
     (tmp_path / "backups").mkdir()
     data = tmp_path / "data"
     data.mkdir()
-    (data / "deploy.db").write_bytes(b"synthetic old DB")
-    (data / "deploy.db-wal").write_bytes(b"old WAL")
+
+    db = Database(tmp_path / "offline/deploy.db")
+    with closing(db.connect()) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.create_component_sync_job("check", requested_by="offline", job_id="retained")
+        main = db.path.read_bytes()
+        wal = (db.path.parent / "deploy.db-wal").read_bytes()
+    (data / "deploy.db").write_bytes(main)
+    (data / "deploy.db-wal").write_bytes(wal)
     old = tmp_path / "versions/4.0.0-first"
+    files = _source(old, b"4.0.0", b"old")
+    (old / "source.sha256").write_text(center_source.source_digest(files), encoding="ascii")
+    monkeypatch.setattr(host, "_admin", lambda *a, **kw: None)
     new = tmp_path / "versions/4.0.1-second"
     calls: list[object] = []
 
@@ -332,8 +354,9 @@ def test_failed_upgrade_restores_offline_database_and_trigger_state(
     monkeypatch.setattr(host, "execute", calls.append)
     with pytest.raises(i18n.ToolError, match="restored"):
         host.activate(layout, old, new, "en")
-    assert (data / "deploy.db").read_bytes() == b"synthetic old DB"
-    assert (data / "deploy.db-wal").read_bytes() == b"old WAL" and not (data / "deploy.db-shm").exists()
+    assert (data / "deploy.db").read_bytes() == main
+    assert (data / "deploy.db-wal").read_bytes() == wal and not (data / "deploy.db-shm").exists()
+    assert Database(data / "deploy.db").get_component_sync_job("retained")
     assert calls == [
         ["systemctl", "stop", center_source.TRIGGERS[0]],
         ["systemctl", "stop", center_source.WEB],
@@ -407,10 +430,6 @@ def test_offline_import_preserves_keys_and_database_and_refuses_tampering(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import shutil
-    import sqlite3
-    from contextlib import closing
-
-    from center_restore import restore_snapshot
 
     backup = tmp_path / "offline"
     backup.mkdir(mode=0o700)
@@ -435,22 +454,65 @@ def test_offline_import_preserves_keys_and_database_and_refuses_tampering(
     )
     outcome = engine.run_check_job(requested_by="bootstrap")
     assert outcome.status == "SUCCEEDED"
-    with closing(db.connect()) as conn, closing(sqlite3.connect(backup / "deploy.db")) as dest:
-        conn.backup(dest)
+    with closing(db.connect()) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        db.create_component_sync_job("check", requested_by="test", job_id="migration-wal")
+        center_restore.export_snapshot(db.path.parent, backup)
+    assert not (backup / "deploy.db-wal").exists()
     target = tmp_path / "new"
     target.mkdir()
     new_env = tmp_path / "new.env"
     with pytest.raises(i18n.ToolError, match="HTTPS"):
-        restore_snapshot(backup, target, new_env, "https://different.example.invalid/codex-deploy")
+        center_restore.restore_snapshot(backup, target, new_env, "https://different.example.invalid/codex-deploy")
     signature = releases / "components.json.sig"
     original = signature.read_bytes()
     signature.write_bytes(b"x" * 64)
     with pytest.raises(i18n.ToolError, match="integrity"):
-        restore_snapshot(backup, target, new_env, URL)
+        center_restore.restore_snapshot(backup, target, new_env, URL)
+    assert not list(target.iterdir()) and not new_env.exists()
+    # Matching SHA-256 records never substitute for the release signature check.
+    invalid = tmp_path / "bad-signature"
+    invalid.mkdir(mode=0o700)
+    shutil.copytree(keys, invalid / "keys")
+    shutil.copytree(releases, invalid / "releases")
+    shutil.copyfile(env, invalid / env.name)
+    center_restore.export_snapshot(db.path.parent, invalid)
+    with pytest.raises(i18n.ToolError) as error:
+        center_restore.restore_snapshot(invalid, target, new_env, URL)
+    assert error.value.key == "release.invalid"
     assert not list(target.iterdir()) and not new_env.exists()
     signature.write_bytes(original)
-    restore_snapshot(backup, target, new_env, URL)
+
+    copy_releases = center_restore._copy_releases
+
+    def lose_staged_key(source: Path, dest: Path, public: object):
+        copied = copy_releases(source, dest, public)
+        (dest.parent / "keys/release-private.pem").unlink()
+        return copied
+
+    with monkeypatch.context() as patch:
+        patch.setattr(center_restore, "_copy_releases", lose_staged_key)
+        with pytest.raises(i18n.ToolError) as error:
+            center_restore.restore_snapshot(backup, target, new_env, URL)
+        assert error.value.key == "host.snapshot_invalid"
+    assert not list(target.iterdir()) and not new_env.exists()
+
+    rename = Path.rename
+
+    def interrupt_after_move(source: Path, dest: Path) -> Path:
+        result = rename(source, dest)
+        if dest == target / "keys":
+            raise KeyboardInterrupt
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", interrupt_after_move)
+        with pytest.raises(KeyboardInterrupt):
+            center_restore.restore_snapshot(backup, target, new_env, URL)
+    assert not list(target.iterdir()) and not new_env.exists()
+    center_restore.restore_snapshot(backup, target, new_env, URL)
     assert (target / "data/deploy.db").read_bytes() == (backup / "deploy.db").read_bytes()
+    assert Database(target / "data/deploy.db").get_component_sync_job("migration-wal")
     for key in keys.iterdir():
         assert key.read_bytes() == (target / "keys" / key.name).read_bytes()
     assert not (target / "releases/unrelated.log").exists()
@@ -459,7 +521,7 @@ def test_offline_import_preserves_keys_and_database_and_refuses_tampering(
     assert "EXTRA_SETTING" not in new_env.read_text("utf8")
     assert "/current/installer/install.sh" in new_env.read_text("utf8")
     with pytest.raises(i18n.ToolError, match="[Cc]onflict"):
-        restore_snapshot(backup, target, new_env, URL)
+        center_restore.restore_snapshot(backup, target, new_env, URL)
 
 
 def test_probe_transport_binds_all_checks_to_one_candidate(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -13,9 +13,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +25,19 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from center_restore import (  # noqa: E402
+    DATABASE_FILES,
+    RECEIPT,
+    SHM,
+    FileSet,
+    check_database,
+    check_recovery,
+    copy_database,
+    database_files,
+    file_record,
+    receipt,
+    verify_export,
+)
 from center_source import (  # noqa: E402
     BOOTSTRAP,
     PROBES,
@@ -45,7 +60,6 @@ from release_i18n import Parser, ToolError, arguments, run, text  # noqa: E402
 WEB_USER = "codex-deploy"
 SIGNER = "codex-deploy-sync"
 DATA_GROUP = "codex-deploy-data"
-DATABASE_FILES = ("deploy.db", "deploy.db-wal", "deploy.db-journal")
 
 
 @dataclass(frozen=True)
@@ -175,17 +189,19 @@ def _check_platform() -> None:
         raise ToolError("host.platform")
 
 
-def _verify_managed_source(path: Path) -> None:
+def _verify_managed_source(path: Path) -> str:
     """The versioned directory, its manifest and its recorded digest must agree."""
     _admin(path, directory=True)
     _admin(path / "source.sha256")
     version, files = source_files(path, historical=True)
+    digest = source_digest(files)
     if (
         not re.fullmatch(rf"{re.escape(version)}-[a-z0-9_-]+", path.name)
         or not (path / "source.sha256").is_file()
-        or read_file(path / "source.sha256", 64) != source_digest(files).encode("ascii")
+        or read_file(path / "source.sha256", 64) != digest.encode("ascii")
     ):
         raise ToolError("host.conflict", path=path)
+    return digest
 
 
 def preflight(layout: Layout, url: str | None) -> Path | None:
@@ -194,6 +210,7 @@ def preflight(layout: Layout, url: str | None) -> Path | None:
     for directory in (base.parent, base, base / "versions", base / "keys", layout.env.parent, layout.units):
         _admin(directory, directory=True)
     _admin(base / "backups", directory=True, private=True)
+    check_recovery(base)
     _admin(layout.env, private=True)
     marker = base / ".managed"
     _admin(marker, private=True)
@@ -411,61 +428,153 @@ def _switch(layout: Layout, target: Path) -> None:
     health()
 
 
+def _snapshot_receipt(layout: Layout, backup: Path, target: Path, files: FileSet) -> bytes:
+    if target.parent != layout.root / "versions" or not re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+", target.name
+    ):
+        raise ToolError("host.conflict", path=target)
+    digest = _verify_managed_source(target)
+    if read_file(backup / "version", 128) != target.name.encode("ascii"):
+        raise ToolError("host.snapshot_invalid", path=backup)
+    return receipt(
+        {**files, "version": file_record(backup / "version")},
+        kind="rollback",
+        snapshot=backup.name,
+        version=target.name,
+        source_sha256=digest,
+    )
+
+
 def snapshot(layout: Layout, current: Path) -> Path:
-    """Both writers are stopped. Keep WAL and the original code reference together."""
+    """Capture both stopped writers. Publish only after checking the source, copy and SQLite view."""
     name = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:8]
-    destination = layout.root / "backups" / name
-    destination.mkdir(mode=0o700)
-    for entry in DATABASE_FILES:
-        source = layout.root / "data" / entry
-        if check_path(source):
-            target = destination / entry
-            with source.open("rb") as original, target.open("xb") as handle:
-                shutil.copyfileobj(original, handle)
-                handle.flush()
-                os.fsync(handle.fileno())
-            target.chmod(0o600)
-    if not (destination / "deploy.db").is_file():
-        raise ToolError("file.missing", path=destination / "deploy.db")
-    write_exclusive(destination / "version", current.name.encode("ascii"), 0o600)
-    sync_directory(destination)
+    parent = layout.root / "backups"
+    _admin(parent, directory=True, private=True)
+    source = layout.root / "data"
+    check_path(source / SHM)
+    files = database_files(source)
+    destination = parent / name
+    with tempfile.TemporaryDirectory(prefix=".capture-", dir=parent) as tmp:
+        pending = Path(tmp) / name
+        pending.mkdir(mode=0o700)
+        copy_database(source, pending, files)
+        write_exclusive(pending / "version", current.name.encode("ascii"), 0o600)
+        check_database(pending, files, scratch=parent)
+        if database_files(source) != files:
+            raise ToolError("host.snapshot_invalid", path=source)
+        write_exclusive(pending / RECEIPT, _snapshot_receipt(layout, pending, current, files), 0o600)
+        sync_directory(pending)
+        pending.rename(destination)
+        sync_directory(parent)
     return destination
+
+
+def _verified_snapshot(layout: Layout, backup: Path) -> tuple[Path, FileSet]:
+    if backup.parent != layout.root / "backups" or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", backup.name):
+        raise ToolError("host.conflict", path="--snapshot")
+    _admin(backup.parent, directory=True, private=True)
+    _admin(backup, directory=True, private=True)
+    if not check_path(backup, directory=True):
+        raise ToolError("host.snapshot_invalid", path=backup)
+    names = {item.name for item in backup.iterdir()}
+    if not {RECEIPT, "version", "deploy.db"} <= names <= {RECEIPT, "version", *DATABASE_FILES}:
+        raise ToolError("host.snapshot_invalid", path=backup)
+    for name in names:
+        _admin(backup / name, private=True)
+    raw = read_file(backup / "version", 128)
+    if not re.fullmatch(rb"[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+", raw):
+        raise ToolError("host.snapshot_invalid", path=backup)
+    target = layout.root / "versions" / raw.decode("ascii")
+    files = database_files(backup)
+    if read_file(backup / RECEIPT, 4096) != _snapshot_receipt(layout, backup, target, files):
+        raise ToolError("host.snapshot_invalid", path=backup)
+    return target, files
 
 
 def snapshot_target(layout: Layout, name: str) -> tuple[Path, Path]:
     if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}", name):
         raise ToolError("host.conflict", path="--snapshot")
     backup = layout.root / "backups" / name
-    _admin(backup, directory=True, private=True)
-    version = read_file(backup / "version", 128).decode("ascii")
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9_-]+", version) or not check_path(backup / "deploy.db"):
-        raise ToolError("host.conflict", path=backup)
-    target = layout.root / "versions" / version
-    _verify_managed_source(target)
+    target, files = _verified_snapshot(layout, backup)
+    check_database(backup, files, scratch=backup.parent)
+    check_recovery(layout.root)
+    _live_database_files(layout)
     return backup, target
 
 
-def restore_database(layout: Layout, backup: Path) -> None:
+def _live_database_files(layout: Layout) -> set[str]:
+    return {name for name in (*DATABASE_FILES, SHM) if check_path(layout.root / "data" / name)}
+
+
+def _install_database(layout: Layout, stage: Path, files: FileSet) -> None:
+    """Keep a mixed file set out of the service path, even if power fails between renames."""
     data = layout.root / "data"
-    shared_gid = data.lstat().st_gid
-    for name in (*DATABASE_FILES, "deploy.db-shm"):
-        target = data / name
-        check_path(target)
-        if name != "deploy.db-shm" and check_path(backup / name):
-            temporary = layout.root / (".restore-" + uuid.uuid4().hex)
-            try:
-                shutil.copyfile(backup / name, temporary)
-                _owner(temporary, 0, shared_gid, 0o660)
-                os.replace(temporary, target)
-            finally:
-                temporary.unlink(missing_ok=True)
-        else:
-            target.unlink(missing_ok=True)
-    sync_directory(data)
+    present = _live_database_files(layout)
+    recovery = check_recovery(layout.root)
+    recovery.mkdir(mode=0o700)
+    parked = recovery / "data"
+    published = False
+    try:
+        data.rename(parked)
+        sync_directory(layout.root)
+        sync_directory(recovery)
+        for name in present:
+            os.replace(parked / name, recovery / name)
+        sync_directory(recovery)
+        for name in DATABASE_FILES:
+            if files[name] is not None:
+                os.replace(stage / name, parked / name)
+        sync_directory(parked)
+        parked.rename(data)
+        sync_directory(layout.root)
+        published = True
+    except BaseException:
+        if check_path(parked, directory=True):
+            for name in (*DATABASE_FILES, SHM):
+                if check_path(recovery / name):
+                    os.replace(recovery / name, parked / name)
+                elif name not in present:
+                    (parked / name).unlink(missing_ok=True)
+            sync_directory(parked)
+            parked.rename(data)
+            sync_directory(layout.root)
+            published = True
+        elif not any(recovery.iterdir()):
+            # A failed initial rename (for example, a mount point) changed nothing.
+            recovery.rmdir()
+            sync_directory(layout.root)
+        raise
+    finally:
+        # A second failure during recovery must leave the originals for the operator.
+        if published:
+            for name in present:
+                (recovery / name).unlink(missing_ok=True)
+            recovery.rmdir()
+            sync_directory(layout.root)
+
+
+def restore_database(layout: Layout, backup: Path, *, expected: Path | None = None) -> None:
+    check_recovery(layout.root)
+    target, files = _verified_snapshot(layout, backup)
+    if expected is not None and expected != target:
+        raise ToolError("host.snapshot_invalid", path=backup)
+    if not check_path(layout.root / "data", directory=True):
+        raise ToolError("file.missing", path=layout.root / "data")
+    shared_gid = (layout.root / "data").lstat().st_gid
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=layout.root) as tmp:
+        stage = Path(tmp)
+        copy_database(backup, stage, files)
+        for name in DATABASE_FILES:
+            if files[name] is not None:
+                _owner(stage / name, 0, shared_gid, 0o660)
+        check_database(stage, files, scratch=layout.root)
+        _install_database(layout, stage, files)
 
 
 def activate(layout: Layout, current: Path | None, target: Path, locale: str, restore: Path | None = None) -> None:
     """Rollback a failed activation before resuming any previously active triggers."""
+    if restore is not None and (current is None or snapshot_target(layout, restore.name) != (restore, target)):
+        raise ToolError("host.snapshot_invalid", path=restore)
     triggers = [unit for unit in TRIGGERS if current and _active(unit)]
     if triggers:
         execute(["systemctl", "stop", *triggers])
@@ -475,31 +584,38 @@ def activate(layout: Layout, current: Path | None, target: Path, locale: str, re
             raise ToolError("host.busy")
         previous = None
         if current:
+            resume = False
             execute(["systemctl", "stop", WEB])
             try:
                 previous = snapshot(layout, current)
                 print(text("host.backup", locale, path=previous))
             except BaseException:
                 execute(["systemctl", "start", WEB])
+                resume = True
                 raise
         try:
             if restore is not None:
-                restore_database(layout, restore)
+                restore_database(layout, restore, expected=target)
             _switch(layout, target)
             if not current:
                 execute(["systemctl", "enable", WEB])
         except BaseException:
-            execute(["systemctl", "stop", WEB])
             if current is None or previous is None:
+                execute(["systemctl", "stop", WEB])
                 (layout.root / "current").unlink(missing_ok=True)
                 raise
             try:
-                restore_database(layout, previous)
+                execute(["systemctl", "stop", WEB])
+                restore_database(layout, previous, expected=current)
                 _switch(layout, current)
             except BaseException:
-                resume = False
+                # _switch can fail its health check after Web has already started.
+                with suppress(Exception):
+                    execute(["systemctl", "stop", WEB])
                 raise ToolError("host.rollback_failed", path=previous) from None
+            resume = True
             raise ToolError("host.recovered") from None
+        resume = True
     finally:
         if triggers and resume:
             execute(["systemctl", "start", *triggers])
@@ -520,18 +636,8 @@ def maintain(layout: Layout, args: Any, password: str | None) -> None:
             or any((layout.root / name).exists() for name in ("data", "keys", "releases"))
         ):
             raise ToolError("host.conflict", path=backup)
-        for name in (
-            "codex-deploy.env",
-            "deploy.db",
-            "releases/latest.json",
-            "releases/components.json",
-            "keys/config-template-public.pem",
-            "keys/config-template-private.pem",
-            "keys/release-public.pem",
-            "keys/release-private.pem",
-        ):
-            if not check_path(backup / name):
-                raise ToolError("file.missing", path=backup / name)
+        _admin(backup / RECEIPT, private=True)
+        verify_export(backup)
     if args.action == "check":
         if current is None:
             raise ToolError("host.missing")

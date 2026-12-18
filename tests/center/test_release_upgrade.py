@@ -10,6 +10,8 @@ import center_source
 import pytest
 from release_i18n import ToolError
 
+from codex_deploy.db import Database
+
 
 def _source(path: Path, version: bytes, note: bytes) -> dict[str, bytes]:
     files = {
@@ -133,11 +135,12 @@ def test_unknown_versions_fail_closed(
 def test_older_code_restored_only_with_matching_snapshot(managed: tuple[host.Layout, Path, Path, list[str]]) -> None:
     layout, _, _, calls = managed
     args = _args("rollback")
-    backup = layout.root / "backups" / args.snapshot
-    backup.mkdir(parents=True)
+    (layout.root / "backups").mkdir(mode=0o700)
     older = layout.root / "versions/4.9.1-older"
-    (backup / "version").write_text(older.name, encoding="ascii")
-    (backup / "deploy.db").write_bytes(b"offline database")
+    data = _source(older, b"4.9.1", b"old snapshot")
+    (older / "source.sha256").write_text(center_source.source_digest(data), encoding="ascii")
+    Database(layout.root / "data/deploy.db")
+    args.snapshot = host.snapshot(layout, older).name
     for version in (b"4.8.0", b"4.9.1"):
         data = _source(older, version, b"old snapshot")
         (older / "source.sha256").write_text(center_source.source_digest(data), encoding="ascii")

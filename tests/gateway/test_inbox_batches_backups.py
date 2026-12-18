@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +14,7 @@ import pytest
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from codex_tg._bootstrap import cleanup_expired_uploads
 from codex_tg.backups import MAGIC, Backups
 from codex_tg.batches import MAX_MEMBERS, Batches
 from codex_tg.credentials import Credentials
@@ -322,6 +325,8 @@ class _BatchesFakeGateway:
     def __init__(self, data_dir: Path) -> None:
         self.config = SimpleNamespace(
             database_path=data_dir / "gateway.db",
+            upload_dir=data_dir / "uploads",
+            upload_retention_days=7,
             allowed_user_id=7,
             allowed_chat_id=9,
         )
@@ -351,7 +356,10 @@ class _BatchesFakeGateway:
         self.downloaded.append(mid)
         if mid in self.failing_message_ids:
             raise RuntimeError(f"download failed for msg {mid}")
-        return [{"path": f"/tmp/{doc['file_name']}", "kind": "document", "name": doc["file_name"]}]
+        path = self.config.upload_dir / str(message["chat"]["id"]) / f"{mid}.bin"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic upload")
+        return [{"path": str(path), "kind": "document", "name": doc["file_name"]}]
 
     async def submit_batch_task(
         self,
@@ -417,6 +425,15 @@ def _batch_msg(
     if topic_id is not None:
         payload["message_thread_id"] = topic_id
     return payload
+
+
+@pytest.fixture
+def batch_gateway(tmp_path: Path) -> Iterator[_BatchesFakeGateway]:
+    gw = _BatchesFakeGateway(tmp_path)
+    try:
+        yield gw
+    finally:
+        gw.store.close()
 
 
 @pytest.mark.asyncio
@@ -580,6 +597,365 @@ async def test_batches_max_members_failure_retry_topic_isolation_and_restart_rec
         assert [a["name"] for a in gw.submitted_calls[-1]["attachments"]] == ["recover.txt"]
     finally:
         gw.store.close()
+
+
+@pytest.mark.parametrize("album", [False, True])
+async def test_batches_freeze_members_during_enqueue(
+    batch_gateway: _BatchesFakeGateway, monkeypatch: pytest.MonkeyPatch, album: bool,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    store = batches.batch_store
+    if album:
+        monkeypatch.setattr("codex_tg.batches.QUIET_SECONDS", 0)
+        await batches.handle(_batch_msg(2, file_name="first.jpg", group_id="album", text="first"))
+        late = _batch_msg(4, file_name="late.jpg", group_id="album", text="second")
+    else:
+        await batches.handle(_batch_msg(1, text="/batch"))
+        await batches.handle(_batch_msg(2, text="first"))
+        late = _batch_msg(4, text="second")
+    original = batches.open_batches()[0]["id"]
+    if not album:
+        await batches.handle(_batch_msg(3, text="/run"))
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    submit = gw.submit_batch_task
+
+    async def blocked(*args: Any, **kwargs: Any) -> int | None:
+        entered.set()
+        await release.wait()
+        return await submit(*args, **kwargs)
+
+    monkeypatch.setattr(gw, "submit_batch_task", blocked)
+    worker = asyncio.create_task(batches.process())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await asyncio.wait_for(batches.handle(late), 5)
+        assert await batches.handle(late)  # Duplicate Telegram delivery during the same claim.
+    finally:
+        release.set()
+        await worker
+
+    assert store.get_batch(original)["state"] == "SUBMITTED"
+    assert [(m["message_id"], m["state"]) for m in store.list_members(original)] == [(2, "READY")]
+    assert any("/run" in text and "/cancel" in text for _, text, _ in gw.sent[1:])
+    restarted = Batches(gw)
+    assert await restarted.handle(late)
+    await restarted.process()
+    assert [c["text"] for c in gw.submitted_calls] == ["first"]
+    follow_up, = restarted.open_batches()
+    assert follow_up["mode"] == "manual" and follow_up["state"] == "OPEN"
+    assert [m["message_id"] for m in store.list_members(follow_up["id"])] == [4]
+    await restarted.handle(_batch_msg(5, text="/run"))
+    await restarted.process()
+    assert [c["text"] for c in gw.submitted_calls] == ["first", "second"]
+    assert gw.downloaded == ([2, 4] if album else [])
+    assert gw.store.queue_count() == 2
+
+
+async def test_batches_run_seals_even_before_download_and_empty_run_does_not_arm_future_messages(
+    batch_gateway: _BatchesFakeGateway,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, text="/run"))
+    await batches.handle(_batch_msg(3, text="first", file_name="first.txt"))
+    await batches.process()
+    assert gw.store.queue_count() == 0
+    await batches.handle(_batch_msg(4, file_name="pending.txt"))
+    await batches.handle(_batch_msg(5, text="/run"))
+    assert await batches.handle(_batch_msg(6, text="follow up"))
+    await asyncio.gather(batches.process(), batches.process())
+    assert [c["text"] for c in gw.submitted_calls] == ["first"]
+    assert gw.downloaded == [3, 4]
+    assert [b["mode"] for b in batches.open_batches()] == ["manual"]
+    await batches.handle(_batch_msg(7, text="/cancel"))
+    assert not batches.open_batches() and gw.store.queue_count() == 1
+
+
+@pytest.mark.parametrize("state", ["SUBMIT", "SUBMITTING", "SUBMITTED", "CANCELLED"])
+def test_batches_store_rejects_stale_writers(batch_gateway: _BatchesFakeGateway, state: str) -> None:
+    store = batch_gateway.store.storage.batches
+    batch_id = store.create_batch(9, "auto", "album")["id"]
+    store.add_member(9, 1, batch_id, "{}")
+    store.update_member(9, 1, "READY", None, "[]")
+    store.set_batch_state(batch_id, state)
+    before = store.get_batch(batch_id)
+    store.add_member(9, 2, batch_id, "{}")
+    assert not store.has_member(9, 2)
+    assert not store.mark_submit_and_retry_failed(batch_id)
+    if state != "SUBMIT":
+        assert not store.cancel_batch(batch_id)
+    assert store.has_closed_group(9, "album")
+    assert store.get_batch(batch_id) == before
+    # A handler that already selected the now sealed row must still persist the late message.
+    for expected in ("deferred", "duplicate"):
+        assert store.stage_member(
+            9, 2, json.dumps(_batch_msg(2, text="late")), batch_id=batch_id, manual=False,
+            group_id="album", workspace_key="dm:9", topic_id=None, limit=MAX_MEMBERS,
+        ) == expected
+    follow_up, = store.open_batches(9, workspace_key="dm:9")
+    assert follow_up["mode"] == "manual" and store.member_count(follow_up["id"]) == 1
+
+
+async def test_batches_restart_before_enqueue_restores_legacy_dm_to_its_canonical_workspace(
+    batch_gateway: _BatchesFakeGateway,
+) -> None:
+    gw = batch_gateway
+    store = gw.store.storage.batches
+    batch_id = store.create_batch(9, "manual")["id"]
+    store.add_member(9, 1, batch_id, json.dumps(_batch_msg(1, text="legacy DM note")))
+    store.update_member(9, 1, "READY", None, "[]")
+    # Legacy snapshot taken, a new note appended, then the process died before enqueue.
+    store.add_member(9, 2, batch_id, json.dumps(_batch_msg(2, text="outside the snapshot")))
+    store.set_batch_state(batch_id, "SUBMITTING")
+    await Batches(gw).process()
+    await Batches(gw).process()
+    task, = gw.store.queued_tasks(workspace_key="dm:9")
+    assert task["text"] == "legacy DM note" and gw.store.queue_count() == 1
+    assert store.get_batch(batch_id)["task_id"] == task["id"]
+    follow_up, = store.open_batches(9)
+    assert follow_up["mode"] == "manual" and [m["message_id"] for m in store.list_members(follow_up["id"])] == [2]
+
+
+@pytest.mark.parametrize("lost_link", [False, True])
+async def test_batches_restart_reconciles_committed_task_and_rescues_only_stranded_members(
+    batch_gateway: _BatchesFakeGateway, lost_link: bool,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, text="already run"))
+    await batches.handle(_batch_msg(3, text="/run"))
+    await batches.process()
+    task = gw.submitted_calls[0]
+    gw.store.complete(task["task_id"], "done")
+    # Reproduce the legacy post-snapshot insert, including a lost acknowledgement/link.
+    with gw.store.storage.db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO upload_members(chat_id, message_id, batch_id, message_json) VALUES(9, 4, ?, ?)",
+            (task["batch_id"], json.dumps(_batch_msg(4, text="not run"))),
+        )
+        if lost_link:
+            conn.execute("UPDATE upload_batches SET state='SUBMITTING', task_id=NULL WHERE id=?", (task["batch_id"],))
+    restarted = Batches(gw)
+    await restarted.process()
+    restarted = Batches(gw)
+    await restarted.process()
+    original = restarted.batch_store.get_batch(task["batch_id"])
+    assert original["state"] == "SUBMITTED" and original["task_id"] == task["task_id"]
+    assert [m["message_id"] for m in restarted.batch_store.list_members(original["id"])] == [2]
+    assert gw.store.queue_count() == 0 and len(gw.submitted_calls) == 1
+    follow_up, = restarted.open_batches()
+    assert follow_up["mode"] == "manual"
+    await restarted.handle(_batch_msg(5, text="/run"))
+    await restarted.process()
+    assert [c["text"] for c in gw.submitted_calls] == ["already run", "not run"]
+    assert gw.store.task(task["task_id"], 9)["status"] == "DONE"
+
+
+async def test_batches_lost_enqueue_reply_cannot_reopen_committed_task(
+    batch_gateway: _BatchesFakeGateway, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, text="once"))
+    await batches.handle(_batch_msg(3, text="/run"))
+    submit = gw.submit_batch_task
+
+    async def lost_reply(*args: Any, **kwargs: Any) -> None:
+        await submit(*args, **kwargs)
+
+    monkeypatch.setattr(gw, "submit_batch_task", lost_reply)
+    await batches.process()
+    assert not batches.open_batches()
+    await batches.handle(_batch_msg(4, text="/run"))
+    await Batches(gw).process()
+    assert len(gw.submitted_calls) == gw.store.queue_count() == 1
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_batches_enqueue_exception_retries_only_uncommitted_work_on_explicit_run(
+    batch_gateway: _BatchesFakeGateway, monkeypatch: pytest.MonkeyPatch, committed: bool,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, file_name="one.txt"))
+    batch_id = batches.open_batches()[0]["id"]
+    await batches.handle(_batch_msg(3, text="/run"))
+    submit = gw.submit_batch_task
+
+    async def failure(*args: Any, **kwargs: Any) -> None:
+        if committed:
+            await submit(*args, **kwargs)
+        raise RuntimeError("simulated enqueue exception")
+
+    monkeypatch.setattr(gw, "submit_batch_task", failure)
+    await batches.process()
+    assert batches.batch_store.get_batch(batch_id)["state"] == ("SUBMITTED" if committed else "ERROR")
+    if not committed:
+        assert "/run" in gw.sent[-1][1]
+    monkeypatch.setattr(gw, "submit_batch_task", submit)
+    restarted = Batches(gw)
+    await restarted.process()
+    assert gw.store.queue_count() == int(committed)
+    await restarted.handle(_batch_msg(4, text="/run"))
+    await restarted.process()
+    assert len(gw.submitted_calls) == gw.store.queue_count() == 1
+    assert gw.downloaded == [2]
+
+
+async def test_batches_independent_processors_claim_one_snapshot(batch_gateway: _BatchesFakeGateway) -> None:
+    gw = batch_gateway
+    first = Batches(gw)
+    await first.handle(_batch_msg(1, text="/batch"))
+    await first.handle(_batch_msg(2, text="one snapshot"))
+    await first.process()
+    await first.handle(_batch_msg(3, text="/run"))
+    async with UnifiedStorage(gw.config.database_path) as other:
+        second = Batches(gw, batch_store=other.batches)
+        await asyncio.gather(first.process(), second.process())
+    assert len(gw.submitted_calls) == gw.store.queue_count() == 1
+
+
+async def test_batches_recovery_cannot_steal_a_live_submission(
+    batch_gateway: _BatchesFakeGateway, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, text="once"))
+    await batches.handle(_batch_msg(3, text="/run"))
+    submit = gw.submit_batch_task
+
+    async def recover_during_enqueue(*args: Any, **kwargs: Any) -> int | None:
+        monkeypatch.setattr(gw, "submit_batch_task", submit)
+        other = Batches(gw)
+        await other.process()
+        return await submit(*args, **kwargs)
+
+    monkeypatch.setattr(gw, "submit_batch_task", recover_during_enqueue)
+    await batches.process()
+    assert len(gw.submitted_calls) == gw.store.queue_count() == 1
+
+
+async def test_batches_competing_workers_and_commands_cannot_reopen_inflight_submission(
+    batch_gateway: _BatchesFakeGateway, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, text="once", file_name="one.txt"))
+    batch_id = batches.open_batches()[0]["id"]
+    await batches.handle(_batch_msg(3, text="/run"))
+    submit = gw.submit_batch_task
+
+    async def during_enqueue(*args: Any, **kwargs: Any) -> int | None:
+        assert await batches.handle(_batch_msg(4, text="/run"))
+        assert await batches.handle(_batch_msg(5, text="/cancel"))
+        assert batches.batch_store.get_batch(batch_id)["state"] == "SUBMITTING"
+        return await submit(*args, **kwargs)
+
+    monkeypatch.setattr(gw, "submit_batch_task", during_enqueue)
+    await asyncio.gather(batches.process(), batches.process())
+    assert gw.downloaded == [2]
+    assert len(gw.submitted_calls) == gw.store.queue_count() == 1
+
+
+async def test_batches_retry_only_the_missing_upload_without_enqueuing_broken_task(
+    batch_gateway: _BatchesFakeGateway,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, file_name="keep.pdf"))
+    await batches.handle(_batch_msg(3, file_name="lost.pdf"))
+    await batches.process()
+    batch_id = batches.open_batches()[0]["id"]
+    lost = batches.batch_store.list_members(batch_id)[1]
+    Path(json.loads(lost["attachments_json"])[0]["path"]).unlink()
+    await batches.handle(_batch_msg(4, text="/run"))
+    await batches.process()
+    assert not gw.submitted_calls and gw.store.queue_count() == 0
+    assert [m["state"] for m in batches.batch_store.list_members(batch_id)] == ["READY", "FAILED"]
+    assert "/run" in gw.edits[-1][-1] and "/cancel" in gw.edits[-1][-1]
+    restarted = Batches(gw)
+    await restarted.handle(_batch_msg(5, text="/run"))
+    await restarted.process()
+    assert gw.downloaded == [2, 3, 3]
+    assert len(gw.submitted_calls) == gw.store.queue_count() == 1
+    assert all(Path(a["path"]).is_file() for a in gw.submitted_calls[0]["attachments"])
+
+
+def test_batches_cleanup_defers_deletion_when_active_references_are_unreadable(
+    batch_gateway: _BatchesFakeGateway,
+) -> None:
+    gw = batch_gateway
+    storage = gw.store.storage
+    gw.config.upload_dir.mkdir()
+    upload = gw.config.upload_dir / "old.bin"
+    upload.write_bytes(b"still needed")
+    batch_id = storage.batches.create_batch(9, "manual")["id"]
+    storage.batches.add_member(9, 2, batch_id, "{}")
+    storage.batches.update_member(9, 2, "READY", None, '[{"path":')
+    future = time.time() + 8 * 86400
+    assert cleanup_expired_uploads(gw.config, storage, now=future) == 0 and upload.is_file()
+    assert storage.tasks.recent_events()[-1]["kind"] == "CLEANUP"
+    assert storage.batches.cancel_batch(batch_id)
+    assert cleanup_expired_uploads(gw.config, storage, now=future) == 1
+
+
+async def test_batches_cleanup_protects_unfinished_references_then_releases_them(
+    batch_gateway: _BatchesFakeGateway, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gw = batch_gateway
+    batches = Batches(gw)
+    storage = gw.store.storage
+    await batches.handle(_batch_msg(1, text="/batch"))
+    await batches.handle(_batch_msg(2, file_name="keep.pdf"))
+    await batches.process()
+    batch_id = batches.open_batches()[0]["id"]
+    member = storage.batches.list_members(batch_id)[0]
+    upload = Path(json.loads(member["attachments_json"])[0]["path"])
+    orphan = upload.with_name("unreferenced.bin")
+    orphan.write_bytes(b"orphan")
+    future = time.time() + 8 * 86400
+
+    def cleanup() -> int:
+        return cleanup_expired_uploads(gw.config, storage, now=future)
+
+    assert cleanup() == 1 and not orphan.exists() and upload.is_file()
+    await batches.handle(_batch_msg(3, text="/run"))
+    assert cleanup() == 0 and upload.is_file()  # SUBMIT
+    submit = gw.submit_batch_task
+
+    async def unavailable(*args: Any, **kwargs: Any) -> None:
+        assert cleanup() == 0 and upload.is_file()  # SUBMITTING
+
+    monkeypatch.setattr(gw, "submit_batch_task", unavailable)
+    await batches.process()
+    assert storage.batches.get_batch(batch_id)["state"] == "ERROR"
+    assert cleanup() == 0 and upload.is_file()
+    monkeypatch.setattr(gw, "submit_batch_task", submit)
+    restarted = Batches(gw)
+    await restarted.handle(_batch_msg(4, text="/run"))
+    await restarted.process()
+    assert gw.downloaded == [2] and gw.store.queue_count() == 1
+    assert cleanup() == 0 and upload.read_bytes() == b"synthetic upload"
+    task = gw.store.claim_next()
+    assert task["attachments"][0]["path"] == str(upload)
+    assert cleanup() == 0 and upload.is_file()
+    gw.store.complete(task["id"], "done")
+    assert cleanup() == 1 and not upload.exists()
+
+    await restarted.handle(_batch_msg(5, text="/batch"))
+    await restarted.handle(_batch_msg(6, file_name="cancelled.pdf"))
+    await restarted.process()
+    await restarted.handle(_batch_msg(7, text="/cancel"))
+    assert cleanup() == 1
 
 
 # ---------------------------------------------------------------------------

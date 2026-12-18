@@ -310,6 +310,17 @@ def clean_build_env(env: Mapping[str, str]) -> dict[str, str]:
     return result
 
 
+def restricted_user_namespaces() -> bool:
+    """A host policy signal, not a verdict on whether any particular command can run."""
+    if sys.platform != "linux":
+        return False
+    try:
+        policy = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        return policy.read_text("ascii").strip() == "1"
+    except (OSError, UnicodeError):
+        return False
+
+
 def check_dependencies() -> None:
     if sys.platform != "linux":
         raise RuntimeError("LINUX_REQUIRED")

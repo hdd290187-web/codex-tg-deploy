@@ -329,6 +329,10 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
     except OSError as exc:
         item(t("diagnose.disk"), t("diagnose.error"), type(exc).__name__)
 
+    from .updater.host import restricted_user_namespaces
+
+    if restricted_user_namespaces():
+        item("AppArmor", t("diagnose.sandbox_check"), t("diagnose.sandbox_notice"))
     tools = ("git", "openssl", "systemctl")
     missing = [dep for dep in tools if not shutil.which(dep)]
     item(

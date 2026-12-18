@@ -532,7 +532,16 @@ async def test_diagnostics_systemd_release_verify_and_error_branches(
         sample.write_text("hi", encoding="utf-8")
         await gw.delivery.register_manual_file(sample, 2002, workspace_key="dm:2002:/tmp")
 
+        from codex_tg.i18n import locale_scope, t
+        from codex_tg.updater import host
+
+        monkeypatch.setattr(host, "restricted_user_namespaces", lambda: True)
+        with locale_scope("en"):
+            english_report, _ = await diagnostics.diagnose(gw.router_ctx)
+            assert "AppArmor" in english_report and t("diagnose.sandbox_notice") in english_report
         report, _repairable = await diagnostics.diagnose(gw.router_ctx)
+        assert t("diagnose.sandbox_notice") in report and t("diagnose.sandbox_notice") not in english_report
+        monkeypatch.setattr(host, "restricted_user_namespaces", lambda: False)
         assert "最新 3.0.2 / Ed25519 验签通过" in report
         assert "配置模板：正常 · 最新 v5 / Ed25519 验签通过" in report
         assert "Telegram Bot API：异常" in report
@@ -542,6 +551,7 @@ async def test_diagnostics_systemd_release_verify_and_error_branches(
         # Config template signed by release_priv (wrong key) MUST fail while Release still passes!
         cfg_sig_bytes = release_priv.sign(cfg_manifest_bytes)
         bad_cfg_report, _ = await diagnostics.diagnose(gw.router_ctx)
+        assert "AppArmor" not in bad_cfg_report
         assert "最新 3.0.2 / Ed25519 验签通过" in bad_cfg_report
         assert "配置模板：异常 · 下载或验签失败：InvalidSignature" in bad_cfg_report
 

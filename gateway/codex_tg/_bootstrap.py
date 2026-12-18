@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import sys
 import time
@@ -19,6 +18,7 @@ from .engine.protocol import AgentEngine
 from .i18n import t, workspace_scope
 from .storage import UnifiedStorage, make_dm_workspace_key
 from .storage.goals import GoalStore
+from .storage.tasks import decode_task_attachments
 from .telegram import TelegramError, clean_filename
 
 if sys.version_info >= (3, 11):
@@ -114,23 +114,32 @@ def build_default_engines(
 def cleanup_expired_uploads(
     config: Config, storage: UnifiedStorage, now: float | None = None
 ) -> int:
-    cutoff = (now or time.time()) - config.upload_retention_days * 86400
+    cutoff = (time.time() if now is None else now) - config.upload_retention_days * 86400
     if not config.upload_dir.exists():
         return 0
-    protected: set[str] = set()
+    protected: set[Path] = set()
     with storage.db.connect() as conn:
+        # One SQLite snapshot covers both sides of TaskStore.enqueue's atomic handoff.
         for row in conn.execute(
-            "SELECT attachments_json FROM tasks WHERE status IN ('QUEUED', 'RUNNING', 'STOPPING')"
+            """
+            SELECT attachments_json FROM tasks WHERE status IN ('RECEIVING', 'QUEUED', 'RUNNING', 'STOPPING')
+            UNION ALL
+            SELECT m.attachments_json FROM upload_batches b JOIN upload_members m ON m.batch_id=b.id
+            WHERE b.state IN ('OPEN', 'ERROR', 'SUBMIT', 'SUBMITTING') AND m.attachments_json IS NOT NULL
+            """
         ):
-            for item in json.loads(str(row[0] or "[]")):
-                if isinstance(item, dict) and item.get("path"):
-                    protected.add(str(Path(str(item["path"])).resolve()))
+            try:
+                protected.update(Path(item["path"]).resolve() for item in decode_task_attachments(row[0]))
+            except (OSError, RuntimeError, ValueError):
+                # An incomplete reference set cannot establish that a file is unused.
+                storage.tasks.add_event("CLEANUP", "Upload cleanup deferred due to unreadable attachment references")
+                return 0
     removed = 0
     paths = sorted(config.upload_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True)
     for path in paths:
         try:
             if path.is_symlink() or path.is_file():
-                if str(path.resolve()) in protected:
+                if path.resolve() in protected:
                     continue
                 if path.stat(follow_symlinks=False).st_mtime < cutoff:
                     path.unlink()

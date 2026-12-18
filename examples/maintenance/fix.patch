@@ -1,0 +1,6 @@
+--- a/labels.py
++++ b/labels.py
+@@ -6,2 +6,2 @@
+     """Return sorted, unique, non-empty labels from a comma-separated field."""
+-    return sorted({part.strip() for part in value.split(",")})
++    return sorted({part.strip() for part in value.split(",") if part.strip()})

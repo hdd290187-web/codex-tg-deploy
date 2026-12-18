@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="{{ locale }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="demo-token" content="{{ csrf }}">
+  <meta name="color-scheme" content="light dark">
+  <title>{{ tr.title }} · Codex TG Demo</title>
+  <link rel="icon" href="/mark.svg"><link rel="stylesheet" href="/demo.css">
+  <script defer src="/demo.js"></script>
+</head>
+<body>
+  <header><div class="bar">
+    <span class="wordmark"><img src="/mark.svg" width="32" height="32" alt="">Codex TG</span>
+    <span class="pill" data-short="{{ tr.demo }}">{{ tr.brand }}</span>
+    <a class="language" href="/?lang={{ 'en' if locale == 'zh-CN' else 'zh-CN' }}" hreflang="{{ 'en' if locale == 'zh-CN' else 'zh-CN' }}">{{ tr.language }}</a>
+    <button id="stop" data-confirm="{{ tr.confirm }}">{{ tr.stop }}</button>
+  </div></header>
+  <main>
+    <div id="offline" class="alert" role="alert" hidden>{{ tr.disconnect }} <button id="retry">{{ tr.retry }}</button></div>
+    <div id="end" hidden><h1>{{ tr.stopped }}</h1><p>{{ tr.close }}</p></div>
+    <div id="workspace">
+      <section class="intro"><h1>{{ tr.title }}</h1><p>{{ tr.intro }}</p></section>
+      <div class="grid">
+        <div class="column">
+          <section class="panel compose">
+            <div class="row"><h2>{{ tr.taskLabel }}</h2><span id="state" class="badge" role="status" data-idle="{{ tr.waiting }}" data-queued="{{ tr.queued }}" data-running="{{ tr.started }}" data-done="{{ tr.finished }}" data-error="{{ tr.failure }}">{{ tr.waiting }}</span></div>
+            <div class="repo"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 19V5a1 1 0 0 1 1-1h6l3 3h7a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1Z"/></svg>sample / labels.py</div>
+            <p class="message" data-prompt="{{ tr.prompt }}">{{ tr.prompt }}</p>
+            <p id="original-language" role="note" hidden>{{ tr.originalLanguage }}</p>
+            <button class="primary" id="run" disabled>{{ tr.run }} <span aria-hidden="true">↗</span></button>
+            <p id="failed" class="alert" role="alert" hidden>{{ tr.error }}</p>
+          </section>
+          <section class="panel"><h2>{{ tr.steps }}</h2>
+            <ol id="steps">{% for id in ['process','before','patch','after'] %}<li data-step="{{ id }}"><span class="bullet" aria-hidden="true">{{ loop.index }}</span>{{ tr[id] }}<span class="outcome"></span></li>{% endfor %}</ol>
+            <div class="card"><h3>{{ tr.progress }} <span class="demo">{{ tr.demo }}</span></h3><pre id="telegram">{{ tr.empty }}</pre></div>
+          </section>
+        </div>
+        <section class="panel results" aria-labelledby="resultTitle">
+          <div class="row"><h2 id="resultTitle">{{ tr.evidence }}</h2><code>unittest</code></div>
+          <div id="panes">{% for phase in ['before','after'] %}
+            <div class="metric" id="{{ phase }}"><span>{{ tr[phase + 'Tag'] }}</span><strong data-failing="{{ tr.failing }}" data-passed="{{ tr.passed }}">—</strong></div>
+          {% endfor %}</div>
+          <div id="blank"><svg viewBox="0 0 80 65" width="80" height="65" fill="none" aria-hidden="true"><rect x="8" y="7" width="64" height="49" rx="8" stroke="currentColor" stroke-width="2"/><path d="M8 19h64M22 30l7 6-7 6m13 0h14" stroke="currentColor" stroke-width="2.8" stroke-linejoin="round"/><circle cx="16" cy="13" r="1.7" fill="currentColor"/><circle cx="22" cy="13" r="1.7" fill="currentColor"/></svg><p>{{ tr.noResults }}</p></div>
+          <div id="changes" hidden><div class="row"><h3>{{ tr.changes }}</h3><small>{{ tr.file }}</small></div><pre id="patch" tabindex="0" aria-label="{{ tr.diffHint }}"></pre></div>
+          <details id="logs" hidden><summary>{{ tr.log }}</summary><pre id="log" tabindex="0"></pre></details>
+          <p id="reply" aria-label="{{ tr.reply }}" hidden></p>
+          <div class="download" hidden><div class="row"><strong>{{ tr.summary }}</strong><a href="/report.txt" id="report" class="primary" download>{{ tr.download }} <span aria-hidden="true">↓</span></a></div><code id="digest"></code></div>
+        </section>
+      </div>
+      <aside>{{ tr.privacy }} {{ tr.cleanup }}</aside>
+      <footer>Codex TG · v{{ version }}<span>{{ tr.stamp }} #{{ manifest }}</span></footer>
+    </div>
+  </main>
+</body>
+</html>

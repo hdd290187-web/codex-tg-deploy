@@ -1,5 +1,6 @@
 # Local environments and generated files
 .venv/
+.venv-demo/
 venv/
 node_modules/
 __pycache__/

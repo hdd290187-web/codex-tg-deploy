@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
-
-OS_CSV="ubuntu:22.04,ubuntu:24.04,debian:12"
-SCENARIOS_CSV="A,B,C,D,E,F,G,H"
+OS_LIST=(ubuntu:22.04 ubuntu:24.04 debian:12)
+SCENARIO_LIST=(A B C D E F G H)
+CLAUDE_VERSION=2.1.332
 WORK_DIR=""
 DIRECT_UPSTREAM=0
 KEEP_WORK_DIR=0
-RUN_ID="$$-$(date -u +%s)"
 
 BUILT_IMAGES=()
 ACTIVE_CONTAINER=""
@@ -19,8 +16,9 @@ usage() {
 Usage: run_matrix.sh [options]
 
 Options:
-  --os <csv>            Comma-separated base OS images (default: ubuntu:22.04,ubuntu:24.04,debian:12)
-  --scenarios <csv>     Comma-separated scenarios from A,B,C,D,E,F,G,H (default: A,B,C,D,E,F,G,H)
+  --os <csv>            Select from ubuntu:22.04,ubuntu:24.04,debian:12 (default: all)
+  --scenarios <csv>     Select from A,B,C,D,E,F,G,H (default: all)
+  --claude-version <v>  Exact Claude release X.Y.Z (default: 2.1.332)
   --work-dir <path>     Temporary working directory (default: /tmp/codex-tg-v3-matrix-XXXXXX)
   --direct-upstream     Disable shared asset cache; download upstream HTTPS in all scenarios
   --keep-work-dir       Do not delete the working directory on exit (debugging only)
@@ -28,20 +26,36 @@ Options:
 USAGE
 }
 
+invalid_value() {
+    printf 'Missing or invalid value for %s. See --help.\n' "$1" >&2
+    exit 2
+}
+
+# Validate the entire argument before read can discard a trailing comma or a second line.
+valid_csv() {
+    local pattern="^[[:blank:]]*$2([[:blank:]]*,[[:blank:]]*$2)*[[:blank:]]*$"
+    [[ $1 =~ $pattern ]]
+}
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --os)
-            [ $# -ge 2 ] || { printf 'Missing value for --os\n' >&2; exit 2; }
-            OS_CSV="$2"
+            valid_csv "${2-}" '(ubuntu:22\.04|ubuntu:24\.04|debian:12)' || invalid_value --os
+            IFS=',' read -r -a OS_LIST <<<"${2//[[:blank:]]/}"
             shift 2
             ;;
         --scenarios)
-            [ $# -ge 2 ] || { printf 'Missing value for --scenarios\n' >&2; exit 2; }
-            SCENARIOS_CSV="$2"
+            valid_csv "${2-}" '[A-H]' || invalid_value --scenarios
+            IFS=',' read -r -a SCENARIO_LIST <<<"${2//[[:blank:]]/}"
+            shift 2
+            ;;
+        --claude-version)
+            [[ ${2-} =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || invalid_value --claude-version
+            CLAUDE_VERSION="$2"
             shift 2
             ;;
         --work-dir)
-            [ $# -ge 2 ] || { printf 'Missing value for --work-dir\n' >&2; exit 2; }
+            [[ ${2-} =~ [^[:space:]] && $2 != -* && $2 != *[[:cntrl:]]* ]] || invalid_value --work-dir
             WORK_DIR="$2"
             shift 2
             ;;
@@ -58,12 +72,16 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         *)
-            printf 'Unknown option: %s\n' "$1" >&2
-            usage >&2
+            printf 'Unknown option. See --help.\n' >&2
             exit 2
             ;;
     esac
 done
+
+EXPECTED_COUNT=$((${#OS_LIST[@]} * ${#SCENARIO_LIST[@]}))
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
+RUN_ID="$$-$(date -u +%s)"
 
 cleanup() {
     set +e
@@ -120,16 +138,14 @@ PREPARE_ARGS=(
     --output "$WORK_DIR/matrix"
     --repo-root "$REPO_ROOT"
     --cache-port 18080
+    --claude-version "$CLAUDE_VERSION"
 )
 if [ "$DIRECT_UPSTREAM" -eq 1 ]; then
     PREPARE_ARGS+=(--direct-upstream)
 fi
 
-printf '[matrix] Preparing signed candidate, synthetic patch and historical v3.2.0 releases and upstream components.json...\n'
+printf '[matrix] Preparing signed candidate, synthetic patch, historical v3.2.0 and Claude %s...\n' "$CLAUDE_VERSION"
 "$HOST_PYTHON" "${PREPARE_ARGS[@]}"
-
-IFS=',' read -r -a OS_LIST <<<"$OS_CSV"
-IFS=',' read -r -a SCENARIO_LIST <<<"$SCENARIOS_CSV"
 
 RESULT_OS=()
 RESULT_SCENARIO=()
@@ -139,8 +155,6 @@ PASSED_COUNT=0
 FAILED_COUNT=0
 
 for os_image in "${OS_LIST[@]}"; do
-    os_image=$(printf '%s' "$os_image" | tr -d '[:space:]')
-    [ -n "$os_image" ] || continue
     slug=$(slugify "$os_image")
     base_tag="codex-tg-v3-matrix-base-${slug}-${RUN_ID}"
     ctx_dir="$WORK_DIR/docker-${slug}"
@@ -158,9 +172,6 @@ EOF
     docker build -q -t "$base_tag" "$ctx_dir" >/dev/null
 
     for scenario in "${SCENARIO_LIST[@]}"; do
-        scenario=$(printf '%s' "$scenario" | tr -d '[:space:]')
-        [ -n "$scenario" ] || continue
-
         container_name="codex-tg-v3-matrix-run-${RUN_ID}-${slug}-${scenario}"
         case_log="$WORK_DIR/logs/${slug}-${scenario}.log"
         start_ts=$(date +%s)
@@ -224,4 +235,8 @@ done
 printf '==========================================================\n'
 printf 'Total: %s | Passed: %s | Failed: %s\n' "$TOTAL_COUNT" "$PASSED_COUNT" "$FAILED_COUNT"
 
+if (( TOTAL_COUNT == 0 || TOTAL_COUNT != EXPECTED_COUNT )); then
+    printf 'Incomplete matrix: expected %s cases, ran %s.\n' "$EXPECTED_COUNT" "$TOTAL_COUNT" >&2
+    exit 1
+fi
 [ "$FAILED_COUNT" -eq 0 ]

@@ -41,6 +41,12 @@ def submit_challenge(port: int, challenge: bytes) -> None:
             raise RuntimeError("Local binding fixture refused the request")
 
 
+def read_challenge(transcript: bytes) -> bytes | None:
+    # A PTY read may end mid-command. Wait for a delimiter outside the URL-safe alphabet.
+    match = re.search(rb"/start ([A-Za-z0-9_-]{24})(?=[^A-Za-z0-9_-])", transcript)
+    return match[1] if match else None
+
+
 def interactive_install(port: int) -> None:
     import pty
 
@@ -66,9 +72,9 @@ def interactive_install(port: int) -> None:
                         os.write(master, token + b"\n")
                         sent = True
                     if sent and not bound:
-                        prompt = re.search(rb"/start ([A-Za-z0-9_-]{24})\b", transcript)
-                        if prompt:
-                            submit_challenge(port, prompt[1])
+                        challenge = read_challenge(transcript)
+                        if challenge:
+                            submit_challenge(port, challenge)
                             bound = True
                 if token in transcript:
                     raise RuntimeError("A synthetic credential was echoed by the terminal")

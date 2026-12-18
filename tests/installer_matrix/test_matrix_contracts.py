@@ -9,9 +9,33 @@ import subprocess
 from pathlib import Path
 
 import check_source_binding as binding
+import prepare_matrix
 import pytest
 
+from codex_tg.updater.config_init import validate_bot_identity
+from codex_tg.updater.migrate_helper import parse_env_file
+from codex_tg.updater.models import UpdaterPaths
+
 MATRIX = Path(__file__).resolve().parent
+
+
+def test_legacy_overwrite_rotates_the_same_bot_without_assuming_an_unknown_identity(tmp_path: Path) -> None:
+    paths = UpdaterPaths(root=tmp_path / "app", codex_home=tmp_path / "home", env_file=tmp_path / "gateway.env")
+    paths.current.mkdir(parents=True)
+    (paths.current / "VERSION").write_text("2.4.1\n", encoding="ascii")
+    claim = {"telegram_bot_token": "123456789:rotated", "allowed_user_id": 101, "allowed_chat_id": 101}
+    # The legacy installation exists, but an empty environment cannot establish ownership.
+    with pytest.raises(RuntimeError, match="BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION"):
+        validate_bot_identity(claim, {}, paths)
+    prepare_matrix.write_claim_fixtures(tmp_path, claim)
+    previous = parse_env_file(tmp_path / "overwrite.env")
+    replacement = json.loads((tmp_path / "claim-template.json").read_bytes())
+    assert replacement == claim
+    assert previous["TELEGRAM_BOT_TOKEN"] != replacement["telegram_bot_token"]
+    assert previous["ALLOWED_USER_ID"] == previous["ALLOWED_CHAT_ID"] == "101"
+    validate_bot_identity(replacement, previous, paths)
+    with pytest.raises(RuntimeError, match="BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION"):
+        validate_bot_identity({**claim, "telegram_bot_token": "987654321:different"}, previous, paths)
 
 
 @pytest.mark.parametrize("language", ["en", "zh-CN"])

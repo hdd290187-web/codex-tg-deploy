@@ -84,6 +84,7 @@ sudo python3 -I installer/self_host.py rollback --accept-rollback
 
 | Symptom | Safe next step |
 | --- | --- |
+| `BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION` | The installed Bot and the new claim differ, or the old identity cannot be verified. Keep the existing service and inbox intact. Check the original environment against its protected backup locally. Use a rotated token for that same Bot or give a different Bot a separate installation. Never post tokens or erase the inbox to get past this check. |
 | No reply or `409` | Confirm the dedicated Bot, owner and private chat. Check for another poller or webhook. Use the [separate verification and takeover steps](../installer/README.md). Never remove a webhook automatically. |
 | `401`, `403` or unknown model | Check the selected engine, service-user login and exact provider. Refresh `/models` or enter a known model ID. A successful discovery request does not prove inference is authorized. |
 | Interrupted task or missing file | Inspect `/tasks` and the project first. `/retry` can repeat side effects. A failed file delivery can be retried via `/files` without rerunning the task. |

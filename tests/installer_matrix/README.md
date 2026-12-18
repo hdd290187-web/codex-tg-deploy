@@ -6,14 +6,18 @@
 
 | Case | Evidence / 验证目标 |
 | --- | --- |
-| A | Fresh signed install, direct upstream, one-use claim, CLI login, reinstall with both engines and no new credentials, no webhook deletion, authenticated socket request and replay rejection, uninstall and resume / 签名首装、单次领取、CLI 登录、空凭据重装保留双引擎、零自动接管、鉴权触发、拒绝重放、卸载与恢复 |
-| B | Legacy overwrite, proxy retirement, personal file digests and strict access rules / 遗留覆盖、移除旧代理、个人文件摘要、只读和拒绝规则 |
-| C | Reject modified Gateway and component signatures or archive digest, including via the socket / 篡改签名和摘要拦截，包括套接字触发 |
+| A | Fresh signed install, direct upstream, one-use claim, CLI login mode, both engines retained without new credentials, webhook unchanged, uninstall and resume. Real systemd also checks the update socket and replay rejection / 签名首装、直连上游、单次领取、CLI 登录模式、空凭据重装保留双引擎、保留 webhook、卸载与恢复。真实 systemd 另测更新套接字和重放拒绝 |
+| B | Legacy overwrite, same-Bot token rotation, proxy retirement, personal file digests and strict access rules / 遗留覆盖、同一 Bot 轮换令牌、移除旧代理、个人文件摘要、只读和拒绝规则 |
+| C | Reject altered Gateway and component signatures or archive digest. Real systemd also exercises the update socket / 拒绝被修改的网关签名、组件签名或包摘要。真实 systemd 另测套接字触发 |
 | D | Fail both self-tests and reject a ready patch after switching / 双自检故障和补丁实际切换后故障回退 |
 | E | 2.4.1 fixture, offline abort, rollback, schema 6 and workspace history / 旧库样本、断网、回退、工作区历史 |
 | F | Historical 3.2.0 installer and Gateway, permission migration, separate old and managed backup keys, restore with legacy history, rollback / 真实历史版本升级、密钥隔离、新备份恢复、保留越界历史和回退 |
-| G | Source-only Codex installation, official API, webhook consent, mode revocation, local credential rotation, signed upgrade, rollback and reactivation / 源码单机、官方 API、接管确认、撤权、本机轮换、签名升级、回退、卸载与重新启用 |
+| G | Source-only Codex installation with a synthetic key for the official endpoint, webhook consent, mode revocation, signed upgrade, rollback and reactivation. Real systemd also checks credential rotation on the host / 源码单机、官方端点配置与合成密钥、接管确认、撤权、签名升级、回退与重新启用。真实 systemd 另测本机换绑 |
 | H | Interactive source installation, hidden Bot token, private challenge and durable polling cursor across restart / 终端首装、隐藏令牌、私聊绑定与重启后的消息消费位置 |
+
+Login and API checks here cover configuration and local readiness. No personal account is signed in, no live Telegram call is made and no model inference is requested.
+
+这里的登录与 API 检查只验证配置和本地就绪状态。测试不登录个人账户，不调用真实 Telegram，也不请求模型推理。
 
 ## Reproduce the same inputs / 复用相同的测试输入
 

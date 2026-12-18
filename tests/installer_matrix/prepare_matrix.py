@@ -392,6 +392,21 @@ def _build_cached_components(
     return cached
 
 
+def write_claim_fixtures(fixtures_dir: Path, claim_template: dict[str, Any]) -> None:
+    """Use a different token for the same synthetic Bot in the 2.4.1 overwrite case."""
+    bot_id = claim_template["telegram_bot_token"].split(":", 1)[0]
+    if not re.fullmatch(r"[1-9][0-9]{0,15}", bot_id):
+        raise ValueError("Invalid fixture Bot ID")
+    previous = (
+        f'TELEGRAM_BOT_TOKEN="{bot_id}:matrix-legacy-overwrite"\n'
+        f'ALLOWED_USER_ID={int(claim_template["allowed_user_id"])}\n'
+        f'ALLOWED_CHAT_ID={int(claim_template["allowed_chat_id"])}\n'
+    )
+    (fixtures_dir / "overwrite.env").write_text(previous, encoding="ascii", newline="\n")
+    claim_path = fixtures_dir / "claim-template.json"
+    claim_path.write_text(json.dumps(claim_template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
 def prepare_matrix(
     output_dir: Path,
     *,
@@ -497,8 +512,7 @@ def prepare_matrix(
         "claude_config_template": render_claude_settings(),
         "claude_config_template_version": 1,
     }
-    claim_path = fixtures_dir / "claim-template.json"
-    claim_path.write_text(json.dumps(claim_template, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_claim_fixtures(fixtures_dir, claim_template)
 
     metadata: dict[str, Any] = {
         "candidate_version": version,

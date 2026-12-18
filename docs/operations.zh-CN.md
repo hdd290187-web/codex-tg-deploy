@@ -84,6 +84,7 @@ sudo python3 -I installer/self_host.py rollback --accept-rollback
 
 | 现象 | 建议操作 |
 | --- | --- |
+| `BOT_ID_CONFLICT_REQUIRES_MANUAL_MIGRATION` | 新旧 Bot 不一致，或无法确认旧身份。保留现有服务和收件箱，在主机上将原环境文件与受保护的备份核对。轮换时请用同一 Bot 的新令牌。新 Bot 请单独安装。不要公开令牌或清空收件箱来绕过检查。 |
 | 没有回复或 `409` | 核对专用 Bot、所有者和私聊。排查重复轮询和现有 webhook。按[独立验证与接管步骤](../installer/README.zh-CN.md)操作，避免自动删除 webhook。 |
 | `401`、`403` 或模型未知 | 核对当前引擎、服务账户登录和准确端点。刷新 `/models` 或手工输入已知模型 ID。能查询模型列表并不代表拥有推理权限。 |
 | 任务中断或收不到文件 | 先检查 `/tasks` 和项目变更。`/retry` 可能重复原操作。仅文件投递失败时，用 `/files` 重新发送即可。 |

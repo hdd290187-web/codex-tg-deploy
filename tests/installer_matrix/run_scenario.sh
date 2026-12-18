@@ -364,12 +364,15 @@ assert_no_secrets_leaked() {
     health_json=$(curl -fsS --noproxy '*' "http://127.0.0.1:17654/health" 2>/dev/null || true)
 
     DEP_JSON="$dep_json" HEALTH_JSON="$health_json" CLAIM_TOKEN="$claim_token" python3 - "$@" <<'PY'
-import json, os, pathlib, sys
+import json, os, pathlib, shlex, sys
 
-meta = json.loads(pathlib.Path("/matrix-data/fixtures/metadata.json").read_text(encoding="utf-8"))
+fixtures = pathlib.Path("/matrix-data/fixtures")
+previous = dict(line.split("=", 1) for line in (fixtures / "overwrite.env").read_text().splitlines())
+meta = json.loads((fixtures / "metadata.json").read_text(encoding="utf-8"))
 dep = json.loads(os.environ["DEP_JSON"])
 secrets = [
     str(meta.get("telegram_bot_token", "")),
+    shlex.split(previous["TELEGRAM_BOT_TOKEN"])[0],
     str(dep.get("installation_token") or ""),
     str(os.environ.get("CLAIM_TOKEN") or ""),
 ]
@@ -532,7 +535,8 @@ PY
 run_scenario_b() {
     log "Running Scenario B: Reinstall over legacy v2.4.1, preserve user data, clean legacy proxy units"
 
-    # 1. Seed legacy v2.4.1 Gateway and proxy units/drop-in, then start via fake-systemctl
+    # 1. Make the existing Bot identity explicit before starting the legacy Gateway.
+    install -m 0600 /matrix-data/fixtures/overwrite.env /etc/codex-tg.env
     mkdir -p /opt/codex-tg/releases/2.4.1 /opt/codex-tg/data /etc/systemd/system/codex-tg.service.d /opt/codex-tg-proxy
     printf '2.4.1\n' >/opt/codex-tg/releases/2.4.1/VERSION
     cat >/opt/codex-tg/releases/2.4.1/legacy_gateway.py <<'PY'
@@ -565,6 +569,7 @@ Description=Legacy Codex Telegram Gateway 2.4.1
 [Service]
 Type=simple
 WorkingDirectory=/
+EnvironmentFile=/etc/codex-tg.env
 ExecStart=/usr/bin/python3 /opt/codex-tg/current/legacy_gateway.py
 UNIT
 
@@ -650,7 +655,7 @@ TOML
     )
     snapshot_hashes /tmp/scenario-b-preserved.json "${preserved_files[@]}"
 
-    # 4. Run v3.0 install.sh over legacy installation
+    # 4. Overwrite with a rotated token for the same Bot.
     install_from_center "${CANDIDATE}" /tmp/scenario-b-install.log || {
         diagnostic_tail /tmp/scenario-b-install.log >&2
         fail "Scenario B install.sh exited non-zero"
@@ -688,7 +693,7 @@ TOML
     verify_hashes /tmp/scenario-b-preserved.json
     grep -qx 'UNRELATED_CUSTOM=keep-me' /root/.codex/.env || fail "UNRELATED_CUSTOM=keep-me lost from .env"
     /opt/codex-tg/current/.venv/bin/python -I -B - <<'PY'
-import json, pathlib, tomlkit
+import json, pathlib, shlex, tomlkit
 root = pathlib.Path('/opt/codex-tg')
 config = pathlib.Path('/var/lib/codex-tg/.codex/config.toml')
 assert tomlkit.loads(config.read_text())['sandbox_mode'] == 'read-only'
@@ -698,9 +703,17 @@ for path in [config, *(root / 'data').rglob('*')]:
         assert b'private-legacy-canary' not in path.read_bytes(), 'B exposed a private legacy file'
 receipt = json.loads((root / 'installation.json').read_bytes())
 saved = root / 'backups' / receipt['previous']
+fixtures = pathlib.Path('/matrix-data/fixtures')
+assert (saved / 'environment').read_bytes() == (fixtures / 'overwrite.env').read_bytes()
+claim = json.loads((fixtures / 'claim-template.json').read_bytes())
+active = dict(line.split('=', 1) for line in pathlib.Path('/etc/codex-tg.env').read_text().splitlines() if '=' in line)
+assert shlex.split(active['TELEGRAM_BOT_TOKEN']) == [claim['telegram_bot_token']]
+assert shlex.split(active['ALLOWED_USER_ID']) == [str(claim['allowed_user_id'])]
+assert shlex.split(active['ALLOWED_CHAT_ID']) == [str(claim['allowed_chat_id'])]
 assert (saved / 'legacy-config.toml').read_bytes() == pathlib.Path('/root/.codex/config.toml').read_bytes()
 assert (saved / 'data/permission-backups/legacy.toml').read_text().strip() == 'private-legacy-canary'
 PY
+    log "B rotated the same Bot token, retained its owner and backed up the prior environment"
     log "B preserved 8 personal files, read-only and deny rules, without copying private configuration"
 
     # 7. Administrator snapshots live outside both the personal and service home.

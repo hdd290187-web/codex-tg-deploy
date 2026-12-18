@@ -8,9 +8,11 @@ message ID), while side-effect commands (``/`` commands, ``callback_query``, and
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import sqlite3
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .config_files import atomic_write
+from .i18n import t
 from .storage import InboxBatchItem, InboxStore, StorageDB, UnifiedStorage
 
 LOG = logging.getLogger("codex_tg.inbox")
@@ -50,17 +53,17 @@ def _resolve_inbox_store(gateway: Any, explicit: InboxStore | None) -> InboxStor
 
 def _load_or_create_key(path: Path) -> bytes:
     if path.is_symlink():
-        raise ValueError("Inbox 密钥不能是符号链接")
+        raise ValueError(t("inbox.symlink"))
     if not path.exists():
         atomic_write(path, os.urandom(KEY_SIZE))
     if path.is_symlink():
-        raise ValueError("Inbox 密钥不能是符号链接")
-    if not path.is_file():
-        raise ValueError("Inbox 密钥必须是普通文件")
+        raise ValueError(t("inbox.symlink"))
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError(t("inbox.file"))
     os.chmod(path, 0o600)
     key = path.read_bytes()
     if len(key) != KEY_SIZE:
-        raise ValueError(f"Inbox 密钥长度无效：需要 {KEY_SIZE} 字节")
+        raise ValueError(t("inbox.key_size", size=KEY_SIZE))
     return key
 
 
@@ -83,6 +86,13 @@ class Inbox:
         )
         self.cipher = AESGCM(_load_or_create_key(self.key_path))
         self.store.recover_processing()
+        self._ready = asyncio.Event()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def _notify(self, count: int) -> int:
+        if count and self._loop is not None and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._ready.set)
+        return count
 
     def _is_allowed(self, update: Mapping[str, Any]) -> bool:
         query = update.get("callback_query")
@@ -98,7 +108,12 @@ class Inbox:
         if not isinstance(msg, Mapping) or not msg:
             return False
         text = str(msg.get("text") or msg.get("caption") or "")
-        if text.lstrip().startswith("/"):
+        # A reply can steer a live turn. Replaying it when the card no longer
+        # exists would turn it into a new task. File admission can also have
+        # batch side effects that cannot be inferred from the current state.
+        if text.lstrip().startswith("/") or any(
+            msg.get(field) for field in ("reply_to_message", "document", "photo", "video", "audio", "media_group_id")
+        ):
             return False
         return not bool(getattr(self.g, "pending_input", None))
 
@@ -112,14 +127,14 @@ class Inbox:
     def decrypt_update(self, update_id: int, payload: bytes | None) -> dict[str, Any]:
         """Decrypt and authenticate an encrypted update bound to ``update_id``."""
         if not payload or len(payload) < MIN_PAYLOAD_SIZE:
-            raise ValueError("入站加密负载缺失或长度无效")
+            raise ValueError(t("inbox.payload"))
         nonce = payload[:NONCE_SIZE]
         ciphertext = payload[NONCE_SIZE:]
         aad = str(int(update_id)).encode("ascii")
         plaintext = self.cipher.decrypt(nonce, ciphertext, aad)
         parsed = json.loads(plaintext.decode("utf-8"))
         if not isinstance(parsed, dict):
-            raise ValueError("入站更新内容必须是 JSON 对象")
+            raise ValueError(t("inbox.object"))
         return parsed
 
     def _prepare_batch(
@@ -143,14 +158,14 @@ class Inbox:
         if not updates:
             return 0
         items, next_offset = self._prepare_batch(updates)
-        return self.store.enqueue_batch(items, next_offset)
+        return self._notify(self.store.enqueue_batch(items, next_offset))
 
     async def areceive(self, updates: Sequence[Mapping[str, Any]]) -> int:
         """Asynchronously persist a batch of Telegram updates without blocking the loop."""
         if not updates:
             return 0
         items, next_offset = self._prepare_batch(updates)
-        return await self.store.aenqueue_batch(items, next_offset)
+        return self._notify(await self.store.aenqueue_batch(items, next_offset))
 
     async def adispatch_one(self) -> bool:
         """Claim and dispatch the oldest ``RECEIVED`` update once.
@@ -165,7 +180,8 @@ class Inbox:
         try:
             update = self.decrypt_update(uid, record.payload)
             replayable = self._is_replayable(update)
-            await self.store.amark_processing(uid, replayable=replayable)
+            if not await self.store.amark_processing(uid, replayable=replayable):
+                return True  # A concurrent reader already claimed the row.
             query = update.get("callback_query")
             msg = update.get("message")
             if isinstance(query, dict) and query:
@@ -182,10 +198,23 @@ class Inbox:
 
     async def dispatch(self) -> None:
         """Continuously dispatch durable inbox updates until ``stop_event`` is set."""
-        while not self.g.stop_event.is_set():
-            processed = await self.adispatch_one()
-            if not processed:
-                await asyncio.sleep(0.25)
+        self._loop = asyncio.get_running_loop()
+        try:
+            while not self.g.stop_event.is_set():
+                # Clear first. A commit between this read and wait() sets the event,
+                # so no wake-up is lost. Also sweep on a timer after external repairs.
+                self._ready.clear()
+                try:
+                    if await self.adispatch_one():
+                        continue
+                except sqlite3.OperationalError as exc:
+                    LOG.warning("Unable to read the inbox: %s", type(exc).__name__)
+                    await asyncio.sleep(1)
+                    continue
+                with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                    await asyncio.wait_for(self._ready.wait(), 15)
+        finally:
+            self._loop = None
 
     def summary(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.store.summary(limit=limit)
@@ -195,11 +224,11 @@ class Inbox:
 
     def retry(self, uid: int) -> int:
         """Re-queue an ``UNCERTAIN`` update only when marked ``replayable=1``."""
-        return self.store.retry_replayable(int(uid))
+        return self._notify(self.store.retry_replayable(int(uid)))
 
     async def aretry(self, uid: int) -> int:
         """Asynchronously re-queue a replayable ``UNCERTAIN`` update."""
-        return await self.store.aretry_replayable(int(uid))
+        return self._notify(await self.store.aretry_replayable(int(uid)))
 
     def recover_processing(self) -> int:
         """Recover updates left in ``PROCESSING`` after an unclean restart."""

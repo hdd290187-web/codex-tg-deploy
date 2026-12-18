@@ -9,14 +9,16 @@ import secrets
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
 from .activity import acquire_activity
 from .artifacts import ArtifactError, Artifacts
+from .boundaries import scoped_directory
 from .credentials import atomic_json
-from .storage import UnifiedStorage
+from .i18n import t, workspace_scope
+from .storage import UnifiedStorage, make_dm_workspace_key, make_topic_workspace_key
 from .telegram import TelegramDeliveryUncertain
 from .ui.formatters import Sanitizer
 
@@ -63,22 +65,27 @@ if sys.platform == "win32":
     ]
     _win_kernel32.UnlockFileEx.restype = wintypes.BOOL
 
-FILE_STATES: dict[str, str] = {
-    "READY": "已生成，等待发送",
-    "SENDING": "文件发送中",
-    "DELIVERED": "文件交付成功",
-    "FAILED": "文件交付失败",
-    "UNKNOWN": "发送结果待确认",
-}
-TASK_STATES: dict[str, str] = {
-    "QUEUED": "排队中",
-    "RUNNING": "执行中",
-    "STOPPING": "正在中断",
-    "DONE": "执行完成",
-    "ERROR": "执行失败",
-    "INTERRUPTED": "已中断",
-    "CANCELLED": "已取消",
-}
+class _StateLabels(Mapping[str, str]):
+    """Compatibility lookup, rendered in the calling task's locale."""
+
+    def __init__(self, namespace: str, states: tuple[str, ...]) -> None:
+        self.namespace = namespace
+        self.states = states
+
+    def __getitem__(self, key: str) -> str:
+        if key not in self.states:
+            raise KeyError(key)
+        return t(f"{self.namespace}.state.{key}")
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.states)
+
+    def __len__(self) -> int:
+        return len(self.states)
+
+
+FILE_STATES = _StateLabels("files", ("READY", "SENDING", "DELIVERED", "FAILED", "UNKNOWN"))
+TASK_STATES = _StateLabels("tasks", ("QUEUED", "RUNNING", "STOPPING", "DONE", "ERROR", "INTERRUPTED", "CANCELLED"))
 
 
 def is_updater_locked(path: Path) -> bool:
@@ -157,9 +164,11 @@ class DeliveryService:
         stop_event: asyncio.Event | None = None,
         chunk_size: int | None = None,
         delivery_token: str | None = None,
+        workspace_root: Path | None = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.database_path = Path(database_path)
+        self.workspace_root = workspace_root
         self.storage = storage
         self.telegram = telegram
         self.allowed_chat_id = int(allowed_chat_id)
@@ -184,8 +193,9 @@ class DeliveryService:
         return {
             "command": sys.executable,
             "args": [
-                "-m",
-                "codex_tg.delivery",
+                "-I", "-B", "-X", "utf8", "-c",
+                "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module('codex_tg.delivery',run_name='__main__')",
+                str(Path(__file__).resolve().parents[1]),
                 str(self.data_dir),
                 str(self.database_path),
                 engine,
@@ -193,7 +203,7 @@ class DeliveryService:
                 str(self.allowed_user_id),
             ],
             "env": {
-                "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+                **({"CODEX_TG_WORKSPACE_ROOT": str(self.workspace_root)} if self.workspace_root is not None else {}),
                 "CODEX_TG_DELIVERY_TOKEN": self.delivery_token,
             },
         }
@@ -215,7 +225,7 @@ class DeliveryService:
         cid = int(chat_id)
         if cid == self.allowed_chat_id:
             return True
-        return self.storage.sessions.is_group_authorized(cid)
+        return self.storage.sessions.is_group_authorized(cid, self.allowed_user_id)
 
     # ------------------------------------------------------------------
     # Multi-topic concurrent delivery-context.json registry
@@ -271,6 +281,7 @@ class DeliveryService:
         with self._context_lock:
             self._active_tasks[tid] = entry
             self._write_context_locked()
+        self.notify_delivery_available()
 
     def unregister_active_task(self, task_id: int) -> None:
         """Remove a finished task from delivery context; unlink file only when none remain."""
@@ -302,7 +313,15 @@ class DeliveryService:
     ) -> int:
         """Validate, vault, and queue a user-specified file for background delivery."""
         if not self.is_authorized_delivery_chat(chat_id):
-            raise ArtifactError("交付目标与授权 Chat 不一致")
+            raise ArtifactError(t("runtime.recipient"))
+        if self.workspace_root is not None:
+            ws = self.storage.sessions.get_workspace(workspace_key) if workspace_key else None
+            if ws is None or ws.chat_id != chat_id or ws.topic_id != topic_id:
+                raise ArtifactError(t("runtime.wrong_topic"))
+            cwd = scoped_directory(self.workspace_root, Path(ws.cwd), chat_id, ws.topic_id, ws.workspace_key)
+            if (self.workspace_root.is_symlink() or not cwd.is_relative_to(self.workspace_root)
+                    or not path.resolve(strict=True).is_relative_to(cwd)):
+                raise ArtifactError(t("runtime.outside_workspace"))
         record = await asyncio.to_thread(
             self.artifacts.register,
             Path(path),
@@ -314,21 +333,32 @@ class DeliveryService:
         self.delivery_event.set()
         return record
 
+    def _destination_matches(self, item: Mapping[str, Any]) -> bool:
+        chat_id = int(item["chat_id"])
+        topic_id = item.get("topic_id")
+        if chat_id == self.allowed_chat_id:
+            # Legacy DM artifacts predate workspace keys.
+            return topic_id is None and item.get("workspace_key") in (None, "", make_dm_workspace_key(chat_id))
+        return item.get("workspace_key") == make_topic_workspace_key(chat_id, int(topic_id or 0))
+
     async def deliver_artifact(self, item: Mapping[str, Any]) -> None:
         """Deliver an immutable vaulted artifact with SHA-256 and receipt verification."""
         chat_id = int(item["chat_id"])
         if not self.is_authorized_delivery_chat(chat_id):
-            raise ArtifactError("交付目标与授权 Chat 不一致")
+            raise ArtifactError(t("runtime.recipient"))
 
         raw_topic = item.get("topic_id")
         topic_id = int(raw_topic) if raw_topic is not None else None
+        if not self._destination_matches(item):
+            raise ArtifactError(t("runtime.wrong_topic"))
         parts = await asyncio.to_thread(self.artifacts.parts, item)
+        if not self.is_authorized_delivery_chat(chat_id):
+            raise ArtifactError(t("runtime.recipient"))
         if len(parts) > 1 and any(not p.get("message_id") for p in parts):
             send_kwargs = _thread_kwargs(self.telegram.send, topic_id)
             await self.telegram.send(
                 chat_id,
-                f"{item['name']} 超过 Telegram 单文件限制，正在分片交付。"
-                "\n将所有 .part、.merge.json 和 .merge.py 放在同一目录，运行 merge.py 合并并校验 SHA-256。",
+                t("runtime.parts", name=item["name"]),
                 **send_kwargs,
             )
 
@@ -344,24 +374,26 @@ class DeliveryService:
                 or not path.is_file()
                 or not path.resolve().is_relative_to(vault_root)
             ):
-                raise ArtifactError("文件副本路径异常")
+                raise ArtifactError(t("runtime.copy_path"))
 
             def _compute_digest(target: Path = path) -> str:
                 with target.open("rb") as source:
                     return Artifacts._digest(source)
 
             if await asyncio.to_thread(_compute_digest) != part["sha256"]:
-                raise ArtifactError("文件分片校验失败")
+                raise ArtifactError(t("runtime.part_integrity"))
 
+            if not self.is_authorized_delivery_chat(chat_id):
+                raise ArtifactError(t("runtime.recipient"))
             self.storage.artifacts.begin_part_attempt(int(item["id"]), int(part["number"]))
-            owner = f"任务 {item['task_id']}" if item.get("task_id") else "手动发送"
+            owner = t("runtime.file_owner", number=item["task_id"]) if item.get("task_id") else t("runtime.manual")
             caption = f"F{item['id']} · {owner} · {path.name}"
             result = await self.telegram.send_document(chat_id, path, caption, **doc_kwargs)
             doc = result.get("document") if isinstance(result, dict) else None
             msg_id = result.get("message_id") if isinstance(result, dict) else None
             file_id = doc.get("file_id") if isinstance(doc, dict) else None
             if not msg_id or not file_id:
-                raise TelegramDeliveryUncertain("Telegram 未确认文件消息，不能标记为已交付")
+                raise TelegramDeliveryUncertain(t("runtime.no_receipt"))
             self.storage.artifacts.acknowledge_part(
                 int(item["id"]), int(part["number"]), int(msg_id), str(file_id)
             )
@@ -370,21 +402,30 @@ class DeliveryService:
     async def delivery_worker(self) -> None:
         """Continuously claim and deliver queued artifacts across all authorized chats/topics."""
         while not self.stop_event.is_set():
+            self.delivery_event.clear()
             lock = None if self.updating() else acquire_activity(self.data_dir)
-            item = await self.storage.artifacts.aclaim_artifact(None) if lock is not None else None
+            try:
+                item = await self.storage.artifacts.aclaim_artifact(None) if lock is not None else None
+            except BaseException:
+                if lock is not None:
+                    lock.close()
+                raise
             if not item or lock is None:
                 if lock is not None:
                     lock.close()
-                self.delivery_event.clear()
+                # In-process senders signal this event immediately. An active
+                # external file tool can also register a result in SQLite.
+                timeout = 2.0 if self._active_tasks or lock is None else 15.0
                 with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
-                    await asyncio.wait_for(self.delivery_event.wait(), 2.0)
+                    await asyncio.wait_for(self.delivery_event.wait(), timeout)
                 continue
             try:
-                with lock:
+                key = str(item.get("workspace_key") or make_dm_workspace_key(item["chat_id"]))
+                with lock, workspace_scope(self.storage, key):
                     await self.deliver_artifact(item)
             except asyncio.CancelledError:
                 self.storage.artifacts.set_state(
-                    int(item["id"]), "UNKNOWN", "发送期间停止；请核对 Telegram 后重发"
+                    int(item["id"]), "UNKNOWN", t("runtime.uncertain")
                 )
                 raise
             except Exception as exc:
@@ -392,15 +433,14 @@ class DeliveryService:
                 detail = self.sanitizer.sanitize(str(exc))[:400]
                 self.storage.artifacts.set_state(int(item["id"]), state, detail)
                 target_chat = int(item["chat_id"])
-                if self.is_authorized_delivery_chat(target_chat):
+                if self.is_authorized_delivery_chat(target_chat) and self._destination_matches(item):
                     raw_topic = item.get("topic_id")
                     topic_id = int(raw_topic) if raw_topic is not None else None
                     send_kwargs = _thread_kwargs(self.telegram.send, topic_id)
-                    with contextlib.suppress(Exception):
+                    with workspace_scope(self.storage, key), contextlib.suppress(Exception):
                         await self.telegram.send(
                             target_chat,
-                            f"文件 F{item['id']} {FILE_STATES[state]}：{detail}\n"
-                            "/files 可手动重发；Agent 任务不会重新执行。",
+                            t("runtime.delivery_issue", number=item["id"], state=t("runtime.file_unknown" if state == "UNKNOWN" else "runtime.file_failed"), detail=detail),
                             **send_kwargs,
                         )
 

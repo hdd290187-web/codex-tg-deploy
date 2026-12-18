@@ -10,8 +10,10 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, Literal
 
+from ..boundaries import checked_upload
 from ..context_history import record_compaction
 from ..credentials import Credentials
 from ..engine.protocol import (
@@ -25,8 +27,10 @@ from ..engine.protocol import (
     TokenUsage,
 )
 from ..engine.registry import EngineRegistry
+from ..i18n import t
 from ..operations import DeliveryService
 from ..storage import ChatSettingsRecord, UnifiedStorage, WorkspaceRecord
+from ..telegram import split_text
 from ..ui.edit_gate import ChatEditGateRegistry
 from ..ui.formatters import Sanitizer, humanize_error
 from ..workspace.manager import WorkspaceManager
@@ -96,6 +100,8 @@ class TaskScheduler:
         self._worker_idle_timeout = max(0.05, float(worker_idle_timeout))
         self._max_detail_history = max(8, int(max_detail_history))
 
+        self._endpoint_locks: dict[str, asyncio.Lock] = {}
+        self._endpoint_users: dict[str, dict[int, Mapping[str, Any]]] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._worker_events: dict[str, asyncio.Event] = {}
         self._inflight_tasks: dict[str, tuple[int, str]] = {}
@@ -105,6 +111,45 @@ class TaskScheduler:
         self._pending_compacts: set[str] = set()
         self._steer_fallbacks: dict[str, SteerFallbackEntry] = {}
         self._task_details: OrderedDict[int, str] = OrderedDict()
+
+    def endpoint_lock(self, engine_id: str) -> asyncio.Lock:
+        return self._endpoint_locks.setdefault(engine_id, asyncio.Lock())
+
+    async def reserve_endpoint(self, engine_id: str, task_id: int, endpoint: Mapping[str, Any]) -> None:
+        """Share an engine process only across identical credential bindings."""
+        async with self.endpoint_lock(engine_id):
+            users = self._endpoint_users.setdefault(engine_id, {})
+            if users and next(iter(users.values())) != endpoint:
+                raise ValueError(t("runtime.credential_busy"))
+            if not users:
+                engine = self.registry.require(engine_id)
+                active = getattr(engine, "has_active_runs", None)
+                if callable(active) and active():
+                    raise ValueError(t("runtime.credential_busy"))
+                apply = getattr(engine, "apply_endpoint", None)
+                if callable(apply):
+                    await apply(endpoint["base_url"], endpoint["api_key"], endpoint["auth"])
+            users[task_id] = endpoint
+
+    async def release_endpoint(self, engine_id: str, task_id: int) -> None:
+        async with self.endpoint_lock(engine_id):
+            users = self._endpoint_users.get(engine_id, {})
+            previous = users.pop(task_id, None)
+            if users:
+                return
+            engine = self.registry.require(engine_id)
+            try:
+                # A queued task can use an older, immutable credential revision.
+                # Do not let it become the default for subsequent engine commands.
+                current = self.credentials.get(engine_id) if self.credentials is not None else {}
+                configure = getattr(engine, "configure_endpoint", None)
+                if previous and current and current != previous and callable(configure):
+                    configure(current["base_url"], current["api_key"], current["auth"])
+                flush = getattr(engine, "flush_pending_reload", None)
+                if callable(flush):
+                    await flush()
+            except Exception as exc:
+                logger.warning("Deferred engine reload failed for %s: %s", engine_id, type(exc).__name__)
 
     def active_runs(self) -> dict[str, RunningTask]:
         return dict(self._active_runs)
@@ -328,7 +373,7 @@ class TaskScheduler:
 
     def _prune_fallbacks(self) -> None:
         now = time.monotonic()
-        for tok in [t for t, entry in self._steer_fallbacks.items() if entry.expires_at <= now]:
+        for tok in [token for token, entry in self._steer_fallbacks.items() if entry.expires_at <= now]:
             self._steer_fallbacks.pop(tok, None)
 
     async def steer(
@@ -345,9 +390,16 @@ class TaskScheduler:
         if run is None:
             return SteerDispatchResult(
                 outcome=SteerOutcome.NO_ACTIVE_TURN,
-                detail="当前工作区没有正在执行的任务。",
+                detail=t("runtime.not_running"),
                 workspace_key=workspace_key,
             )
+        config = self.workspace_manager.config
+        if ((user_id is not None and user_id != config.allowed_user_id)
+                or (run.chat_id != config.allowed_chat_id and not self.workspace_manager.is_group_authorized(run.chat_id))):
+            return SteerDispatchResult(outcome=SteerOutcome.FAILED, detail=t("runtime.revoked"), workspace_key=workspace_key)
+        if config.workspace_root is not None:
+            for attachment in attachments:
+                checked_upload(Path(attachment.path), config.upload_dir, run.chat_id, config.max_upload_bytes)
         engine = self.registry.require(run.engine_id)
         result = await engine.steer(
             SteerRequest(
@@ -376,6 +428,7 @@ class TaskScheduler:
                 attachments=tuple(attachments),
                 created_at=now,
                 expires_at=now + self._fallback_ttl_seconds,
+                task_id=run.task_id, cwd=run.cwd, engine_id=run.engine_id,
             )
             return SteerDispatchResult(
                 outcome=result.outcome,
@@ -409,18 +462,24 @@ class TaskScheduler:
         entry = self._steer_fallbacks.get(token)
         if entry is None:
             return FallbackApplyResult(
-                applied=False, action=action, detail="该引导操作已过期或已处理，请重新发送。"
+                applied=False, action=action, detail=t("runtime.expired")
             )
         if (chat_id is not None and entry.chat_id != int(chat_id)) or (
             workspace_key is not None and entry.workspace_key != workspace_key
         ):
             return FallbackApplyResult(
-                applied=False, action=action, detail="该引导操作不属于当前工作区，已拒绝执行。"
+                applied=False, action=action, detail=t("runtime.invalid_steer")
             )
+        if user_id is not None and entry.user_id != user_id:
+            return FallbackApplyResult(applied=False, action=action, detail=t("runtime.invalid_steer"))
         self._steer_fallbacks.pop(token, None)
         workspace = self.workspace_manager.get_workspace(entry.workspace_key)
         if workspace is None:
-            return FallbackApplyResult(applied=False, action=action, detail="目标工作区不存在。")
+            return FallbackApplyResult(applied=False, action=action, detail=t("runtime.no_workspace"))
+        live = self.active_run(entry.workspace_key)
+        if (workspace.cwd != entry.cwd or workspace.engine != entry.engine_id
+                or (action == "rerun" and (live is None or live.task_id != entry.task_id))):
+            return FallbackApplyResult(applied=False, action=action, detail=t("runtime.expired"))
         effective_user = user_id if user_id is not None else entry.user_id
         raw_attachments = attachments_to_raw(entry.attachments)
         if action == "rerun":
@@ -431,7 +490,7 @@ class TaskScheduler:
             return FallbackApplyResult(
                 applied=True,
                 action="rerun",
-                detail=f"已中断当前任务并提交重跑（任务 #{submitted.task_id}）。",
+                detail=t("runtime.restart_steer", number=submitted.task_id),
                 task_id=submitted.task_id,
                 queue_position=submitted.queue_position,
             )
@@ -441,7 +500,7 @@ class TaskScheduler:
         return FallbackApplyResult(
             applied=True,
             action="queue",
-            detail=f"已加入工作区队列（第 {submitted.queue_position} 位，任务 #{submitted.task_id}）。",
+            detail=t("runtime.queue_steer", position=submitted.queue_position, number=submitted.task_id),
             task_id=submitted.task_id,
             queue_position=submitted.queue_position,
         )
@@ -472,15 +531,19 @@ class TaskScheduler:
             return CompactDispatchResult(
                 deferred=True,
                 result=None,
-                detail="当前工作区正在执行任务，已登记待压缩标记，本轮结束后将自动执行压缩。",
+                detail=t("runtime.compact_later"),
             )
         workspace = self.workspace_manager.get_workspace(workspace_key)
         if workspace is None or not workspace.session_id:
             return CompactDispatchResult(
-                deferred=False, result=None, detail="当前工作区尚无活跃会话，无需压缩。"
+                deferred=False, result=None, detail=t("runtime.compact_empty")
             )
+        if (workspace.chat_id != self.workspace_manager.config.allowed_chat_id
+                and not self.workspace_manager.is_group_authorized(workspace.chat_id)):
+            raise ValueError(t("runtime.revoked"))
         engine = self.registry.require(workspace.engine)
-        res = await engine.compact(workspace.session_id, cwd=workspace.cwd)
+        cwd = self.workspace_manager.checked_directory(workspace.cwd, workspace=workspace)
+        res = await engine.compact(workspace.session_id, cwd=cwd)
         await self._record_compaction(workspace_key, engine.engine_id, workspace.session_id, res)
         return CompactDispatchResult(
             deferred=False, result=res, detail=self.sanitizer.sanitize(res.detail)
@@ -489,7 +552,11 @@ class TaskScheduler:
     async def _send_text(self, chat_id: int, text: str, topic_id: int | None = None) -> None:
         safe = self.sanitizer.sanitize(text)
         kwargs = thread_kwargs(self.telegram.send, topic_id)
-        await self.telegram.send(chat_id, safe, **kwargs)
+        for part in split_text(safe):
+            if (chat_id != self.workspace_manager.config.allowed_chat_id
+                    and not self.workspace_manager.is_group_authorized(chat_id)):
+                return
+            await self.telegram.send(chat_id, part, **kwargs)
 
     async def _run_deferred_compact(
         self, workspace_key: str, chat_id: int, topic_id: int | None
@@ -497,12 +564,12 @@ class TaskScheduler:
         try:
             dispatch = await self.request_compact(workspace_key)
             with contextlib.suppress(Exception):
-                await self._send_text(chat_id, f"🗜️ 延迟上下文压缩结果：{dispatch.detail}", topic_id)
+                await self._send_text(chat_id, t("runtime.compact", detail=dispatch.detail), topic_id)
         except Exception as exc:
             with contextlib.suppress(Exception):
                 await self._send_text(
                     chat_id,
-                    f"🗜️ 延迟上下文压缩失败：{humanize_error(exc, self.sanitizer)}",
+                    t("runtime.compact_error", error=humanize_error(exc, self.sanitizer)),
                     topic_id,
                 )
 

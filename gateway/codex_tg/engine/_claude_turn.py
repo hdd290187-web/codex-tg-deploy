@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config_files import atomic_write, claude_snapshot
+from ..credentials import checked_workspace, endpoint_ready
 from ._claude_command import (
     build_claude_command,
     build_claude_environment,
@@ -77,47 +78,28 @@ async def execute_claude_turn(
         with contextlib.suppress(OSError):
             state.config.data_dir.chmod(0o700)
 
+    if request.session.engine_id != "claude" or request.workspace_key != request.session.workspace_key:
+        raise ValueError("Claude request and session workspace mismatch")
+    cwd = checked_workspace(request.session.cwd)
+    if cwd != request.session.cwd:
+        raise ValueError("Claude requires a canonical working directory")
     content = build_user_content(request.prompt, request.attachments)
     settings, user_servers = claude_snapshot(state.config.data_dir / "settings.json")
     if force_auto_compact is True:
         settings["autoCompactEnabled"] = True
 
-    settings_dir = tempfile.TemporaryDirectory(
-        prefix=".turn-settings-",
-        dir=state.config.data_dir,
-    )
-    settings_path = Path(settings_dir.name) / "settings.json"
-    atomic_write(settings_path, json.dumps(settings, ensure_ascii=False).encode("utf-8"))
-
-    should_resume = (
-        bool(request.session.metadata.get("resumed"))
-        or session_id in state.known_sessions
-        or find_session_path(state.config.data_dir, session_id) is not None
-    )
-    raw_task_id = request.metadata.get("task_id")
-    delivery_task_id = (
-        int(raw_task_id)
-        if isinstance(raw_task_id, (int, str)) and str(raw_task_id).strip().isdigit()
-        else None
-    )
-    cmd = build_claude_command(
-        state.config,
-        session_id=session_id,
-        model=resolved_model,
-        effort=resolved_effort,
-        resume=should_resume,
-        settings_path=settings_path,
-        mcp_servers=user_servers,
-        developer_instructions=developer_instructions,
-        auto_compact=effective_auto_compact,
-        delivery_task_id=delivery_task_id,
-    )
-
     endpoint_override = request.metadata.get("endpoint")
     ep_base_url: str | None = None
     ep_api_key: str | None = None
     ep_auth: str | None = None
-    if isinstance(endpoint_override, Mapping):
+    if "endpoint" in request.metadata:
+        if (
+            not isinstance(endpoint_override, Mapping)
+            or endpoint_override.get("engine", "claude") != "claude"
+            or endpoint_override.get("auth", "api_key") not in ("api_key", "bearer")
+            or not endpoint_ready(endpoint_override)
+        ):
+            raise ValueError("Incomplete or mismatched Claude endpoint revision")
         ep_base_url = opt_str(endpoint_override.get("base_url"))
         ep_api_key = opt_str(endpoint_override.get("api_key"))
         ep_auth = opt_str(endpoint_override.get("auth"))
@@ -131,18 +113,53 @@ async def execute_claude_turn(
         auto_compact=effective_auto_compact,
     )
 
-    spawn_kwargs: dict[str, Any] = {
-        "cwd": request.session.cwd,
-        "env": env,
-        "stdin": asyncio.subprocess.PIPE,
-        "stdout": asyncio.subprocess.PIPE,
-        "stderr": asyncio.subprocess.PIPE,
-        "limit": state.config.stream_buffer_limit,
-    }
-    if os.name == "posix":
-        spawn_kwargs["start_new_session"] = True
+    if not (env.get("ANTHROPIC_API_KEY") or env.get("ANTHROPIC_AUTH_TOKEN")):
+        raise RuntimeError("Configure Claude API credentials before submitting a task")
 
+    settings_dir = tempfile.TemporaryDirectory(
+        prefix=".turn-settings-",
+        dir=state.config.data_dir,
+    )
     try:
+        settings_path = Path(settings_dir.name) / "settings.json"
+        atomic_write(settings_path, json.dumps(settings, ensure_ascii=False).encode("utf-8"))
+
+        should_resume = (
+            bool(request.session.metadata.get("resumed"))
+            or session_id in state.known_sessions
+            or find_session_path(state.config.data_dir, session_id) is not None
+        )
+        raw_task_id = request.metadata.get("task_id")
+        delivery_task_id = (
+            int(raw_task_id)
+            if isinstance(raw_task_id, (int, str)) and str(raw_task_id).strip().isdigit()
+            else None
+        )
+        cmd = build_claude_command(
+            state.config,
+            session_id=session_id,
+            model=resolved_model,
+            effort=resolved_effort,
+            resume=should_resume,
+            settings_path=settings_path,
+            mcp_servers=user_servers,
+            developer_instructions=developer_instructions,
+            auto_compact=effective_auto_compact,
+            delivery_task_id=delivery_task_id,
+            read_only={"Edit", "Write"}.issubset(settings["permissions"].get("deny", [])),
+        )
+
+        spawn_kwargs: dict[str, Any] = {
+            "cwd": cwd,
+            "env": env,
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "limit": state.config.stream_buffer_limit,
+        }
+        if os.name == "posix":
+            spawn_kwargs["start_new_session"] = True
+
         proc = await state.process_factory(*cmd, **spawn_kwargs)
     except BaseException:
         settings_dir.cleanup()

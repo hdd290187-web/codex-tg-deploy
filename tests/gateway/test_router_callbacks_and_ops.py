@@ -92,6 +92,8 @@ def test_parse_goal_arguments_all_flags_and_errors() -> None:
         max_runtime_seconds=900,
     )
 
+    multiline = "保留  两个空格\n    print('{source}')\n\n用户提供的文本"
+    assert parse_goal_arguments(f"--max-turns 3 {multiline} --token-budget 10").objective == multiline
     spec_eq = parse_goal_arguments("--max-turns=4 --token-budget 5000 --max-budget-usd=1.25 --max-runtime-seconds 60 fix")
     assert spec_eq.objective == "fix"
     assert spec_eq.max_turns == 4
@@ -107,6 +109,8 @@ def test_parse_goal_arguments_all_flags_and_errors() -> None:
         ("obj --token-budget -5", "正整数"),
         ("obj --max-budget-usd nope", "正数"),
         ("obj --max-budget-usd 0", "正数"),
+        ("obj --max-budget-usd inf", "正数"),
+        ("obj --max-budget-usd NaN", "正数"),
         ("obj --max-runtime-seconds nope", "正整数"),
         ("obj --max-runtime-seconds -1", "正整数"),
         ("--max-turns 3", "请提供目标描述"),
@@ -392,7 +396,15 @@ async def test_ops_menu_files_tasks_backup_syncconfig_update_and_diagnose(
         await gw.handle_message(make_message("/update invalidmode", message_id=11))
         assert "更新模式无效" in tg.sent[-1]["text"]
         await gw.handle_message(make_message("/update normal", message_id=12))
-        assert "无法启动独立 updater 服务" in tg.sent[-1]["text"]
+        confirmation = tg.keyboards[-1]
+        assert "normal" in confirmation["text"]
+        await gw.handle_callback(
+            make_callback(confirmation["keyboard"][0][0]["callback_data"], message_id=confirmation["message_id"])
+        )
+        assert "升级服务没有确认请求" in tg.sent[-1]["text"]
+        assert "/diagnose" in tg.sent[-1]["text"]
+        assert "sudo systemctl start codex-tg-update@normal.service" in tg.sent[-1]["text"]
+        assert gw.storage.db.get_meta("update_requested_at") == "0"
 
         # /diagnose with repairable=True and exception path
         async def fake_diag_repair(_ctx: Any) -> tuple[str, bool]:
@@ -461,8 +473,11 @@ async def test_diagnostics_systemd_release_verify_and_error_branches(
     assert await diagnostics.systemd_state("codex-tg.service") == "active"
 
     # default_update_launcher
-    monkeypatch.setattr("codex_tg.router._ops_actions.asyncio.create_subprocess_exec", fake_exec_ok)
+    submitted: list[str] = []
+    monkeypatch.setattr("codex_tg.updater.update_request.request_update", lambda mode: submitted.append(mode) or 0)
     assert await default_update_launcher("normal") == 0
+    assert await default_update_launcher("normal\nforce") != 0
+    assert submitted == ["normal"]
 
     async def fake_exec_oserr(*_a: Any, **_k: Any) -> Any:
         raise FileNotFoundError("no systemctl")

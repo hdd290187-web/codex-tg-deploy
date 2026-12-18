@@ -47,7 +47,7 @@ async def test_restart_recovers_budget_without_replaying_claimed_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     gw, _, _ = await _gateway(tmp_path)
-    spec = GoalSpec(objective="finish", max_turns=5, token_budget=8000, max_budget_usd=2.5, auto_compact=False)
+    spec = GoalSpec(objective="finish", max_turns=5, token_budget=8000, max_runtime_seconds=70, auto_compact=False)
     try:
         ws = gw.workspace_manager.resolve_workspace(2002)
         monkeypatch.setattr(gw.scheduler, "ensure_worker", lambda key: None)
@@ -77,6 +77,37 @@ async def test_restart_recovers_budget_without_replaying_claimed_turn(
         assert first.task_id == duplicate.task_id != old.task_id
         await _wait_idle(gw)
         assert [r.prompt for r in engine.run_requests] == ["inspect once"]
+    finally:
+        await gw.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_id", ["claude", "codex"])
+async def test_restart_honors_old_dollar_budget_or_rejects_it_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, engine_id: str,
+) -> None:
+    gw, _, _ = await _gateway(tmp_path)
+    spec = GoalSpec(objective="finish", max_turns=5, token_budget=8000, max_budget_usd=2.5, auto_compact=False)
+    try:
+        ws = gw.workspace_manager.resolve_workspace(2002)
+        ws = gw.workspace_manager.switch_engine(ws.workspace_key, engine_id, gw.registry)
+        monkeypatch.setattr(gw.scheduler, "ensure_worker", lambda key: None)
+        queued = await gw.scheduler.submit_goal(ws, user_id=1001, goal_spec=spec)
+    finally:
+        await gw.close()
+    gw, _, tg = await _gateway(tmp_path)
+    try:
+        assert await gw.scheduler.start_pending_workers() == 1
+        await _wait_idle(gw)
+        engine = gw.registry.require(engine_id)
+        row = gw.storage.tasks.task(queued.task_id, 2002)
+        assert not engine.run_requests
+        if engine_id == "claude":
+            assert engine.goal_requests[0].goal == spec
+            assert row["status"] == "DONE"
+        else:
+            assert not engine.goal_requests and row["status"] == "ERROR"
+            assert "--max-budget-usd" in tg.sent[-1]["text"] and "/retry" not in tg.sent[-1]["text"]
     finally:
         await gw.close()
 

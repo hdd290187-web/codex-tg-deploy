@@ -17,9 +17,17 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .boundaries import topic_root
 from .credentials import atomic_json
+from .i18n import t
 from .pre_instructions import PromptStore
-from .storage import UnifiedStorage, sanitize_goal_detail, sanitize_metadata_json
+from .storage import (
+    UnifiedStorage,
+    make_dm_workspace_key,
+    make_topic_workspace_key,
+    sanitize_goal_detail,
+    sanitize_metadata_json,
+)
 
 MAGIC = b"CTGCFG1\0"
 KEY_SIZE = 32
@@ -85,7 +93,7 @@ def _write_exclusive_binary(path: Path, raw: bytes) -> None:
 
 def _atomic_replace_binary(path: Path, raw: bytes) -> None:
     if path.is_symlink():
-        raise ValueError("配置恢复目标不能是符号链接")
+        raise ValueError(t("runtime.restore_link"))
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     temporary = path.with_name("." + path.name + ".restore-" + uuid.uuid4().hex)
     try:
@@ -105,9 +113,16 @@ class Backups:
         environment: Path = Path("/etc/codex-tg.env"),
         *_legacy_args: Any,
         codex_home: Path | None = None,
+        workspace_root: Path | None = None,
+        managed_environment: bool = False,
+        database_path: Path | None = None,
     ) -> None:
         self.data = Path(data)
         self.environment = Path(environment)
+        self.database_path = database_path or self.data / "gateway.db"
+        self.workspace_root = workspace_root
+        self.managed_environment = managed_environment
+        self.preserved_locations = 0
         self._codex_home = Path(codex_home) if codex_home is not None else None
         self.directory = self.data / "backups"
         self.key_file = self.data / "backup.key"
@@ -129,28 +144,32 @@ class Backups:
         }
 
     def _key(self, create: bool = False) -> bytes:
+        if self.directory.is_symlink() or self.data.is_symlink():
+            raise ValueError(t("runtime.backup_file"))
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.directory.chmod(0o700)
         _chown_root(self.directory)
         if self.key_file.is_symlink():
-            raise ValueError("备份密钥路径异常")
+            raise ValueError(t("runtime.key_path"))
         if create and not self.key_file.exists():
             _write_exclusive_binary(self.key_file, os.urandom(KEY_SIZE))
             _fsync_dir(self.key_file.parent)
         if self.key_file.is_symlink():
-            raise ValueError("备份密钥路径异常")
+            raise ValueError(t("runtime.key_path"))
         if not self.key_file.exists() or not self.key_file.is_file():
-            raise ValueError("备份密钥不存在")
+            raise ValueError(t("runtime.key_missing"))
+        if self.key_file.stat().st_nlink != 1:
+            raise ValueError(t("runtime.key_path"))
         self.key_file.chmod(0o600)
         _chown_root(self.key_file)
         key = self.key_file.read_bytes()
         if len(key) != KEY_SIZE:
-            raise ValueError("备份密钥长度无效")
+            raise ValueError(t("runtime.key_size"))
         return key
 
     def create(self, reason: str = "manual") -> Path:
         key = self._key(create=True)
-        with UnifiedStorage(self.data / "gateway.db") as storage, storage.db.connect() as conn:
+        with UnifiedStorage(self.database_path) as storage, storage.db.connect() as conn:
             conn.execute("BEGIN")
             tables = {
                 name: [dict(row) for row in conn.execute(f"SELECT * FROM {name}")]
@@ -158,16 +177,24 @@ class Backups:
             }
             meta = [
                 dict(row)
-                for row in conn.execute("SELECT * FROM meta WHERE key LIKE 'endpoint_state:%'")
+                for row in conn.execute("SELECT * FROM meta WHERE key LIKE 'endpoint_state:%' "
+                                        "OR key LIKE 'locale:%' OR key LIKE 'timezone:%'")
             ]
             conn.commit()
 
         files: dict[str, str | None] = {}
         for name, path in self._config_paths().items():
+            if self.managed_environment and name in ("environment", "inbox-key"):
+                # Neither the root environment nor the live inbox encryption key is a chat setting.
+                continue
             if path.is_file() and not path.is_symlink():
+                if path.parent.is_symlink() or path.stat().st_nlink != 1:
+                    raise ValueError(t("runtime.restore_link"))
+                if path.stat().st_size > MAX_CONFIG_FILE_BYTES:
+                    raise ValueError(t("runtime.config_size"))
                 raw = path.read_bytes()
                 if len(raw) > MAX_CONFIG_FILE_BYTES:
-                    raise ValueError("配置文件超过备份大小限制")
+                    raise ValueError(t("runtime.config_size"))
                 files[name] = base64.b64encode(raw).decode("ascii")
             else:
                 files[name] = None
@@ -185,6 +212,8 @@ class Backups:
         ).encode("utf-8")
         nonce = os.urandom(NONCE_SIZE)
         encrypted = MAGIC + nonce + AESGCM(key).encrypt(nonce, payload, MAGIC)
+        if len(encrypted) > MAX_BACKUP_BYTES:
+            raise ValueError(t("runtime.backup_file"))
         filename = f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{uuid.uuid4().hex[:8]}.ctgbackup"
         destination = self.directory / filename
         _write_exclusive_binary(destination, encrypted)
@@ -192,45 +221,51 @@ class Backups:
         return destination
 
     def list(self) -> list[Path]:
-        if not self.directory.is_dir():
+        if not self.directory.is_dir() or self.directory.is_symlink():
             return []
         return sorted(self.directory.glob("*.ctgbackup"), reverse=True)[:10]
 
     def read(self, name: str) -> dict[str, Any]:
         if not isinstance(name, str) or not BACKUP_NAME_RE.fullmatch(name):
-            raise ValueError("备份名称无效")
+            raise ValueError(t("runtime.backup_name"))
         path = self.directory / name
         if path.is_symlink():
-            raise ValueError("备份文件异常")
+            raise ValueError(t("runtime.backup_file"))
         if not path.is_file():
-            raise ValueError("备份文件不存在")
+            raise ValueError(t("runtime.backup_missing"))
         if path.resolve().parent != self.directory.resolve():
-            raise ValueError("备份名称无效")
+            raise ValueError(t("runtime.backup_name"))
         size = path.stat().st_size
         if size > MAX_BACKUP_BYTES or size < len(MAGIC) + NONCE_SIZE + TAG_SIZE:
-            raise ValueError("备份文件异常")
+            raise ValueError(t("runtime.backup_file"))
         raw = path.read_bytes()
         if not raw.startswith(MAGIC):
-            raise ValueError("不是支持的加密备份")
+            raise ValueError(t("runtime.backup_magic"))
         nonce_start = len(MAGIC)
         nonce_end = nonce_start + NONCE_SIZE
         plaintext = AESGCM(self._key()).decrypt(raw[nonce_start:nonce_end], raw[nonce_end:], MAGIC)
         result = json.loads(plaintext.decode("utf-8"))
         if not isinstance(result, dict) or result.get("format") != 1:
-            raise ValueError("不支持此备份格式")
+            raise ValueError(t("runtime.backup_format"))
         return result
 
     def restore(self, name: str, chat_id: int, user_id: int) -> Path:
         saved = self.read(name)
+        self.preserved_locations = 0
         tables = saved.get("tables")
         chats = tables.get("chats") if isinstance(tables, dict) else None
         if (
-            not isinstance(chats, list)
+            not isinstance(tables, dict)
+            or not isinstance(chats, list)
             or not chats
             or not all(isinstance(row, dict) and row.get("user_id") == user_id for row in chats)
             or not any(row.get("chat_id") == chat_id and row.get("user_id") == user_id for row in chats)
         ):
-            raise ValueError("只能恢复当前 Telegram 授权身份的配置")
+            raise ValueError(t("runtime.backup_owner"))
+        if any(group.get("bound_by_user_id") != user_id for group in tables.get("authorized_groups", [])):
+            raise ValueError(t("runtime.backup_owner"))
+        if self.workspace_root is not None:
+            self._check_directories(tables, chat_id)
         before = self.create("before-restore")
         try:
             self._restore(saved)
@@ -239,20 +274,89 @@ class Backups:
             raise
         return before
 
+    def _check_directories(self, tables: dict[str, Any], owner_chat: int) -> None:
+        # A historical project may have been removed. Accept a missing directory
+        # only under its original boundary. Dispatch also checks that it exists.
+        root = self.workspace_root
+        if root is None or not root.is_dir() or root.is_symlink():
+            raise ValueError(t("runtime.backup_boundary"))
+        preserve_dm = False
+        for table in ("workspaces", "dm_cwd_sessions"):
+            for record in tables.get(table, []):
+                chat = int(record["chat_id"])
+                topic = record.get("topic_id")
+                if chat == owner_chat and topic is None:
+                    boundary = root
+                    expected = make_dm_workspace_key(chat)
+                elif table == "workspaces" and chat < 0 and isinstance(topic, int):
+                    boundary = topic_root(root, chat, topic)
+                    expected = make_topic_workspace_key(chat, topic)
+                else:
+                    raise ValueError(t("runtime.backup_boundary"))
+                candidate = Path(record.get("cwd") or "")
+                if (table == "workspaces" and record.get("workspace_key") != expected) or not candidate.is_absolute():
+                    raise ValueError(t("runtime.backup_boundary"))
+                if candidate.resolve().is_relative_to(boundary):
+                    continue
+                if (candidate.is_relative_to(root) or candidate.resolve().is_relative_to(root)
+                        or ".." in candidate.parts or candidate.is_symlink()):
+                    # Reject a sibling Topic, traversal or a changed link, even when
+                    # the current host contains the same project.
+                    raise ValueError(t("runtime.backup_boundary"))
+                if table == "dm_cwd_sessions":
+                    # An absolute v3 location outside this root is inert history.
+                    # /cd validates the target before looking up a session.
+                    continue
+                # The host may have moved a v3 project since this snapshot. Retain
+                # its current binding. Never turn a blocked legacy path into a
+                # runnable workspace, or attach its old session to another path.
+                with UnifiedStorage(self.database_path) as storage, storage.db.connect() as conn:
+                    current = conn.execute(
+                        "SELECT * FROM workspaces WHERE workspace_key=? AND chat_id=?", (expected, chat)
+                    ).fetchone()
+                if (current is None or current["topic_id"] != topic
+                        or (current["cwd"] != str(candidate)
+                            and not Path(current["cwd"]).resolve().is_relative_to(boundary))):
+                    raise ValueError(t("runtime.backup_boundary"))
+                record.update(dict(current))
+                self.preserved_locations += 1
+                if chat == owner_chat:
+                    preserve_dm = True
+
+        if preserve_dm and "dm_cwd_sessions" in tables:
+            # A v3 snapshot outside the new root cannot describe sessions created
+            # after relocation. Keep the new DM mappings with their workspace.
+            # Old locations remain history and must still pass /cd before use.
+            historic = [row for row in tables["dm_cwd_sessions"]
+                        if not Path(row["cwd"]).resolve().is_relative_to(root)]
+            with UnifiedStorage(self.database_path) as storage, storage.db.connect() as conn:
+                mappings = conn.execute("SELECT * FROM dm_cwd_sessions WHERE chat_id=?", (owner_chat,))
+                for row in mappings:
+                    cwd = Path(row["cwd"])
+                    if cwd.is_absolute() and cwd.is_relative_to(root) and cwd.resolve().is_relative_to(root):
+                        historic.append(dict(row))
+            tables["dm_cwd_sessions"] = historic
+
     def _restore(self, saved: dict[str, Any]) -> None:
         paths = self._config_paths()
         saved_files = saved.get("files")
         if not isinstance(saved_files, dict):
-            raise ValueError("备份文件清单格式无效")
+            raise ValueError(t("runtime.backup_manifest"))
         for name, encoded in saved_files.items():
             if name not in paths:
-                raise ValueError("备份包含未知配置项")
+                raise ValueError(t("runtime.backup_unknown"))
+            if self.managed_environment and name in ("environment", "inbox-key"):
+                continue
             path = paths[name]
+            if path.is_symlink() or path.parent.is_symlink():
+                raise ValueError(t("runtime.restore_link"))
             if encoded is None:
                 if not path.is_symlink():
                     path.unlink(missing_ok=True)
                 continue
             raw = base64.b64decode(encoded, validate=True)
+            if len(raw) > MAX_CONFIG_FILE_BYTES:
+                raise ValueError(t("runtime.config_size"))
             _atomic_replace_binary(path, raw)
 
         prompt = PromptStore(self.data / "codex-pre-instructions.txt")
@@ -260,13 +364,13 @@ class Backups:
 
         saved_tables = saved.get("tables")
         if not isinstance(saved_tables, dict):
-            raise ValueError("备份数据表格式无效")
+            raise ValueError(t("runtime.backup_tables"))
 
-        with UnifiedStorage(self.data / "gateway.db") as storage, storage.db.transaction() as conn:
+        with UnifiedStorage(self.database_path) as storage, storage.db.transaction() as conn:
             for table, pk_cols in _CORE_UPSERT_TABLES:
                 rows = saved_tables.get(table)
                 if not isinstance(rows, list):
-                    raise ValueError(f"备份缺少核心表：{table}")
+                    raise ValueError(t("runtime.table_missing", table=table))
                 allowed = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})")}
                 for row in rows:
                     columns = [key for key in row if key in allowed]
@@ -292,7 +396,7 @@ class Backups:
                     continue
                 rows = saved_tables[table]
                 if not isinstance(rows, list):
-                    raise ValueError(f"备份表格式无效：{table}")
+                    raise ValueError(t("runtime.table_invalid", table=table))
                 allowed = {str(r["name"]) for r in conn.execute(f"PRAGMA table_info({table})")}
                 conn.execute(f"DELETE FROM {table}")
                 for row in rows:
@@ -315,7 +419,7 @@ class Backups:
 
             for row in saved.get("meta", []):
                 key = str(row.get("key", ""))
-                if key.startswith("endpoint_state:"):
+                if key.startswith(("endpoint_state:", "locale:", "timezone:")):
                     conn.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
                         (key, str(row["value"])),

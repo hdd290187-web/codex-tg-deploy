@@ -4,7 +4,6 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
-import os
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -12,9 +11,10 @@ from typing import Any, Final
 
 from ..config_defaults import (
     CLAUDE_EFFORT_LEVELS,
+    is_valid_model_name,
 )
-from ..config_files import claude_snapshot
-from ..credentials import clean_environment
+from ..config_files import atomic_write
+from ..credentials import clean_environment, execution_mode, normalized_endpoint
 from ._claude_runtime import (
     GOAL_BLOCKED_MARKER,
     GOAL_COMPLETE_MARKER,
@@ -42,7 +42,7 @@ def validate_effort(effort: str) -> str:
 
 def validate_model(model: str) -> str:
     cleaned = model.strip()
-    if not cleaned or cleaned.startswith("-") or any(ch.isspace() for ch in cleaned):
+    if not is_valid_model_name(cleaned):
         raise ValueError(f"Invalid Claude model {model!r}")
     return cleaned
 
@@ -52,43 +52,22 @@ def normalize_auto_compact_threshold(
 ) -> tuple[str | None, int | None]:
     """Validate and normalize ``auto_compact_threshold``.
 
-    Returns ``(cli_value, pct_override)``:
-    - ``None`` / ``"auto"`` -> ``(None, None)`` (bare ``--autocompact``).
-    - ``"80%"`` or int ``1..100`` -> ``(str_value, pct_int)``.
-    - Larger token counts (e.g. ``150000``) -> ``(str_value, None)``.
+    The CLI accepts ``auto`` or 100k..1M tokens. Percentages are an
+    environment-only override, never a CLI token count.
     """
     if threshold is None:
         return None, None
-    if isinstance(threshold, bool):
-        raise ValueError("auto_compact_threshold cannot be a boolean")
-    if isinstance(threshold, int):
-        if threshold <= 0:
-            raise ValueError(f"auto_compact_threshold must be positive, got {threshold}")
-        pct = threshold if 1 <= threshold <= 100 else None
-        return str(threshold), pct
-
-    cleaned = threshold.strip()
+    cleaned = str(threshold).strip()
     if not cleaned or cleaned.lower() == "auto":
         return None, None
-    if cleaned.startswith("-") or any(ch.isspace() for ch in cleaned):
-        raise ValueError(f"Invalid auto_compact_threshold: {threshold!r}")
-    if cleaned.endswith("%"):
-        numeric = cleaned[:-1]
-        if not numeric.isdigit():
-            raise ValueError(f"Invalid percentage auto_compact_threshold: {threshold!r}")
-        pct_val = int(numeric)
-        if pct_val < 1 or pct_val > 100:
-            raise ValueError(
-                f"Percentage auto_compact_threshold must be in 1..100, got {threshold!r}"
-            )
-        return cleaned, pct_val
-    if cleaned.isdigit():
-        num_val = int(cleaned)
-        if num_val <= 0:
-            raise ValueError(f"auto_compact_threshold must be positive, got {threshold!r}")
-        pct = num_val if 1 <= num_val <= 100 else None
-        return cleaned, pct
-    raise ValueError(f"Invalid auto_compact_threshold: {threshold!r}")
+    digits = cleaned.removesuffix("%")
+    if digits.isascii() and digits.isdigit() and len(digits) <= 7:
+        number = int(digits)
+        if 1 <= number <= 100:
+            return None, number
+        if not cleaned.endswith("%") and 100_000 <= number <= 1_000_000:
+            return str(number), None
+    raise ValueError("auto_compact_threshold must be auto, 1..100%, or 100000..1000000 tokens")
 
 
 def build_user_content(
@@ -202,14 +181,19 @@ def build_claude_command(
     auto_compact_threshold: str | int | None | UnsetType = UNSET,
     forward_subagent_text: bool | None = None,
     delivery_task_id: int | str | None = None,
+    read_only: bool = False,
     extra_args: Sequence[str] = (),
 ) -> list[str]:
     """Construct the Claude Code 2.1.332 CLI argv list.
 
-    Never emits ``--setting-sources`` or ``--strict-mcp-config``.
+    Restrict file tools to the working directory and deny unattended prompts.
     """
-    if not session_id.strip():
+    if not session_id.strip() or session_id.startswith("-") or "/" in session_id or "\\" in session_id:
         raise ValueError("session_id must be non-empty")
+    probe = tuple(extra_args) == ("--tools", "", "--no-session-persistence")
+    if extra_args and not probe:
+        raise ValueError(f"Unsupported Claude option: {extra_args[0].split('=')[0]}")
+    full = execution_mode() == "full" and not probe
 
     resolved_model = validate_model(model if model is not None else config.default_model)
     resolved_effort = validate_effort(effort if effort is not None else config.default_effort)
@@ -235,24 +219,38 @@ def build_claude_command(
         "--verbose",
         "--include-partial-messages",
         "--permission-mode",
-        "bypassPermissions",
-        "--dangerously-skip-permissions",
+        "bypassPermissions" if full else "dontAsk",
+        "--permission-prompts", "none",
+        "--strict-mcp-config",
         "--effort",
         resolved_effort,
         "--model",
         resolved_model,
     ]
 
+    if full:
+        cmd.extend(["--setting-sources", ""])
+    else:
+        cmd.append("--restricted")
+        if read_only:
+            cmd.extend(["--tools", "Read,Glob,Grep"])
+        elif not probe:
+            cmd.extend(["--tools", "Read,Glob,Grep,Edit,Write", "--allowedTools", "Edit(*)", "Write(*)"])
+            if config.delivery_mcp:
+                cmd.extend(["mcp__telegram__telegram_send_file", "mcp__telegram__telegram_file_status"])
+
     if effective_auto_compact:
         cli_threshold, _ = normalize_auto_compact_threshold(resolved_threshold)
-        cmd.append("--autocompact")
-        if cli_threshold is not None:
-            cmd.append(cli_threshold)
+        cmd.extend(["--autocompact", cli_threshold or "auto"])
 
     if effective_forward_subagent:
         cmd.append("--forward-subagent-text")
 
     if resume_target:
+        if resume_target != session_id:
+            existing = find_session_path(config.data_dir, session_id)
+            if existing is None or resume_target != str(existing):
+                raise ValueError("Claude resume path is not bound to the requested session")
         cmd.extend(["--resume", resume_target])
     else:
         existing_path = find_session_path(config.data_dir, session_id)
@@ -267,15 +265,8 @@ def build_claude_command(
         cmd.extend(["--settings", str(settings_path)])
 
     merged_servers: dict[str, Any] = {}
-    if mcp_servers is not None:
-        for server_name, server_cfg in mcp_servers.items():
-            merged_servers[str(server_name)] = dict(server_cfg)
-    else:
-        _, snapshot_servers = claude_snapshot(config.data_dir / "settings.json")
-        for server_name, server_cfg in snapshot_servers.items():
-            merged_servers[str(server_name)] = (
-                dict(server_cfg) if isinstance(server_cfg, Mapping) else server_cfg
-            )
+    if mcp_servers:
+        raise ValueError("Only the Gateway delivery MCP is available in unattended sessions")
 
     if config.delivery_mcp is not None:
         telegram_mcp = dict(config.delivery_mcp)
@@ -292,21 +283,20 @@ def build_claude_command(
         merged_servers["telegram"] = telegram_mcp
 
     if merged_servers:
-        cmd.extend(
-            [
-                "--mcp-config",
-                json.dumps({"mcpServers": merged_servers}, ensure_ascii=False),
-            ]
-        )
+        mcp_json = json.dumps({"mcpServers": merged_servers}, ensure_ascii=False)
+        if settings_path is not None:
+            mcp_path = settings_path.with_name("delivery-mcp.json")
+            atomic_write(mcp_path, mcp_json.encode("utf-8"))
+            cmd.extend(["--mcp-config", str(mcp_path)])
+        elif "CODEX_TG_DELIVERY_TOKEN" in mcp_json:
+            raise ValueError("Delivery credentials require a private per-turn settings directory")
+        else:
+            cmd.extend(["--mcp-config", mcp_json])
 
     if developer_instructions and developer_instructions.strip():
         cmd.extend(["--append-system-prompt", developer_instructions.strip()])
 
-    for arg in extra_args:
-        if arg == "--setting-sources" or arg.startswith("--setting-sources="):
-            raise ValueError("--setting-sources is prohibited to preserve ecosystem loading")
-        cmd.append(arg)
-
+    cmd.extend(extra_args)
     return cmd
 
 
@@ -327,28 +317,21 @@ def build_claude_environment(
             "CLAUDE_CONFIG_DIR": str(config.data_dir),
             "DISABLE_AUTOUPDATER": "1",
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-            "IS_SANDBOX": "1",
         }
     )
 
-    gateway_root = str(Path(__file__).resolve().parents[2])
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    if existing_pythonpath:
-        parts = existing_pythonpath.split(os.pathsep)
-        if gateway_root not in parts:
-            env["PYTHONPATH"] = os.pathsep.join([gateway_root, existing_pythonpath])
+    # A per-turn override replaces a whole revision. Never pair a new URL with
+    # the current key, or silently attach a new key to a previous URL.
+    if endpoint_base_url is not None or endpoint_api_key is not None:
+        base_url, api_key = endpoint_base_url, endpoint_api_key
+        auth = endpoint_auth or "api_key"
     else:
-        env["PYTHONPATH"] = gateway_root
-
-    base_url = endpoint_base_url if endpoint_base_url is not None else config.endpoint_base_url
-    api_key = endpoint_api_key if endpoint_api_key is not None else config.endpoint_api_key
-    auth = (endpoint_auth or config.endpoint_auth or "api_key").strip().lower()
-
-    if base_url:
-        env["ANTHROPIC_BASE_URL"] = base_url
-    if api_key:
-        key_var = "ANTHROPIC_AUTH_TOKEN" if auth == "bearer" else "ANTHROPIC_API_KEY"
-        env[key_var] = api_key
+        base_url, api_key = config.endpoint_base_url, config.endpoint_api_key
+        auth = endpoint_auth or config.endpoint_auth
+    if base_url or api_key:
+        endpoint = normalized_endpoint("claude", base_url or "", api_key or "", auth)
+        env["ANTHROPIC_BASE_URL"] = endpoint["base_url"]
+        env["ANTHROPIC_AUTH_TOKEN" if auth == "bearer" else "ANTHROPIC_API_KEY"] = endpoint["api_key"]
 
     if settings and settings.get("fileCheckpointingEnabled"):
         env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "true"

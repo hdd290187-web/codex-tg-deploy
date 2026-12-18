@@ -14,11 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
-from .credentials import Credentials
-from .engine.claude import ClaudeEngine, ClaudeEngineConfig
-from .engine.codex import CodexEngine, CodexEngineConfig
+from .credentials import Credentials, endpoint_ready
 from .engine.protocol import AgentEngine
-from .storage import UnifiedStorage
+from .i18n import t, workspace_scope
+from .storage import UnifiedStorage, make_dm_workspace_key
 from .storage.goals import GoalStore
 from .telegram import TelegramError, clean_filename
 
@@ -32,7 +31,7 @@ def default_codex_home() -> Path:
     env_home = os.getenv("CODEX_HOME", "").strip()
     if env_home:
         return Path(env_home)
-    return Path("/root/.codex") if os.name == "posix" else (Path.home() / ".codex")
+    return Path.home() / ".codex"
 
 
 def recover_codex_base_url() -> str | None:
@@ -55,9 +54,9 @@ def recover_codex_base_url() -> str | None:
 def seed_initial_credentials(config: Config, credentials: Credentials) -> None:
     env_seeds: dict[str, tuple[str | None, str | None, str]] = {
         "codex": (
-            recover_codex_base_url(),
+            os.getenv("CODEX_TG_BASE_URL", "").strip() or None,
             os.getenv("CODEX_TG_API_KEY", "").strip() or None,
-            "api_key",
+            config.codex_auth,
         ),
         "claude": (
             config.claude_base_url,
@@ -66,8 +65,9 @@ def seed_initial_credentials(config: Config, credentials: Credentials) -> None:
         ),
     }
     for engine_id, (base_url, api_key, auth) in env_seeds.items():
-        if not credentials.current_ref(engine_id) and api_key:
-            credentials.save(engine_id, base_url or "", api_key, auth)
+        if not credentials.current_ref(engine_id) and (api_key or auth == "login"):
+            # A new key must never pick up an old endpoint from a template or CLI config.
+            credentials.save(engine_id, base_url or "", api_key or "", auth)
 
 
 def build_default_engines(
@@ -77,6 +77,9 @@ def build_default_engines(
     *,
     default_cwd: str,
 ) -> tuple[AgentEngine, ...]:
+    from .engine.claude import ClaudeEngine, ClaudeEngineConfig
+    from .engine.codex import CodexEngine, CodexEngineConfig
+
     codex_ep = credentials.get("codex")
     claude_ep = credentials.get("claude")
     codex = CodexEngine(
@@ -86,11 +89,14 @@ def build_default_engines(
             plan_reasoning_effort=config.plan_reasoning_effort,
             endpoint_base_url=str(codex_ep["base_url"]) if codex_ep.get("base_url") else None,
             endpoint_api_key=str(codex_ep["api_key"]) if codex_ep.get("api_key") else None,
+            endpoint_auth=str(codex_ep.get("auth") or "api_key"),
             codex_home=default_codex_home(),
             default_cwd=default_cwd,
         ),
         goal_store=goal_store,
     )
+    if not config.enable_claude:
+        return (codex,)
     claude = ClaudeEngine(
         ClaudeEngineConfig(
             data_dir=config.database_path.parent / "claude",
@@ -166,8 +172,8 @@ async def download_message_attachment(
     if source is None:
         return []
     declared = int(source.get("file_size") or 0)
-    if declared and declared > config.max_upload_bytes:
-        raise TelegramError(f"文件超过限制（最大 {config.max_upload_bytes // 1024 // 1024} MiB）")
+    if declared < 0 or declared > config.max_upload_bytes:
+        raise TelegramError(t("runtime.file_max", size=config.max_upload_bytes // 1024 // 1024))
     chat_obj = message.get("chat")
     chat_id = (
         int(chat_obj["id"])
@@ -177,7 +183,15 @@ async def download_message_attachment(
     suffix = Path(filename).suffix[:16]
     date = datetime.now(timezone.utc).strftime("%Y%m%d")
     target = config.upload_dir / str(chat_id) / date / f"{uuid.uuid4().hex}{suffix}"
-    await telegram.download(str(source["file_id"]), target, config.max_upload_bytes)
+    if not target.resolve().is_relative_to(config.upload_dir.resolve()) or config.upload_dir.is_symlink():
+        raise TelegramError(t("runtime.bad_upload"))
+    try:
+        await telegram.download(str(source["file_id"]), target, config.max_upload_bytes)
+        if target.is_symlink() or not target.is_file() or target.stat().st_size > config.max_upload_bytes:
+            raise TelegramError(t("runtime.bad_upload"))
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
     await storage.tasks.aadd_event("UPLOAD", f"Saved {kind} upload: {target}")
     entry: dict[str, str] = {"path": str(target), "kind": kind, "name": filename}
     if mime:
@@ -194,14 +208,14 @@ async def start_engines_resilient(gateway: Any) -> None:
         if callable(mcp_fn):
             mcp_fn(gateway.delivery.delivery_config(engine.engine_id))
         ep = gateway.credentials.get(engine.engine_id)
-        if ep.get("base_url") and ep.get("api_key"):
+        if endpoint_ready(ep):
             cfg_fn = getattr(engine, "configure_endpoint", None)
             if callable(cfg_fn):
                 cfg_fn(str(ep["base_url"]), str(ep["api_key"]), str(ep.get("auth") or "api_key"))
         if not gateway.storage.db.get_meta(f"endpoint_state:{engine.engine_id}"):
             gateway.storage.db.set_meta(
                 f"endpoint_state:{engine.engine_id}",
-                "READY" if (ep.get("base_url") and ep.get("api_key")) else "UNCONFIGURED",
+                "UNTESTED" if endpoint_ready(ep) else "UNCONFIGURED",
             )
     gateway.router_ctx.sync_engines_pre_instructions(enabled=pstate.enabled, instructions=ptext)
     try:
@@ -219,7 +233,7 @@ async def start_engines_resilient(gateway: Any) -> None:
 
 async def sync_initial_config_templates(gateway: Any) -> None:
     """Perform initial signed config template sync with polymorphic engine reload."""
-    if not gateway.config_sync.public_key.exists():
+    if not gateway.config.release_base_url or not gateway.config_sync.public_key.exists():
         return
     if any(
         gateway.config_sync.status(eng.engine_id).get("template_version")
@@ -260,12 +274,18 @@ async def run_update_status_monitor(gateway: Any) -> None:
         if status and status.get("state") in {"SUCCESS", "FAILED"}:
             uid = str(status.get("id") or "")
             if uid and uid != gateway.storage.db.get_meta("announced_update_id", ""):
-                if not status.get("notified"):
-                    await gateway.router_ctx.send(
-                        gateway.config.allowed_chat_id,
-                        str(status.get("detail") or "更新任务已结束")[:1500],
-                    )
-                await gateway.storage.db.aset_meta("announced_update_id", uid)
+                try:
+                    if not status.get("notified"):
+                        with workspace_scope(gateway.storage, make_dm_workspace_key(gateway.config.allowed_chat_id)):
+                            await gateway.router_ctx.send(
+                                gateway.config.allowed_chat_id,
+                                gateway.sanitize(str(status.get("detail") or t("runtime.update_done")))[:1500],
+                            )
+                except Exception:
+                    # Retain the receipt for the next poll when Telegram is unavailable.
+                    pass
+                else:
+                    await gateway.storage.db.aset_meta("announced_update_id", uid)
         with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
             await asyncio.wait_for(gateway.stop_event.wait(), timeout=3.0)
 

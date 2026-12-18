@@ -8,6 +8,7 @@ execution without cross-thread connection sharing.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import sqlite3
 import threading
@@ -133,7 +134,9 @@ class StorageDB:
         loop = asyncio.get_running_loop()
         executor = self._get_executor()
         call: Callable[[], T] = functools.partial(fn, *args, **kwargs)
-        return await loop.run_in_executor(executor, call)
+        # Preserve the task-local language and time zone in the dedicated SQLite thread.
+        ctx = contextvars.copy_context()
+        return await loop.run_in_executor(executor, ctx.run, call)
 
     def close(self) -> None:
         """Shut down the dedicated async DB executor synchronously."""

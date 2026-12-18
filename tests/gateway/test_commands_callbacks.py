@@ -21,10 +21,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_updater import _make_components_fixture
 
 from codex_tg.app import Gateway
-from codex_tg.config_defaults import render_claude_settings, render_codex_config
+from codex_tg.config_defaults import CodexTemplateOptions, render_claude_settings, render_codex_config
 from codex_tg.engine import CompactOutcome, GoalStatus, TokenUsage
 from codex_tg.models import ProviderModel
-from codex_tg.router import SUPPORTED_COMMANDS, TELEGRAM_MENU_COMMANDS
+from codex_tg.router import SUPPORTED_COMMANDS, TELEGRAM_MENU_COMMANDS, telegram_menu_commands
 from codex_tg.router.context import AUXILIARY_COMMANDS
 from codex_tg.storage import make_dm_workspace_key
 
@@ -136,7 +136,10 @@ async def test_menu_commands_strict_limit_and_set_my_commands_on_start(
 
     gw, _codex, _claude, tg, _catalog = await _make_env(tmp_path, monkeypatch)
     try:
-        assert tg.commands_set == [list(TELEGRAM_MENU_COMMANDS)]
+        assert tg.command_languages == ["", "zh"]
+        assert tg.commands_set == [list(TELEGRAM_MENU_COMMANDS), list(telegram_menu_commands("zh-CN"))]
+        assert [name for name, _ in tg.commands_set[1]] == expected.split()
+        assert not tg.webhook_deleted
         await gw.handle_message(make_message("/help", message_id=1))
         guide = tg.sent[-1]["text"]
         assert gw.config.version in guide
@@ -203,6 +206,7 @@ async def test_inline_button_tree_depth_strictly_at_most_two_layers(
             "cfg:endpoint",
             "cfg:instructions",
             "cfg:groups",
+            "cfg:language",
         ]
 
         # None of Depth-2 panels may contain sub-navigation prefixes (other than cfg:home back).
@@ -373,7 +377,8 @@ async def test_settings_full_flow_engine_model_effort_endpoint_instructions_grou
 
         custom_btn = next(b for b in _flatten_buttons(tg.edits[-1]["keyboard"]) if ":custom:0" in b["callback_data"])
         await gw.handle_callback(make_callback(custom_btn["callback_data"], message_id=mid))
-        assert "gpt-6.3-astra" in tg.sent[-1]["text"]
+        assert "自定义模型 ID" in tg.sent[-1]["text"] and "/cancel" in tg.sent[-1]["text"]
+        assert "gpt-6.3-astra" not in tg.sent[-1]["text"]
         await gw.handle_message(make_message("opus[1m]", message_id=2))
         assert gw.workspace_manager.get_workspace(dm_ws).model == "opus[1m]"  # type: ignore[union-attr]
 
@@ -390,7 +395,7 @@ async def test_settings_full_flow_engine_model_effort_endpoint_instructions_grou
         assert ws_after_eff.effort == "max"
         assert ws_after_eff.plan_effort == "xhigh"
 
-        # 4) Endpoint config (URL + Key -> message deleted + probe + apply + masked)
+        # 4) Endpoint config (URL + Key -> delete message, apply, mask, then separately confirm paid probe)
         await gw.handle_callback(make_callback("cfg:endpoint", message_id=mid))
         assert "****cdef" in tg.edits[-1]["text"]
         await gw.handle_callback(make_callback("ep:cfg:claude", message_id=mid))
@@ -400,10 +405,17 @@ async def test_settings_full_flow_engine_model_effort_endpoint_instructions_grou
         assert (2002, 4) in tg.deleted
         assert gw.credentials.get("claude")["base_url"] == "https://new-claude.relay.invalid/v1"
         assert gw.credentials.get("claude")["api_key"] == new_key
-        assert any(u == "https://new-claude.relay.invalid/v1" for u, _ in claude.probe_calls)
+        assert not claude.probe_calls
+        assert "未调用模型" in tg.sent[-1]["text"]
+        assert gw.storage.db.get_meta("endpoint_state:claude") == "UNTESTED"
         assert all(new_key not in m["text"] for m in tg.sent)
 
         await gw.handle_callback(make_callback("ep:test:claude", message_id=mid))
+        confirmation = tg.keyboards[-1]
+        assert "收费" in confirmation["text"] and not claude.probe_calls
+        confirm = confirmation["keyboard"][0][0]["callback_data"]
+        await gw.handle_callback(make_callback(confirm, message_id=confirmation["message_id"]))
+        assert claude.probe_calls == [("https://new-claude.relay.invalid/v1", new_key)]
         assert "连接测试" in tg.sent[-1]["text"]
         assert new_key not in tg.sent[-1]["text"]
 
@@ -454,7 +466,12 @@ async def test_settings_full_flow_engine_model_effort_endpoint_instructions_grou
         await gw.handle_callback(make_callback("cfg:groups", message_id=mid))
         assert "Team Lab" in tg.edits[-1]["text"]
         await gw.handle_callback(make_callback(f"grp:unbind:{group_id}", message_id=mid))
+        assert gw.workspace_manager.is_group_authorized(group_id)
+        unbind = tg.edits[-1]["keyboard"][0][0]["callback_data"]
+        await gw.handle_callback(make_callback(unbind, message_id=mid))
         assert not gw.workspace_manager.is_group_authorized(group_id)
+        await gw.handle_callback(make_callback(unbind, message_id=mid))
+        assert "已过期" in tg.answers[-1]["text"]
     finally:
         await gw.close()
 
@@ -463,7 +480,7 @@ async def test_settings_full_flow_engine_model_effort_endpoint_instructions_grou
 async def test_syncconfig_three_way_merge_conflict_resolution_status_and_export(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    codex_template = render_codex_config()
+    codex_template = render_codex_config(CodexTemplateOptions(model="template-model"))
     claude_template = render_claude_settings()
     manifest_path, _pub_path = _make_signed_manifest(tmp_path, codex_template, claude_template, version=2)
     monkeypatch.setenv("CODEX_TG_CONFIG_TEMPLATE_URL", str(manifest_path))
@@ -471,7 +488,8 @@ async def test_syncconfig_three_way_merge_conflict_resolution_status_and_export(
     # Pre-seed a conflicting local Codex config.toml (model differs from template).
     codex_home = tmp_path / "codex_home"
     codex_home.mkdir(exist_ok=True)
-    local_conflict = codex_template.replace('model = "gpt-6.3-astra"', 'model = "local-custom-model"')
+    local_conflict = codex_template.replace('model = "template-model"', 'model = "local-custom-model"')
+    assert local_conflict != codex_template
     (codex_home / "config.toml").write_text(local_conflict, encoding="utf-8")
 
     gw, codex, claude, tg, _catalog = await _make_env(tmp_path, monkeypatch)
@@ -490,7 +508,10 @@ async def test_syncconfig_three_way_merge_conflict_resolution_status_and_export(
         assert "同步完成" in tg.sent[-1]["text"]
         assert codex.reload_count == 1
         assert claude.reload_count == 1
-        assert 'model = "gpt-6.3-astra"' in (codex_home / "config.toml").read_text("utf-8")
+        assert 'model = "template-model"' in (codex_home / "config.toml").read_text("utf-8")
+        await gw.handle_callback(make_callback("sync:template", message_id=conflict_kb["message_id"]))
+        assert tg.answers[-1]["show_alert"] and "已过期" in tg.answers[-1]["text"]
+        assert codex.reload_count == claude.reload_count == 1
 
         # 3) /syncconfig status
         await gw.handle_message(make_message("/syncconfig status", message_id=2))
@@ -589,6 +610,11 @@ async def test_update_preview_checks_signed_notes_and_components_independently(
         assert not launched
         files["latest.json.sig"] = private.sign(release)
         await gw.handle_callback(make_callback("upd:all", message_id=panel["message_id"]))
+        assert not launched
+        confirm = tg.keyboards[-1]
+        await gw.handle_callback(
+            make_callback(confirm["keyboard"][0][0]["callback_data"], message_id=confirm["message_id"])
+        )
         assert launched == ["all"]
     finally:
         await gw.close()
@@ -609,6 +635,13 @@ async def test_update_menu_and_mode_trigger_with_busy_guard(
         assert upd_cbs == {"upd:normal", "upd:force", "upd:codex", "upd:claude", "upd:all", "upd:check"}
 
         await gw.handle_callback(make_callback("upd:codex", message_id=upd_kb["message_id"]))
+        assert launched == []
+        update_confirmation = tg.keyboards[-1]
+        update_callback = update_confirmation["keyboard"][0][0]["callback_data"]
+        assert "codex" in update_confirmation["text"]
+        await gw.handle_callback(make_callback(update_callback, message_id=update_confirmation["message_id"]))
+        await gw.handle_callback(make_callback(update_callback, message_id=update_confirmation["message_id"]))
+        assert "已过期" in tg.answers[-1]["text"]
         assert launched == ["codex"]
         assert "已启动独立更新任务" in tg.sent[-1]["text"]
 

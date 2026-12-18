@@ -1,4 +1,4 @@
-"""Polymorphic, secret-sanitized local & network diagnostics for Gateway v3.0."""
+"""Polymorphic, secret-sanitized local and network diagnostics for the Gateway."""
 from __future__ import annotations
 
 import asyncio
@@ -21,8 +21,9 @@ from .components import codex_components
 from .config import Config
 from .config_audit import AuditResult, audit_claude, audit_codex
 from .config_sync import ConfigSync, _resolve_local_endpoint
-from .credentials import Credentials
+from .credentials import Credentials, endpoint_ready, execution_mode
 from .engine.registry import EngineRegistry
+from .i18n import localize_config_report, localize_internal, t
 from .operations import DeliveryService
 from .pre_instructions import PromptState, PromptStore
 from .storage import UnifiedStorage
@@ -49,6 +50,11 @@ class DiagnosticTarget(Protocol):
     def update_status(self) -> dict[str, Any] | None: ...
 
 
+def has_template_source(cfg: Config) -> bool:
+    # Without a base or explicit override ConfigSync.endpoint() is only a relative path.
+    return bool(cfg.release_base_url.strip().rstrip("/") or os.getenv("CODEX_TG_CONFIG_TEMPLATE_URL", "").strip())
+
+
 async def systemd_state(unit: str) -> str:
     """Query systemd unit active state with a bounded timeout."""
     try:
@@ -64,10 +70,10 @@ async def systemd_state(unit: str) -> str:
         except (asyncio.TimeoutError, TimeoutError):
             proc.kill()
             await proc.wait()
-            return "检查超时"
-        return output.decode("utf-8", errors="replace").strip() or "无法检查"
+            return t("diagnose.timeout")
+        return output.decode("utf-8", errors="replace").strip() or t("diagnose.unavailable")
     except OSError:
-        return "systemctl 不可用"
+        return t("diagnose.no_systemd")
 
 
 def _resolve_codex_home() -> Path:
@@ -86,16 +92,22 @@ def memory_status(proc: Path = Path("/proc/meminfo"), cgroup: Path = Path("/sys/
         if total <= 0 or not 0 <= free <= total:
             raise ValueError
     except (OSError, ValueError, IndexError, KeyError):
-        return "未检测", "无法读取系统内存指标"
-    scope = "主机"
+        return t("diagnose.not_checked"), t("diagnose.memory_unknown")
+    scope = t("diagnose.host")
     with contextlib.suppress(OSError, ValueError):
         limit = int((cgroup / "memory.max").read_text("ascii"))
         current = int((cgroup / "memory.current").read_text("ascii"))
         if 0 < limit < total and current >= 0:
             total, free = limit, max(0, min(free, limit - current))
-            scope = "容器"
-    state = "偏低" if free < 128 * 1024**2 or free / total < 0.10 else "正常"
-    return state, f"{scope}可用 {free / 1024**2:.0f} / {total / 1024**2:.0f} MiB（{free / total:.0%}）"
+            scope = t("diagnose.container")
+    state = t("diagnose.low") if free < 128 * 1024**2 or free / total < 0.10 else t("common.ok")
+    return state, t(
+        "diagnose.memory_detail", scope=scope, free=free / 1024**2, total=total / 1024**2, ratio=free / total
+    )
+
+
+def _audit_row(name: str, audit: AuditResult) -> tuple[str, str, str]:
+    return name, localize_internal(audit.state), localize_config_report(audit.detail)
 
 
 def _audit_codex_local(
@@ -105,29 +117,29 @@ def _audit_codex_local(
     components: dict[str, Any] | None = None
     try:
         components = codex_components()
+        runtime_version = components.get("runtime_version") or t("diagnose.cli_missing")
         rows.append(
             (
                 "Codex SDK/Runtime",
-                "正常" if components.get("paired") else "异常",
-                f"SDK {components.get('sdk')} / {components.get('runtime_version')} "
-                f"({components.get('runtime_path')})",
+                t("common.ok") if components.get("paired") else t("diagnose.error"),
+                f"SDK {components.get('sdk') or t('common.unknown')} / {runtime_version}"
+                f" ({components.get('runtime_path') or t('common.unknown')})",
             )
         )
-        cli_ver = str(components.get("cli_version") or "")
-        rows.append(
-            (
-                "全局 Codex CLI",
-                "正常" if cli_ver.startswith("codex-cli") else "未安装/异常",
-                f"{cli_ver} / {components.get('cli_installation')} ({components.get('cli_path')})",
-            )
-        )
+        cli_path = components.get("cli_path")
+        if components.get("cli_installation") == "bundled":
+            rows.append((t("diagnose.global_cli"), t("common.ok") if components.get("paired") else t("diagnose.error"),
+                         f"{runtime_version} ({cli_path})"))
+        else:
+            detail = t("diagnose.cli_external", path=cli_path) if cli_path else t("diagnose.cli_bundled")
+            rows.append((t("diagnose.global_cli"), t("diagnose.cli_optional"), detail))
     except Exception as exc:
-        rows.append(("Codex SDK/Runtime", "未验证", type(exc).__name__))
+        rows.append(("Codex SDK/Runtime", t("common.unverified"), type(exc).__name__))
     codex_audit: AuditResult = audit_codex(
         _resolve_codex_home() / "config.toml",
         (components or {}).get("runtime_path"),
     )
-    rows.append(("Codex config.toml", codex_audit.state, codex_audit.detail))
+    rows.append(_audit_row("Codex config.toml", codex_audit))
     return rows
 
 
@@ -137,7 +149,7 @@ def _audit_claude_local(
     command = health_meta.get("command")
     cmd_str = str(command) if isinstance(command, str) and command else None
     claude_audit: AuditResult = audit_claude(data_dir / "claude" / "settings.json", cmd_str)
-    return [("Claude settings.json", claude_audit.state, claude_audit.detail)]
+    return [_audit_row("Claude settings.json", claude_audit)]
 
 
 _LOCAL_AUDITORS: Mapping[
@@ -159,11 +171,12 @@ def repair_directories(config: Config, delivery: DeliveryService) -> str:
     ]
     repaired: list[str] = []
     for folder in targets:
+        if folder.is_symlink():
+            raise OSError(t("diagnose.symlink"))
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with contextlib.suppress(OSError):
-            folder.chmod(0o700)
+        folder.chmod(0o700)
         repaired.append(str(folder))
-    return f"已修复 {len(repaired)} 个运行目录权限。"
+    return t("diagnose.repaired", count=len(repaired))
 
 
 async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
@@ -171,18 +184,22 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
     cfg = target.config
     sanitizer = target.sanitizer
     data_dir = cfg.database_path.parent
-    lines: list[str] = ["Gateway 一键诊断（未调用模型）"]
+    lines: list[str] = [t("diagnose.title"), t("permissions.mode", mode=execution_mode())]
     repairable = False
 
     def item(name: str, state: str, detail: str) -> None:
         safe_detail = sanitizer.sanitize(str(detail))[:380]
-        lines.append(f"{name}：{state} · {safe_detail}")
+        lines.append(t("diagnose.row", name=name, state=state, detail=safe_detail))
 
     uid = getattr(os, "geteuid", lambda: -1)()
     svc_state = await systemd_state("codex-tg.service")
     item(
         "Gateway/systemd",
-        "正常" if svc_state == "active" else "异常" if svc_state in {"failed", "inactive"} else "未确认",
+        t("common.ok")
+        if svc_state == "active"
+        else t("diagnose.error")
+        if svc_state in {"failed", "inactive"}
+        else t("diagnose.unknown"),
         f"v{cfg.version} / {svc_state} / UID {uid}",
     )
 
@@ -192,11 +209,13 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
         eid = engine.engine_id
         caps = engine.capabilities
         health = health_map.get(eid)
+        needs_login = bool(health and health.metadata.get("login_required"))
         if health is not None:
+            engine_state = t("common.ok") if health.healthy else t("diagnose.error")
             item(
-                f"{caps.display_name} 引擎",
-                "正常" if health.healthy else "异常",
-                f"{health.version or caps.baseline_version} / {health.detail}",
+                t("diagnose.engine", engine=caps.display_name),
+                t("diagnose.sign_in") if needs_login else engine_state,
+                f"{health.version or t('common.unknown')} / {localize_internal(health.detail)}",
             )
             auditor = _LOCAL_AUDITORS.get(eid)
             if auditor is not None:
@@ -205,18 +224,21 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
                 ):
                     item(audit_name, audit_state, audit_detail)
         else:
-            item(f"{caps.display_name} 引擎", "未检测", "健康检查无返回")
+            item(t("diagnose.engine", engine=caps.display_name), t("diagnose.not_checked"), t("diagnose.no_health"))
 
         endpoint = target.credentials.get(eid)
         url = str(endpoint.get("base_url") or "")
-        has_key = bool(endpoint.get("api_key"))
-        ep_state = target.storage.db.get_meta(
-            f"endpoint_state:{eid}", "READY" if (url and has_key) else "UNCONFIGURED"
-        )
+        configured = endpoint_ready(endpoint)
+        if endpoint.get("auth") == "login":
+            url = t("endpoint.login")
+        ep_state = target.storage.db.get_meta(f"endpoint_state:{eid}", "READY" if configured else "UNCONFIGURED")
+        credential_state = t("diagnose.configured") if configured else t("common.unconfigured")
+        if needs_login:
+            credential_state = ep_state = t("diagnose.sign_in")
         item(
-            f"{caps.display_name} 凭据",
-            "已配置（未调用模型）" if (url and has_key) else "未配置",
-            f"{url or '无 Endpoint'} / 最近状态 {ep_state}",
+            t("diagnose.credentials", engine=caps.display_name),
+            credential_state,
+            t("diagnose.endpoint_state", url=url or t("diagnose.no_endpoint"), state=ep_state),
         )
 
     workspaces = await target.storage.sessions.alist_workspaces()
@@ -224,10 +246,17 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
     active_goals = await target.storage.goals.alist_goals(status="active", limit=10)
     cwd_ok = Path(dm_workspace.cwd).is_dir()
     item(
-        "工作区与隔离",
-        "正常" if cwd_ok else "异常",
-        f"DM 目录 {dm_workspace.cwd} / 当前引擎 {dm_workspace.engine} / 会话 {format_short_id(dm_workspace.session_id)} / "
-        f"总工作区 {len(workspaces)} / 已授权群 {len(groups)} / 活跃 Goal {len(active_goals)}",
+        t("diagnose.workspace"),
+        t("common.ok") if cwd_ok else t("diagnose.error"),
+        t(
+            "diagnose.workspace_detail",
+            cwd=dm_workspace.cwd,
+            engine=dm_workspace.engine,
+            session=format_short_id(dm_workspace.session_id),
+            workspaces=len(workspaces),
+            groups=len(groups),
+            goals=len(active_goals),
+        ),
     )
 
     try:
@@ -235,11 +264,11 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
         network = await target.telegram.network_status()
         item(
             "Telegram Bot API",
-            "正常",
-            f"{network.get('network', 'DIRECT')} / getMe 成功",
+            t("common.ok"),
+            t("diagnose.telegram", network=network.get("network", "DIRECT")),
         )
     except Exception as exc:
-        item("Telegram Bot API", "异常", sanitizer.sanitize(str(exc)) or type(exc).__name__)
+        item("Telegram Bot API", t("diagnose.error"), sanitizer.sanitize(str(exc)) or type(exc).__name__)
 
     try:
         db_ok = await target.storage.ahealthy()
@@ -248,77 +277,100 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
         for suffix in ("", "-wal"):
             db_file = Path(str(cfg.database_path) + suffix)
             sizes.append(db_file.stat().st_size if db_file.is_file() else 0)
-        check = "通过" if db_ok else "失败"
-        item("SQLite", "正常" if db_ok else "异常",
-             f"quick_check {check} / schema v{schema_ver} / 数据 {sizes[0]/1024**2:.1f} MiB / WAL {sizes[1]/1024**2:.1f} MiB")
+        check = t("diagnose.passed") if db_ok else t("diagnose.failed_check")
+        item(
+            "SQLite",
+            t("common.ok") if db_ok else t("diagnose.error"),
+            t("diagnose.sqlite", check=check, version=schema_ver, size=sizes[0] / 1024**2, wal=sizes[1] / 1024**2),
+        )
     except Exception as exc:
-        item("SQLite", "异常", f"无法完成检查：{type(exc).__name__}")
+        item("SQLite", t("diagnose.error"), t("diagnose.incomplete", error=type(exc).__name__))
 
-    for name, folder in (("上传目录", cfg.upload_dir), ("成品目录", target.delivery.artifacts.vault)):
+    for name, folder in (
+        (t("diagnose.uploads"), cfg.upload_dir),
+        (t("diagnose.files"), target.delivery.artifacts.vault),
+    ):
         try:
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             with tempfile.TemporaryFile(dir=folder) as handle:
                 handle.write(b"diagnostic filesystem check")
                 handle.flush()
                 os.fsync(handle.fileno())
-            item(name, "正常", "可读写")
+            item(name, t("common.ok"), t("diagnose.writable"))
         except OSError as exc:
-            item(name, "异常", type(exc).__name__)
+            item(name, t("diagnose.error"), type(exc).__name__)
             repairable = True
 
     files = await target.storage.artifacts.alist_artifacts(cfg.allowed_chat_id, 1)
     if not files:
-        item("文件交付", "尚未验证", "尚无发送记录")
+        item(t("diagnose.delivery"), t("diagnose.unverified"), t("diagnose.no_delivery"))
     else:
         latest = files[0]
         item(
-            "文件交付",
-            "正常" if latest["status"] == "DELIVERED" else "待处理/异常",
-            f"最近文件 {latest['name']} / {latest['status']} / {latest.get('error') or 'OK'}",
+            t("diagnose.delivery"),
+            t("common.ok") if latest["status"] == "DELIVERED" else t("diagnose.pending"),
+            t(
+                "diagnose.latest_file",
+                name=latest["name"],
+                state=latest["status"],
+                detail=localize_internal(str(latest.get("error") or "OK")),
+            ),
         )
 
-    item("内存", *await asyncio.to_thread(memory_status))
+    item(t("diagnose.memory"), *await asyncio.to_thread(memory_status))
     try:
         disk = shutil.disk_usage(data_dir)
         remaining = disk.free / max(1, disk.total)
-        item("磁盘空间", "正常" if disk.free >= 512 * 1024**2 and remaining >= 0.05 else "偏低",
-             f"剩余 {disk.free / 1024**3:.2f} / {disk.total / 1024**3:.2f} GiB（{remaining:.0%}）")
+        item(
+            t("diagnose.disk"),
+            t("common.ok") if disk.free >= 512 * 1024**2 and remaining >= 0.05 else t("diagnose.low"),
+            t("diagnose.disk_detail", free=disk.free / 1024**3, total=disk.total / 1024**3, ratio=remaining),
+        )
     except OSError as exc:
-        item("磁盘空间", "异常", type(exc).__name__)
+        item(t("diagnose.disk"), t("diagnose.error"), type(exc).__name__)
 
-    missing = [dep for dep in ("curl", "openssl", "systemctl") if not shutil.which(dep)]
-    item("必要依赖", "异常" if missing else "正常", ", ".join(missing) if missing else "curl / openssl / systemctl")
+    tools = ("git", "openssl", "systemctl")
+    missing = [dep for dep in tools if not shutil.which(dep)]
+    item(
+        t("diagnose.dependencies"),
+        t("diagnose.error") if missing else t("common.ok"),
+        ", ".join(missing) if missing else " / ".join(tools),
+    )
 
     updater = Path("/usr/local/bin/codex-tg-updater")
     upd_status = target.update_status() or {}
     item(
         "Updater",
-        "正常" if os.access(updater, os.X_OK) else "未安装/受限",
-        str(upd_status.get("detail") or ("可执行" if updater.exists() else "未安装")),
+        t("common.ok") if os.access(updater, os.X_OK) else t("diagnose.restricted"),
+        str(upd_status.get("detail") or (t("diagnose.executable") if updater.exists() else t("diagnose.missing"))),
     )
 
-    if cfg.release_public_key_path.is_file():
+    release_base = cfg.release_base_url.strip().rstrip("/")
+    if not release_base:
+        item("Release", t("common.unconfigured"), t("diagnose.manual_update"))
+    elif cfg.release_public_key_path.is_file():
         try:
             async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
                 manifest, signature = await asyncio.gather(
-                    client.get(cfg.release_base_url + "/latest.json"),
-                    client.get(cfg.release_base_url + "/latest.json.sig"),
+                    client.get(release_base + "/latest.json"),
+                    client.get(release_base + "/latest.json.sig"),
                 )
                 manifest.raise_for_status()
                 signature.raise_for_status()
             public_key = serialization.load_pem_public_key(cfg.release_public_key_path.read_bytes())
-            verify_fn = getattr(public_key, "verify", None)
-            if not callable(verify_fn):
+            if not isinstance(public_key, Ed25519PublicKey):
                 raise ValueError("unsupported public key")
-            verify_fn(signature.content, manifest.content)
+            public_key.verify(signature.content, manifest.content)
             rel_ver = json.loads(manifest.content).get("version", "unknown")
-            item("Release", "正常", f"最新 {rel_ver} / Ed25519 验签通过")
+            item("Release", t("common.ok"), t("diagnose.release_ok", version=rel_ver))
         except Exception as exc:
-            item("Release", "异常", f"下载或验签失败：{type(exc).__name__}")
+            item("Release", t("diagnose.error"), t("diagnose.signature_failed", error=type(exc).__name__))
     else:
-        item("Release", "未配置", "未找到发布签名公钥")
+        item("Release", t("common.unconfigured"), t("diagnose.no_release_key"))
 
-    if cfg.config_public_key_path.is_file():
+    if not has_template_source(cfg):
+        item(t("diagnose.templates"), t("common.unconfigured"), t("diagnose.manual_sync"))
+    elif cfg.config_public_key_path.is_file():
         try:
             config_endpoint = ConfigSync(
                 data_dir, cfg.release_base_url, cfg.config_public_key_path
@@ -340,26 +392,30 @@ async def diagnose(target: DiagnosticTarget) -> tuple[str, bool]:
                 raise ValueError("unsupported public key")
             cfg_public_key.verify(cfg_sig_bytes, cfg_manifest_bytes)
             cfg_ver = json.loads(cfg_manifest_bytes).get("version", "unknown")
-            item("配置模板", "正常", f"最新 v{cfg_ver} / Ed25519 验签通过")
+            item(t("diagnose.templates"), t("common.ok"), t("diagnose.config_ok", version=cfg_ver))
         except Exception as exc:
-            item("配置模板", "异常", f"下载或验签失败：{type(exc).__name__}")
+            item(t("diagnose.templates"), t("diagnose.error"), t("diagnose.signature_failed", error=type(exc).__name__))
     else:
-        item("配置模板", "未配置", "未找到配置模板签名公钥")
+        item(t("diagnose.templates"), t("common.unconfigured"), t("diagnose.no_config_key"))
 
     prompt = target.prompt_state()
     item(
-        "前置 Instructions",
-        "正常" if prompt.configured else "未配置",
-        f"{'ON' if prompt.enabled else 'OFF'} / {prompt.length} 字符",
+        t("diagnose.instructions"),
+        t("common.ok") if prompt.configured else t("common.unconfigured"),
+        t("diagnose.instruction_count", enabled="ON" if prompt.enabled else "OFF", length=prompt.length),
     )
 
     backups = target.backups.list()
     try:
         if backups:
             await asyncio.to_thread(target.backups.read, backups[0].name)
-        item("加密配置备份", "正常" if backups else "未配置", backups[0].name if backups else "可用 /backup 创建")
+        item(
+            t("diagnose.backups"),
+            t("common.ok") if backups else t("common.unconfigured"),
+            backups[0].name if backups else t("diagnose.create_backup"),
+        )
     except Exception as exc:
-        item("加密配置备份", "异常", f"解密校验失败：{type(exc).__name__}")
+        item(t("diagnose.backups"), t("diagnose.error"), t("diagnose.decrypt_failed", error=type(exc).__name__))
 
     report = sanitizer.sanitize("\n".join(lines))
     with contextlib.suppress(Exception):

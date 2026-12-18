@@ -6,6 +6,7 @@ import sqlite3
 import time
 from typing import Any
 
+from ..i18n import t
 from .db import StorageDB
 from .sessions import ChatSettingsRecord
 
@@ -13,7 +14,7 @@ _VALID_ENGINES: frozenset[str] = frozenset({"codex", "claude"})
 
 
 def decode_task_attachments(raw: str) -> list[dict[str, Any]]:
-    error = "原附件记录无效，请重新上传并提交任务。"
+    error = t("runtime.invalid_attachments")
     try:
         items = json.loads(raw)
     except (ValueError, TypeError) as exc:
@@ -69,32 +70,29 @@ class TaskStore:
         goal_spec_json: str | None = None,
     ) -> tuple[int, int, int]:
         with self.db.transaction() as conn:
+            batch = None
+            if batch_id is not None:
+                batch = conn.execute(
+                    "SELECT state, task_id, chat_id, workspace_key, topic_id FROM upload_batches WHERE id=?", (batch_id,)
+                ).fetchone()
+                if (batch is None or batch["chat_id"] != chat_id or batch["workspace_key"] != workspace_key
+                        or batch["topic_id"] != topic_id or batch["state"] not in {"SUBMITTING", "SUBMIT", "OPEN", "SUBMITTED"}):
+                    raise ValueError(t("runtime.bad_batch"))
             if source_ref:
                 prior = conn.execute(
-                    "SELECT id, thread_task_number FROM tasks WHERE source_ref=?",
+                    "SELECT id, thread_task_number, user_id, chat_id, workspace_key, topic_id FROM tasks WHERE source_ref=?",
                     (source_ref,),
                 ).fetchone()
                 if prior is not None:
+                    if (prior["user_id"] != user_id or prior["chat_id"] != chat_id or prior["workspace_key"] != workspace_key
+                            or prior["topic_id"] != topic_id):
+                        raise ValueError(t("runtime.wrong_topic"))
                     prior_id = int(prior["id"])
-                    if batch_id is not None:
-                        conn.execute(
-                            "UPDATE upload_batches SET state='SUBMITTED', task_id=? WHERE id=?",
-                            (prior_id, batch_id),
-                        )
-                    prior_number = (
-                        int(prior["thread_task_number"])
-                        if prior["thread_task_number"] is not None
-                        else 0
-                    )
-                    return prior_id, 0, prior_number
-
-            if batch_id is not None:
-                batch = conn.execute(
-                    "SELECT state FROM upload_batches WHERE id=?",
-                    (batch_id,),
-                ).fetchone()
-                if batch is None or str(batch["state"]) not in {"SUBMITTING", "SUBMIT", "OPEN"}:
-                    raise ValueError("批次已取消或不可提交")
+                    if batch is not None and batch["task_id"] != prior_id:
+                        raise ValueError(t("runtime.bad_batch"))
+                    return prior_id, 0, int(prior["thread_task_number"] or 0)
+            if batch is not None and (batch["state"] == "SUBMITTED" or batch["task_id"] is not None):
+                raise ValueError(t("runtime.bad_batch"))
 
             resolved_settings = settings
             if resolved_settings is None:

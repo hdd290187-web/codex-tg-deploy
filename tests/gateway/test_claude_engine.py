@@ -52,6 +52,12 @@ from codex_tg.storage.db import StorageDB
 from codex_tg.storage.goals import GoalStore
 
 
+@pytest.fixture(autouse=True)
+def isolate_workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODEX_TG_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("CODEX_TG_EXECUTION_MODE", raising=False)
+
+
 class FakeStdin:
     """In-memory async stdin double capturing NDJSON frames written by ClaudeEngine."""
 
@@ -357,7 +363,7 @@ def test_protocol_compliance_and_capabilities(tmp_path: Path) -> None:
     assert "max" in caps.supported_efforts
 
 
-def test_build_command_flags_efforts_autocompact_mcp_and_ecosystem_preservation(
+def test_build_command_flags_efforts_autocompact_and_isolated_mcp(
     tmp_path: Path,
 ) -> None:
     settings_path = tmp_path / "settings.json"
@@ -400,26 +406,29 @@ def test_build_command_flags_efforts_autocompact_mcp_and_ecosystem_preservation(
         assert cmd[cmd.index("--input-format") + 1] == "stream-json"
         assert "--verbose" in cmd
         assert "--include-partial-messages" in cmd
-        assert cmd[cmd.index("--permission-mode") + 1] == "bypassPermissions"
-        assert "--dangerously-skip-permissions" in cmd
+        assert cmd[cmd.index("--permission-mode") + 1] == "dontAsk"
+        assert cmd[cmd.index("--permission-prompts") + 1] == "none"
+        assert "--restricted" in cmd
+        assert "--dangerously-skip-permissions" not in cmd
+        assert "Bash" not in cmd[cmd.index("--tools") + 1]
         assert cmd[cmd.index("--effort") + 1] == effort
         assert cmd[cmd.index("--model") + 1] == "claude-opus-4-6"
         assert "--autocompact" in cmd
-        # Default "auto" emits bare --autocompact without an "auto" positional value.
+        # The CLI requires a threshold argument, even for auto.
         ac_idx = cmd.index("--autocompact")
-        assert cmd[ac_idx + 1].startswith("--")
+        assert cmd[ac_idx + 1] == "auto"
         assert "--forward-subagent-text" in cmd
         assert cmd[cmd.index("--session-id") + 1] == sid
         assert cmd[cmd.index("--append-system-prompt") + 1] == "Use concise Chinese replies."
 
-        # MCP merges user settings.json mcpServers + telegram delivery MCP without strict truncation.
+        # The gateway alone supplies the delivery MCP.
         mcp_raw = cmd[cmd.index("--mcp-config") + 1]
         mcp_obj = json.loads(mcp_raw)
-        assert "github" in mcp_obj["mcpServers"]
+        assert "github" not in mcp_obj["mcpServers"]
         assert mcp_obj["mcpServers"]["telegram"] == delivery_mcp
-        assert "--strict-mcp-config" not in cmd
+        assert "--strict-mcp-config" in cmd
 
-        # REDLINE: --setting-sources must NEVER appear so CLAUDE.md/Skills/Plugins/Hooks load intact.
+        # --restricted already ignores project and user settings.
         assert "--setting-sources" not in cmd
         assert not any(arg.startswith("--setting-sources") for arg in cmd)
 
@@ -443,7 +452,8 @@ def test_build_command_custom_autocompact_thresholds_and_resume(tmp_path: Path) 
     )
     engine_pct = ClaudeEngine(cfg_pct)
     cmd_pct = engine_pct.build_command(session_id=sid)
-    assert cmd_pct[cmd_pct.index("--autocompact") + 1] == "80%"
+    assert cmd_pct[cmd_pct.index("--autocompact") + 1] == "auto"
+    assert engine_pct.build_environment()["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] == "80"
     assert "--forward-subagent-text" not in cmd_pct
     env_pct = engine_pct.build_environment()
     assert env_pct["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] == "80"
@@ -494,7 +504,7 @@ def test_build_environment_auth_modes_and_checkpointing(tmp_path: Path) -> None:
     assert env_key["ANTHROPIC_BASE_URL"] == "https://relay.example.com/anthropic"
     assert env_key["ANTHROPIC_API_KEY"] == fake_api_key
     assert "ANTHROPIC_AUTH_TOKEN" not in env_key
-    assert env_key["IS_SANDBOX"] == "1"
+    assert "IS_SANDBOX" not in env_key
     assert env_key["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] == "true"
 
     env_bearer = engine.build_environment(endpoint_auth="bearer")
@@ -810,7 +820,7 @@ async def test_full_stream_json_replay_events_subagents_tools_and_usage(
         return fake_proc
 
     engine = ClaudeEngine(
-        ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+        ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
         process_factory=fake_factory,
     )
     session = await engine.resume_session(
@@ -993,7 +1003,7 @@ async def test_run_goal_multi_turn_completes_and_persists_to_sqlite(tmp_path: Pa
 
         # Even if config.auto_compact=False, /goal must force --autocompact.
         engine = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path, auto_compact=False),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path, auto_compact=False),
             goal_store=goal_store,
             process_factory=fake_factory,
         )
@@ -1077,7 +1087,7 @@ async def test_run_goal_guardrails_max_turns_token_and_cost_budget(tmp_path: Pat
 
         # 1) max_turns guardrail
         eng_turns = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=make_factory(500, 0.01),
         )
@@ -1099,7 +1109,7 @@ async def test_run_goal_guardrails_max_turns_token_and_cost_budget(tmp_path: Pat
 
         # 2) token_budget guardrail
         eng_tok = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=make_factory(600, 0.01),
         )
@@ -1127,7 +1137,7 @@ async def test_run_goal_guardrails_max_turns_token_and_cost_budget(tmp_path: Pat
 
         # 3) max_budget_usd guardrail
         eng_usd = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=make_factory(200, 0.35),
         )
@@ -1185,7 +1195,7 @@ async def test_run_goal_blocked_marker_and_mid_run_interrupt_pause_clear(
             return proc
 
         engine = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=interrupt_factory,
         )
@@ -1260,7 +1270,7 @@ async def test_run_goal_blocked_marker_and_mid_run_interrupt_pause_clear(
             )
 
         eng_blocked = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=blocked_factory,
         )
@@ -1301,6 +1311,7 @@ async def test_steer_live_injection_writes_stream_json_and_returns_injected(
 
     engine = ClaudeEngine(
         ClaudeEngineConfig(
+            endpoint_api_key="synthetic-key",
             command="/usr/bin/claude",
             data_dir=tmp_path,
             allow_live_steer=True,
@@ -1360,7 +1371,7 @@ async def test_steer_live_injection_writes_stream_json_and_returns_injected(
 
 async def test_steer_structured_degradation_and_no_active_turn(tmp_path: Path) -> None:
     # 1) No active turn -> NO_ACTIVE_TURN
-    engine_idle = ClaudeEngine(ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path))
+    engine_idle = ClaudeEngine(ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path))
     idle_res = await engine_idle.steer(
         SteerRequest(workspace_key="dm:idle", session_id="missing-session", instruction="pivot")
     )
@@ -1379,6 +1390,7 @@ async def test_steer_structured_degradation_and_no_active_turn(tmp_path: Path) -
 
     engine_disabled = ClaudeEngine(
         ClaudeEngineConfig(
+            endpoint_api_key="synthetic-key",
             command="/usr/bin/claude",
             data_dir=tmp_path,
             allow_live_steer=False,
@@ -1418,6 +1430,7 @@ async def test_steer_structured_degradation_and_no_active_turn(tmp_path: Path) -
 
     engine_broken = ClaudeEngine(
         ClaudeEngineConfig(
+            endpoint_api_key="synthetic-key",
             command="/usr/bin/claude",
             data_dir=tmp_path,
             allow_live_steer=True,
@@ -1476,6 +1489,7 @@ async def test_honest_compact_never_spawns_subprocess_and_reports_live_usage(
 
     engine = ClaudeEngine(
         ClaudeEngineConfig(
+            endpoint_api_key="synthetic-key",
             command="/usr/bin/claude",
             data_dir=tmp_path,
             auto_compact=True,
@@ -1522,6 +1536,7 @@ async def test_honest_compact_never_spawns_subprocess_and_reports_live_usage(
 
     engine_off = ClaudeEngine(
         ClaudeEngineConfig(
+            endpoint_api_key="synthetic-key",
             command="/usr/bin/claude",
             data_dir=tmp_path,
             auto_compact=False,
@@ -1585,7 +1600,7 @@ async def test_run_goal_resume_from_sqlite_and_runtime_and_failure_paths(
             )
 
         engine = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=complete_factory,
         )
@@ -1625,7 +1640,7 @@ async def test_run_goal_resume_from_sqlite_and_runtime_and_failure_paths(
             )
 
         eng_rt = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=slow_factory,
         )
@@ -1655,7 +1670,7 @@ async def test_run_goal_resume_from_sqlite_and_runtime_and_failure_paths(
             return FakeSubprocess(returncode=1, stderr_bytes=b"upstream 502 bad gateway")
 
         eng_fail = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=failing_factory,
         )
@@ -1691,7 +1706,7 @@ async def test_steer_when_stdin_externally_closed_returns_unsupported(tmp_path: 
         return proc
 
     engine = ClaudeEngine(
-        ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path, allow_live_steer=True),
+        ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path, allow_live_steer=True),
         process_factory=fake_factory,
     )
     session = await engine.create_session(cwd=str(tmp_path), workspace_key="dm:closed")
@@ -1824,7 +1839,7 @@ async def test_run_turn_unexpected_session_id_and_health_check_timeout(tmp_path:
         )
 
     engine = ClaudeEngine(
-        ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+        ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
         process_factory=wrong_sid_factory,
     )
     session = await engine.create_session(cwd=str(tmp_path), workspace_key="dm:mismatch")
@@ -1847,6 +1862,7 @@ async def test_run_turn_unexpected_session_id_and_health_check_timeout(tmp_path:
 
     eng_timeout = ClaudeEngine(
         ClaudeEngineConfig(
+            endpoint_api_key="synthetic-key",
             command="/usr/bin/claude",
             data_dir=tmp_path,
             version_timeout_seconds=0.05,
@@ -1883,7 +1899,7 @@ async def test_run_goal_intra_turn_runtime_timeout_interrupts_subprocess_and_per
             return proc
 
         engine = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=hanging_turn_factory,
         )
@@ -1938,6 +1954,7 @@ async def test_run_turn_injects_per_turn_delivery_task_id_without_mutating_share
     tmp_path: Path,
 ) -> None:
     spawned_cmds: list[tuple[str, ...]] = []
+    spawned_mcp: list[dict[str, Any]] = []
     base_mcp = {
         "command": "python3",
         "args": ["-m", "codex_tg.delivery_mcp"],
@@ -1947,11 +1964,15 @@ async def test_run_turn_injects_per_turn_delivery_task_id_without_mutating_share
     async def fake_factory(*args: str, **kwargs: Any) -> FakeSubprocess:
         _ = kwargs
         spawned_cmds.append(args)
+        assert "tok-shared" not in str(args)
+        private_mcp = Path(args[args.index("--mcp-config") + 1])
+        spawned_mcp.append(json.loads(private_mcp.read_text(encoding="utf-8"))["mcpServers"]["telegram"])
         sid = args[args.index("--session-id") + 1]
         return FakeSubprocess(stdout_lines=_make_ndjson(_make_turn_events(sid, final_text="ok")))
 
     engine = ClaudeEngine(
         ClaudeEngineConfig(
+            endpoint_api_key="synthetic-key",
             command="/usr/bin/claude",
             data_dir=tmp_path,
             delivery_mcp=base_mcp,
@@ -1970,8 +1991,8 @@ async def test_run_turn_injects_per_turn_delivery_task_id_without_mutating_share
     )
     assert len(spawned_cmds) == 2
 
-    mcp1 = json.loads(spawned_cmds[0][spawned_cmds[0].index("--mcp-config") + 1])["mcpServers"]["telegram"]
-    mcp2 = json.loads(spawned_cmds[1][spawned_cmds[1].index("--mcp-config") + 1])["mcpServers"]["telegram"]
+    mcp1, mcp2 = spawned_mcp
+    assert all(not Path(cmd[cmd.index("--mcp-config") + 1]).exists() for cmd in spawned_cmds)
     assert mcp1["env"]["CODEX_TG_DELIVERY_TASK_ID"] == "101"
     assert mcp2["env"]["CODEX_TG_DELIVERY_TASK_ID"] == "202"
     assert mcp1["env"]["CODEX_TG_DELIVERY_TOKEN"] == "tok-shared"
@@ -2088,7 +2109,7 @@ async def test_run_goal_strips_endpoint_and_secrets_while_preserving_runtime_end
             )
 
         engine = ClaudeEngine(
-            ClaudeEngineConfig(command="/usr/bin/claude", data_dir=tmp_path),
+            ClaudeEngineConfig(command="/usr/bin/claude", endpoint_api_key="synthetic-key", data_dir=tmp_path),
             goal_store=goal_store,
             process_factory=fake_factory,
         )

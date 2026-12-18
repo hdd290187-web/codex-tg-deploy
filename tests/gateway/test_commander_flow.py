@@ -730,6 +730,13 @@ async def test_live_codex_endpoint_update_and_probe_defer_reload_until_idle(tmp_
 
         # Probing endpoint while busy must also NOT call apply_endpoint or interrupt active turn
         await gw.handle_callback(make_callback("ep:test:codex", message_id=mid))
+        assert not codex.probe_calls
+        confirmation = tg.keyboards[-1]
+        assert "收费" in confirmation["text"]
+        await gw.handle_callback(
+            make_callback(confirmation["keyboard"][0][0]["callback_data"], message_id=confirmation["message_id"])
+        )
+        assert len(codex.probe_calls) == 1
         assert len(codex.apply_endpoint_calls) == apply_calls_before
         assert "连接测试" in tg.sent[-1]["text"]
         assert codex.interrupted_workspaces == []

@@ -9,6 +9,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from .i18n import localize_internal, t, workspace_scope
 from .storage import (
     BatchStore,
     SessionStore,
@@ -111,10 +112,6 @@ class Batches:
         )
         self.lock = asyncio.Lock()
         self.event = asyncio.Event()
-        self._known_chats: set[int] = set()
-        default_chat = getattr(getattr(gateway, "config", None), "allowed_chat_id", None)
-        if default_chat is not None:
-            self._known_chats.add(int(default_chat))
         self.batch_store.recover_submitting()
 
     def _default_chat_id(self) -> int:
@@ -133,13 +130,14 @@ class Batches:
             chat_id = self._default_chat_id()
         raw_topic = topic_id if topic_id is not None else message.get("message_thread_id")
         resolved_topic = int(raw_topic) if raw_topic is not None else None
+        if resolved_topic is None and chat_id != self._default_chat_id():
+            resolved_topic = 0
         if workspace_key is not None:
             resolved_ws = workspace_key
         elif resolved_topic is not None:
             resolved_ws = make_topic_workspace_key(chat_id, resolved_topic)
         else:
             resolved_ws = make_dm_workspace_key(chat_id)
-        self._known_chats.add(chat_id)
         return chat_id, resolved_ws, resolved_topic
 
     def _filter_workspace_batches(
@@ -149,9 +147,23 @@ class Batches:
         topic_id: int | None,
     ) -> list[dict[str, Any]]:
         if topic_id is not None:
-            return [b for b in batches if b.get("workspace_key") == workspace_key]
+            return [
+                b for b in batches if b.get("workspace_key") == workspace_key and (b.get("topic_id") or 0) == topic_id
+            ]
         # DM matches both canonical dm:<chat_id> and legacy NULL workspace_key rows.
-        return [b for b in batches if b.get("workspace_key") in (workspace_key, None)]
+        return [b for b in batches if b.get("workspace_key") in (workspace_key, None) and b.get("topic_id") is None]
+
+    def _batch_authorized(self, batch: Mapping[str, Any]) -> bool:
+        chat_id = int(batch["chat_id"])
+        topic_id = batch.get("topic_id")
+        key = batch.get("workspace_key")
+        if chat_id == self._default_chat_id():
+            return topic_id is None and key in (None, make_dm_workspace_key(chat_id))
+        return (
+            key == make_topic_workspace_key(chat_id, int(topic_id or 0))
+            and self.session_store is not None
+            and self.session_store.is_group_authorized(chat_id, self.g.config.allowed_user_id)
+        )
 
     def recover_submitting(self) -> int:
         return self.batch_store.recover_submitting()
@@ -185,7 +197,6 @@ class Batches:
         topic_id: int | None = None,
     ) -> dict[str, Any]:
         target_chat = self._default_chat_id() if chat_id is None else int(chat_id)
-        self._known_chats.add(target_chat)
         resolved_ws = workspace_key
         if resolved_ws is None:
             resolved_ws = (
@@ -281,7 +292,7 @@ class Batches:
                 if opened:
                     await self._send_text(
                         chat_id,
-                        "已有待提交批次；/run 提交或 /cancel 取消。",
+                        t("batch.exists"),
                         topic_id=resolved_topic,
                     )
                 else:
@@ -294,7 +305,7 @@ class Batches:
                     if created:
                         await self._send_text(
                             chat_id,
-                            "手动批量模式已开启：后续文件和普通文字都进入本批次，尚不执行。/run 提交；/cancel 取消。",
+                            t("batch.started"),
                             topic_id=resolved_topic,
                         )
                 return True
@@ -303,17 +314,17 @@ class Batches:
                 if not opened:
                     await self._send_text(
                         chat_id,
-                        "没有待提交批次；/batch 开启。",
+                        t("batch.empty"),
                         topic_id=resolved_topic,
                     )
                     return True
                 active_batch = opened[-1]
                 if command == "/cancel":
                     await self.batch_store.acancel_batch(int(active_batch["id"]))
-                    reply = "批次已取消，未执行。"
+                    reply = t("batch.cancelled")
                 else:
                     await self.batch_store.amark_submit_and_retry_failed(int(active_batch["id"]))
-                    reply = "正在完成所有附件下载并提交；失败附件会明确报告，不会静默遗漏。"
+                    reply = t("batch.submitting")
                 self.event.set()
                 self.g.worker_event.set()
                 await self._send_text(chat_id, reply, topic_id=resolved_topic)
@@ -342,7 +353,7 @@ class Batches:
                     )
                     await self._send_text(
                         chat_id,
-                        "收到已提交相册的迟到附件，暂存为手动批次。请 /run 单独提交或 /cancel；未自动重复执行。",
+                        t("batch.late"),
                         topic_id=resolved_topic,
                     )
 
@@ -376,7 +387,7 @@ class Batches:
                 await self.batch_store.aset_batch_state(batch_id, "ERROR")
                 await self._send_text(
                     chat_id,
-                    f"批次超过 {MAX_MEMBERS} 条，未接收本条；请拆分批次，当前批次需 /run 确认提交。",
+                    t("batch.full", limit=MAX_MEMBERS),
                     topic_id=resolved_topic,
                 )
                 return True
@@ -390,125 +401,130 @@ class Batches:
             self.event.set()
             return True
 
-    async def _all_open_batches(self) -> list[dict[str, Any]]:
-        chat_ids: set[int] = set(self._known_chats)
-        default_chat = getattr(getattr(self.g, "config", None), "allowed_chat_id", None)
-        if default_chat is not None:
-            chat_ids.add(int(default_chat))
-        if self.session_store is not None:
-            for group in await self.session_store.alist_authorized_groups(active_only=True):
-                chat_ids.add(group.chat_id)
-        batches: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        for chat_id in sorted(chat_ids):
-            for batch in await self.batch_store.aopen_batches(chat_id):
-                bid = int(batch["id"])
-                if bid not in seen:
-                    seen.add(bid)
-                    batches.append(batch)
-        return batches
+    async def process(self) -> bool:
+        """Return whether an automatic batch may need another quiet-period check."""
+        batches = await self.batch_store.db.run(self.batch_store.pending_batches)
+        for batch in batches:
+            key = str(batch.get("workspace_key") or make_dm_workspace_key(int(batch["chat_id"])))
+            with workspace_scope(self.batch_store, key):
+                await self._process_batch(batch)
+        return any(b["mode"] == "auto" and b["state"] == "OPEN" for b in batches)
 
-    async def process(self) -> None:
-        for batch in await self._all_open_batches():
-            batch_id = int(batch["id"])
-            if batch["state"] == "SUBMITTING":
+    async def _process_batch(self, batch: Mapping[str, Any]) -> None:
+        batch_id = int(batch["id"])
+        if batch["state"] == "SUBMITTING":
+            return
+        if not self._batch_authorized(batch):
+            await self.batch_store.acancel_batch(batch_id)
+            return
+
+        members = await self.batch_store.alist_members(batch_id)
+        for member in members:
+            if member["state"] != "PENDING":
                 continue
+            member_msg = json.loads(member["message_json"])
+            if not self._batch_authorized(batch):
+                await self.batch_store.acancel_batch(batch_id)
+                return
+            try:
+                attachments = await self.g.save_attachment(member_msg)
+                state, error = "READY", None
+            except Exception as exc:
+                attachments, state, error = [], "FAILED", self.g.sanitize(str(exc))[:250]
+            await self.batch_store.aupdate_member(
+                int(member["chat_id"]),
+                int(member["message_id"]),
+                state,
+                error,
+                json.dumps(attachments, ensure_ascii=False),
+            )
+            await self.progress(batch)
 
+        texts: list[str] = []
+        combined_attachments: list[dict[str, Any]] = []
+        current: dict[str, Any] | None = None
+        async with self.lock:
+            current = await self.batch_store.aget_batch(batch_id)
+            if current is None or current["state"] in {"CANCELLED", "SUBMITTED", "SUBMITTING"}:
+                return
             members = await self.batch_store.alist_members(batch_id)
+            if not members or any(m["state"] == "PENDING" for m in members):
+                return
+            if any(m["state"] == "FAILED" for m in members):
+                if current["state"] != "ERROR":
+                    await self.batch_store.aset_batch_state(batch_id, "ERROR")
+                return
+            due = current["state"] == "SUBMIT" or (
+                current["mode"] == "auto"
+                and current["state"] == "OPEN"
+                and time.time() - float(current["updated_at"]) >= QUIET_SECONDS
+            )
+            if not due:
+                return
             for member in members:
-                if member["state"] != "PENDING":
-                    continue
-                member_msg = json.loads(member["message_json"])
-                try:
-                    attachments = await self.g.save_attachment(member_msg)
-                    state, error = "READY", None
-                except Exception as exc:
-                    attachments, state, error = [], "FAILED", self.g.sanitize(str(exc))[:250]
-                await self.batch_store.aupdate_member(
-                    int(member["chat_id"]),
-                    int(member["message_id"]),
-                    state,
-                    error,
-                    json.dumps(attachments, ensure_ascii=False),
-                )
-                await self.progress(batch)
+                msg = json.loads(member["message_json"])
+                note = msg.get("text") or msg.get("caption") or ""
+                if note and note not in texts:
+                    texts.append(note)
+                combined_attachments.extend(json.loads(member["attachments_json"] or "[]"))
+            await self.batch_store.aset_batch_state(batch_id, "SUBMITTING")
 
-            texts: list[str] = []
-            combined_attachments: list[dict[str, Any]] = []
-            current: dict[str, Any] | None = None
-            async with self.lock:
-                current = await self.batch_store.aget_batch(batch_id)
-                if current is None or current["state"] in {"CANCELLED", "SUBMITTED", "SUBMITTING"}:
-                    continue
-                members = await self.batch_store.alist_members(batch_id)
-                if not members or any(m["state"] == "PENDING" for m in members):
-                    continue
-                if any(m["state"] == "FAILED" for m in members):
-                    if current["state"] != "ERROR":
-                        await self.batch_store.aset_batch_state(batch_id, "ERROR")
-                    continue
-                due = current["state"] == "SUBMIT" or (
-                    current["mode"] == "auto"
-                    and current["state"] == "OPEN"
-                    and time.time() - float(current["updated_at"]) >= QUIET_SECONDS
-                )
-                if not due:
-                    continue
-                for member in members:
-                    msg = json.loads(member["message_json"])
-                    note = msg.get("text") or msg.get("caption") or ""
-                    if note and note not in texts:
-                        texts.append(note)
-                    combined_attachments.extend(json.loads(member["attachments_json"] or "[]"))
-                await self.batch_store.aset_batch_state(batch_id, "SUBMITTING")
-
-            assert current is not None
-            batch_chat_id = int(current["chat_id"])
-            batch_topic_id = int(current["topic_id"]) if current.get("topic_id") is not None else None
-            prompt = "\n\n".join(texts) or "请检查我上传的文件，并按内容完成需要的操作。"
-            task_id = await self._submit_batch_task(prompt, combined_attachments, current)
-            if task_id is None:
-                await self.batch_store.aset_batch_state(batch_id, "ERROR")
-                await self._send_text(
-                    batch_chat_id,
-                    f"批次 {batch_id} 暂未提交：当前引擎未配置或工作目录无效。附件已保留，请修复配置后 /run 重试。",
-                    topic_id=batch_topic_id,
-                )
-                continue
-
-            # Ensure batch transitions out of SUBMITTING even if a test double did not call TaskStore.enqueue.
-            post = await self.batch_store.aget_batch(batch_id)
-            if post is not None and post["state"] == "SUBMITTING":
-                if self.task_store is not None and await self.task_store.atask(task_id, batch_chat_id):
-                    await self.batch_store.aset_batch_task(batch_id, task_id)
-                await self.batch_store.aset_batch_state(batch_id, "SUBMITTED")
-
-            self.g.worker_event.set()
+        assert current is not None
+        batch_chat_id = int(current["chat_id"])
+        batch_topic_id = int(current["topic_id"]) if current.get("topic_id") is not None else None
+        if not self._batch_authorized(current):
+            await self.batch_store.acancel_batch(batch_id)
+            return
+        prompt = "\n\n".join(texts) or t("batch.default_prompt")
+        task_id = await self._submit_batch_task(prompt, combined_attachments, current)
+        if task_id is None:
+            await self.batch_store.aset_batch_state(batch_id, "ERROR")
             await self._send_text(
                 batch_chat_id,
-                f"批次 {batch_id} 已提交为一个任务（ID {task_id}），共 {len(combined_attachments)} 个附件、{len(texts)} 段说明。",
+                t("batch.not_submitted", batch=batch_id),
                 topic_id=batch_topic_id,
             )
+            return
+
+        # Ensure batch transitions out of SUBMITTING even if a test double did not call TaskStore.enqueue.
+        post = await self.batch_store.aget_batch(batch_id)
+        if post is not None and post["state"] == "SUBMITTING":
+            if self.task_store is not None and await self.task_store.atask(task_id, batch_chat_id):
+                await self.batch_store.aset_batch_task(batch_id, task_id)
+            await self.batch_store.aset_batch_state(batch_id, "SUBMITTED")
+
+        self.g.worker_event.set()
+        if not self._batch_authorized(current):
+            return
+        await self._send_text(
+            batch_chat_id,
+            t("batch.submitted", batch=batch_id, number=task_id, files=len(combined_attachments), notes=len(texts)),
+            topic_id=batch_topic_id,
+        )
 
     async def progress(self, batch: Mapping[str, Any]) -> None:
         batch_id = int(batch["id"])
         current = await self.batch_store.aget_batch(batch_id)
-        if current is None or current["state"] == "CANCELLED":
+        if current is None or current["state"] == "CANCELLED" or not self._batch_authorized(current):
             return
         rows = await self.batch_store.alist_members(batch_id)
-        errors = [str(r["error"]) for r in rows if r["state"] == "FAILED" and r.get("error")]
+        errors = [localize_internal(str(r["error"])) for r in rows if r["state"] == "FAILED" and r.get("error")]
         failed_count = sum(1 for r in rows if r["state"] == "FAILED")
         ready_count = sum(1 for r in rows if r["state"] == "READY")
-        mode_label = "手动 /run 提交" if current["mode"] == "manual" else "自动合并（静默 3 秒后提交）"
-        text = (
-            f"批次 {batch_id} · {mode_label}\n"
-            f"已接收 {len(rows)} 条；下载完成 {ready_count}；失败 {failed_count}。"
+        mode_label = t("batch.manual") if current["mode"] == "manual" else t("batch.auto")
+        text = t(
+            "batch.progress",
+            batch=batch_id,
+            mode=mode_label,
+            received=len(rows),
+            ready=ready_count,
+            failed=failed_count,
         )
         if failed_count:
             detail = "\n".join(errors[:4])
             if detail:
                 text += "\n" + detail
-            text += "\n尚未提交任何任务。/run 重试失败下载，/cancel 取消。"
+            text += t("batch.failed")
         chat_id = int(current["chat_id"])
         topic_id = int(current["topic_id"]) if current.get("topic_id") is not None else None
         if current.get("progress_id"):
@@ -520,8 +536,11 @@ class Batches:
 
     async def run(self) -> None:
         while not self.g.stop_event.is_set():
+            self.event.clear()
+            timeout = 0.5
             try:
-                await self.process()
+                if not await self.process():
+                    timeout = 15.0
             except Exception as exc:
                 detail = self.g.sanitize(str(exc))[:250]
                 if self.task_store is not None:
@@ -529,6 +548,5 @@ class Batches:
                 else:
                     self.g.store.add_event("BATCH_ERROR", detail)
                 await self.batch_store.arecover_submitting()
-            self.event.clear()
             with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
-                await asyncio.wait_for(self.event.wait(), 0.5)
+                await asyncio.wait_for(self.event.wait(), timeout)

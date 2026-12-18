@@ -131,3 +131,102 @@ def normalize_config_for_sync(engine: str, doc: Mapping[str, Any]) -> dict[str, 
     """
     normalized, _ = normalize_config_with_report(engine, doc)
     return normalized
+
+
+def codex_read_only(doc: Mapping[str, Any]) -> bool:
+    # Do not promote a restrictive or unfamiliar named profile to workspace writes.
+    profile = doc.get("default_permissions")
+    return doc.get("sandbox_mode") == "read-only" or profile not in (None, ":workspace", ":danger-full-access")
+
+
+def claude_restrictions(permissions: object) -> dict[str, Any]:
+    """Retain local denial rules and plan-only access in a non-interactive session."""
+    if not isinstance(permissions, Mapping):
+        raise ValueError("Claude permissions must be an object")
+    rules: dict[str, Any] = {}
+    for name in ("deny", "ask"):
+        if name in permissions:
+            items = permissions[name]
+            if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+                raise ValueError("Invalid local Claude permission rules")
+            rules[name] = list(items)
+    if permissions.get("defaultMode") == "plan":
+        rules["deny"] = list(dict.fromkeys([*rules.get("deny", []), "Edit", "Write", "NotebookEdit"]))
+    return rules
+
+
+def legacy_full_access(engine: str, doc: Mapping[str, Any]) -> bool:
+    if engine == "codex":
+        workspace = doc.get("sandbox_workspace_write")
+        return (
+            doc.get("sandbox_mode") == "danger-full-access"
+            or doc.get("default_permissions") == ":danger-full-access"
+            or isinstance(workspace, Mapping) and bool(workspace.get("writable_roots") or workspace.get("network_access"))
+        )
+    permissions = doc.get("permissions")
+    return isinstance(permissions, Mapping) and permissions.get("defaultMode") == "bypassPermissions"
+
+
+def restrict_permissions(engine: str, doc: dict[str, Any]) -> None:
+    """Apply the portable baseline. Local full access exists only in the process."""
+    if engine == "codex":
+        doc["approval_policy"] = "never"
+        doc["sandbox_mode"] = "read-only" if codex_read_only(doc) else "workspace-write"
+        for key in ("default_permissions", "permissions", "sandbox_workspace_write"):
+            doc.pop(key, None)
+    elif engine == "claude":
+        permissions = doc.setdefault("permissions", {})
+        if not isinstance(permissions, dict):
+            raise ValueError("Claude 配置模板无效：permissions 必须是对象")
+        permissions.update(claude_restrictions(permissions))
+        permissions["defaultMode"] = "dontAsk"
+    else:
+        raise ValueError("Unsupported engine")
+
+
+# Signed templates distribute data, never machine trust, processes, or routing.
+_CODEX_TEMPLATE_KEYS = frozenset({
+    "model", "review_model", "model_provider", "model_providers", "model_reasoning_effort",
+    "plan_mode_reasoning_effort", "model_reasoning_summary", "model_verbosity", "model_context_window",
+    "model_auto_compact_token_limit", "approval_policy", "sandbox_mode", "web_search", "features", "agents",
+})
+_CLAUDE_TEMPLATE_KEYS = frozenset({
+    "model", "language", "effortLevel", "modelSettings", "autoCompactEnabled", "autoMemoryEnabled",
+    "fileCheckpointingEnabled", "showThinkingSummaries", "permissions",
+})
+_PROVIDER_DATA_KEYS = frozenset({
+    "name", "supports_websockets", "websocket_connect_timeout_ms", "request_max_retries",
+    "stream_max_retries", "stream_idle_timeout_ms",
+})
+
+
+def template_data(engine: str, document: Mapping[str, Any]) -> dict[str, Any]:
+    """Return only portable, non-executable data from an installer or sync template."""
+    keys = _CODEX_TEMPLATE_KEYS if engine == "codex" else _CLAUDE_TEMPLATE_KEYS
+    doc = {key: _clone_value(value) for key, value in document.items() if key in keys}
+    restrict_permissions(engine, doc)
+    if engine == "claude":
+        doc["permissions"] = {"defaultMode": "dontAsk"}
+        if isinstance(models := doc.get("modelSettings"), dict):
+            doc["modelSettings"] = {
+                key: {"effortLevel": value["effortLevel"]} for key, value in models.items()
+                if isinstance(value, dict) and "effortLevel" in value
+            }
+        return doc
+    if isinstance(agents := doc.get("agents"), dict):
+        doc["agents"] = {
+            key: ({k: v for k, v in value.items() if k in {"description", "nickname_candidates"}}
+                  if isinstance(value, dict) else value)
+            for key, value in agents.items()
+            if not isinstance(value, dict) or "description" in value
+        }
+    if isinstance(features := doc.get("features"), dict):
+        doc["features"] = {key: value for key, value in features.items() if key in {
+            "api_key_model_discovery", "image_generation", "goals", "memories", "multi_agent_v2",
+        }}
+    if isinstance(providers := doc.get("model_providers"), dict):
+        doc["model_providers"] = {
+            key: {name: v for name, v in value.items() if name in _PROVIDER_DATA_KEYS}
+            for key, value in providers.items() if isinstance(value, dict)
+        }
+    return doc

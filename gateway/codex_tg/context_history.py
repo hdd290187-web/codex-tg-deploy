@@ -5,10 +5,10 @@ import json
 import logging
 import sqlite3
 import time
-from datetime import datetime, timezone
 from typing import Any
 
 from .engine.protocol import CompactEvent, CompactOutcome, CompactResult
+from .i18n import current_timezone, local_datetime, t
 from .storage import UnifiedStorage
 
 
@@ -33,7 +33,7 @@ async def record_compaction(
     usage = event.usage
     row = {
         "at": event.timestamp if isinstance(event, CompactEvent) else time.time(),
-        "source": "引擎通知" if isinstance(event, CompactEvent) else "手动请求",
+        "source": "engine" if isinstance(event, CompactEvent) else "manual",
         "tokens": usage.effective_total_tokens if usage else None,
     }
 
@@ -58,9 +58,16 @@ async def recent_compactions(storage: UnifiedStorage, workspace_key: str, engine
     lines = []
     for row in entries[:5]:
         try:
-            stamp = datetime.fromtimestamp(row["at"], tz=timezone.utc)
+            stamp = local_datetime(row["at"])
+            # Old snapshots stored a rendered Chinese label instead of a source code.
+            if row["source"] in ("manual", "手动请求"):
+                source = t("runtime.compact_manual")
+            elif row["source"] in ("engine", "引擎通知"):
+                source = t("runtime.compact_engine")
+            else:
+                continue
             suffix = f" · {row['tokens']:,} tokens" if isinstance(row.get("tokens"), int) else ""
-            lines.append(f"{stamp:%m-%d %H:%M} UTC · {row['source']}{suffix}")
+            lines.append(f"{stamp:%m-%d %H:%M} {current_timezone()} · {source}{suffix}")
         except (ValueError, KeyError, TypeError, OverflowError, OSError):
             continue
     return lines

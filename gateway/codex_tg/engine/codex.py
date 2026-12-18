@@ -1,4 +1,4 @@
-"""Codex 0.174.0 AgentEngine implementation over native openai_codex SDK.
+"""Codex 0.173.0 AgentEngine implementation over native openai_codex SDK.
 
 Composed from:
 - :mod:`codex_tg.engine.codex_events`: pure Notification -> AgentEvent mapping,
@@ -10,13 +10,16 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
+from openai_codex import ApprovalMode, AsyncCodex, CodexConfig
 
 from ..config_defaults import CODEX_BASELINE_VERSION, CODEX_REASONING_EFFORTS
+from ..credentials import checked_workspace, endpoint_ready, normalized_endpoint
+from ..i18n import t
 from ..pre_instructions import compose_developer_instructions, sync_agents_md
 from ..storage.goals import GoalRecord, GoalStore
 from ._codex_goal import (
@@ -31,6 +34,8 @@ from ._codex_runtime import (
     CodexEngineConfig,
     CodexRuntimeState,
     SessionState,
+    execution_sandbox,
+    sdk_model,
 )
 from ._codex_sdk import (
     build_sdk_config,
@@ -65,7 +70,7 @@ logger = logging.getLogger(__name__)
 
 
 class CodexEngine:
-    """Unified :class:`AgentEngine` implementation backed by ``openai_codex`` 0.174.0."""
+    """Unified :class:`AgentEngine` implementation backed by ``openai_codex`` 0.173.0."""
 
     def __init__(
         self,
@@ -84,6 +89,7 @@ class CodexEngine:
         self._started: bool = False
         self._endpoint_dirty: bool = False
         self._lifecycle_lock = asyncio.Lock()
+        self._dispatches = 0
 
     @property
     def engine_id(self) -> EngineId:
@@ -178,7 +184,17 @@ class CodexEngine:
 
     def has_active_runs(self) -> bool:
         """Return ``True`` while any Codex turn or goal is in flight across any workspace."""
-        return bool(self._state.active_runs)
+        return self._dispatches > 0 or bool(self._state.active_runs)
+
+    @contextmanager
+    def _hold_client(self) -> Iterator[None]:
+        # A task is already using the current binding while the SDK is waiting
+        # for a thread/turn id, before it appears in active_runs.
+        self._dispatches += 1
+        try:
+            yield
+        finally:
+            self._dispatches -= 1
 
     def configure_endpoint(
         self,
@@ -187,14 +203,18 @@ class CodexEngine:
         auth: str = "api_key",
     ) -> None:
         """Update Codex endpoint settings, marking the running client for reload if changed."""
-        _ = auth
+        if base_url or api_key or auth == "login":
+            ep = normalized_endpoint("codex", base_url or "", api_key or "", auth)
+            base_url, api_key = ep["base_url"], ep["api_key"]
         changed = (
-            self.config.endpoint_base_url != base_url
+            self.config.endpoint_auth != auth
+            or self.config.endpoint_base_url != base_url
             or self.config.endpoint_api_key != api_key
         )
+        self.config.endpoint_auth = auth
         self.config.endpoint_base_url = base_url
         self.config.endpoint_api_key = api_key
-        if changed and self._started:
+        if changed and (self._started or self._lifecycle_lock.locked()):
             self._endpoint_dirty = True
 
     async def apply_endpoint(
@@ -218,7 +238,7 @@ class CodexEngine:
     def set_delivery_mcp(self, delivery_mcp: Mapping[str, Any] | None) -> None:
         """Update Telegram delivery MCP configuration for future client starts."""
         updated = dict(delivery_mcp) if delivery_mcp is not None else None
-        if self.config.delivery_mcp != updated and self._started:
+        if self.config.delivery_mcp != updated and (self._started or self._lifecycle_lock.locked()):
             self._endpoint_dirty = True
         self.config.delivery_mcp = updated
 
@@ -264,6 +284,9 @@ class CodexEngine:
                 and self.config.prompt_store is not None
             ):
                 self.sync_pre_instructions()
+            # A binding may change while the SDK is awaiting its initialize response.
+            # Only changes made before this snapshot are included in this process.
+            self._endpoint_dirty = False
             sdk_config = self.build_sdk_config()
             client = self._client_factory(sdk_config)
             enter = getattr(client, "__aenter__", None)
@@ -276,7 +299,6 @@ class CodexEngine:
             self._sdk_config = sdk_config
             self._client = client
             self._started = True
-            self._endpoint_dirty = False
 
     async def close(self) -> None:
         """Close the Codex app-server client and clear in-memory session caches."""
@@ -293,9 +315,52 @@ class CodexEngine:
                 if callable(close_fn):
                     await close_fn()
 
+    async def _signed_in(self) -> bool:
+        try:
+            with self._hold_client():
+                result = await asyncio.wait_for(self._require_client().account(refresh_token=False), timeout=5)
+            return result.account is not None and result.account.root.type == "chatgpt"
+        except Exception:
+            return False
+
     async def health_check(self) -> EngineHealth:
-        """Verify Codex app-server initialization state and version metadata."""
-        return check_codex_health(self._state, started=self._started, client=self._client)
+        """Report app-server health separately from the owner's local sign-in state."""
+        status = check_codex_health(self._state, started=self._started, client=self._client)
+        if status.healthy and self.config.endpoint_auth == "login":
+            signed_in = await self._signed_in()
+            return EngineHealth(
+                healthy=True, version=status.version,
+                detail=status.detail if signed_in else t("auth.codex_login_required"),
+                metadata={**status.metadata, "login_required": not signed_in},
+            )
+        return status
+
+    async def _require_login(self) -> None:
+        if self.config.endpoint_auth == "login" and not await self._signed_in():
+            raise RuntimeError(t("auth.codex_login_required"))
+
+    def _check_dispatch(self, cwd: str) -> None:
+        if self._endpoint_dirty:
+            raise RuntimeError("Codex endpoint change pending. Retry after the active run finishes.")
+        if not self.config.endpoint_api_key and self.config.endpoint_auth != "login":
+            raise RuntimeError("Configure a Codex API key or CLI login before submitting a task")
+        if checked_workspace(cwd) != cwd:
+            raise ValueError("Codex requires a canonical working directory")
+
+    def _check_request(self, request: TurnRequest) -> None:
+        if request.session.engine_id != self.engine_id or request.workspace_key != request.session.workspace_key:
+            raise ValueError("Codex request and session workspace mismatch")
+        if "endpoint" not in request.metadata:
+            return
+        ep = request.metadata["endpoint"]
+        if not isinstance(ep, Mapping) or ep.get("engine", "codex") != "codex" or not endpoint_ready(ep):
+            raise ValueError("Incomplete or mismatched Codex endpoint revision")
+        requested = normalized_endpoint("codex", ep.get("base_url") or "", ep.get("api_key") or "", ep.get("auth", "api_key"))
+        current = normalized_endpoint(
+            "codex", self.config.endpoint_base_url or "", self.config.endpoint_api_key or "", self.config.endpoint_auth,
+        )
+        if requested != current:
+            raise RuntimeError("Codex endpoint changed before task dispatch. Retry with the bound revision.")
 
     def _thread_config_payload(self) -> dict[str, Any] | None:
         if self.config.plan_reasoning_effort:
@@ -312,6 +377,8 @@ class CodexEngine:
         developer_instructions: str | None = None,
     ) -> SessionHandle:
         """Create a new workspace-isolated Codex thread."""
+        await self._require_login()
+        self._check_dispatch(cwd)
         client = self._require_client()
         resolved_model = model or self.config.default_model
         resolved_effort = effort or self.config.default_effort
@@ -319,15 +386,16 @@ class CodexEngine:
             developer_instructions
         )
         model_provider = self.config.active_provider_id
-        thread = await client.thread_start(
-            approval_mode=ApprovalMode.deny_all,
-            cwd=cwd,
-            model=resolved_model,
-            model_provider=model_provider,
-            sandbox=Sandbox.full_access,
-            developer_instructions=resolved_instructions,
-            config=self._thread_config_payload(),
-        )
+        with self._hold_client():
+            thread = await client.thread_start(
+                approval_mode=ApprovalMode.deny_all,
+                cwd=cwd,
+                model=sdk_model(resolved_model),
+                model_provider=model_provider,
+                sandbox=execution_sandbox(self.config),
+                developer_instructions=resolved_instructions,
+                config=self._thread_config_payload(),
+            )
         session_id = str(thread.id)
         metadata: dict[str, Any] = {}
         if model_provider:
@@ -355,6 +423,8 @@ class CodexEngine:
         developer_instructions: str | None = None,
     ) -> SessionHandle:
         """Resume an existing Codex thread, falling back cleanly if rollout is missing."""
+        await self._require_login()
+        self._check_dispatch(cwd)
         client = self._require_client()
         resolved_model = model or self.config.default_model
         resolved_effort = effort or self.config.default_effort
@@ -363,16 +433,17 @@ class CodexEngine:
         )
         model_provider = self.config.active_provider_id
         try:
-            thread = await client.thread_resume(
-                session_id,
-                approval_mode=ApprovalMode.deny_all,
-                cwd=cwd,
-                model=resolved_model,
-                model_provider=model_provider,
-                sandbox=Sandbox.full_access,
-                developer_instructions=resolved_instructions,
-                config=self._thread_config_payload(),
-            )
+            with self._hold_client():
+                thread = await client.thread_resume(
+                    session_id,
+                    approval_mode=ApprovalMode.deny_all,
+                    cwd=cwd,
+                    model=sdk_model(resolved_model),
+                    model_provider=model_provider,
+                    sandbox=execution_sandbox(self.config),
+                    developer_instructions=resolved_instructions,
+                    config=self._thread_config_payload(),
+                )
         except Exception as exc:
             if "no rollout found for thread id" not in str(exc).lower():
                 raise
@@ -436,8 +507,12 @@ class CodexEngine:
         model: str | None = None,
         developer_instructions: str | None = None,
     ) -> tuple[SessionHandle, Any]:
+        self._check_dispatch(session.cwd)
         cached = self._state.sessions.get(session.session_id)
         if cached is not None and cached.thread is not None:
+            await self._require_login()
+            if cached.handle.workspace_key != session.workspace_key or cached.handle.cwd != session.cwd:
+                raise ValueError("Codex session workspace mismatch")
             return session, cached.thread
         resumed = await self.resume_session(
             session.session_id,
@@ -459,18 +534,22 @@ class CodexEngine:
     ) -> TurnResult:
         """Execute a single Codex turn bound to ``request.workspace_key`` and ``request.session.cwd``."""
         await self.flush_pending_reload()
+        self._check_request(request)
         session, thread = await self._ensure_thread(
             request.session,
             model=request.model,
             developer_instructions=request.developer_instructions,
         )
-        return await execute_turn(
-            self._state,
-            session=session,
-            thread=thread,
-            request=request,
-            on_event=on_event,
-        )
+        self._check_request(request)
+        self._check_dispatch(session.cwd)
+        with self._hold_client():
+            return await execute_turn(
+                self._state,
+                session=session,
+                thread=thread,
+                request=request,
+                on_event=on_event,
+            )
 
     async def run_goal(
         self,
@@ -479,12 +558,17 @@ class CodexEngine:
         on_event: EventCallback | None = None,
     ) -> TurnResult:
         """Execute a native Codex ``ThreadGoal`` with full goal streaming and SQLite persistence."""
+        if request.goal is not None and request.goal.max_budget_usd is not None:
+            raise ValueError(t("goal.codex_usd"))
         await self.flush_pending_reload()
+        self._check_request(request)
         session, _thread = await self._ensure_thread(
             request.session,
             model=request.model,
             developer_instructions=request.developer_instructions,
         )
+        self._check_request(request)
+        self._check_dispatch(session.cwd)
         effective_request = (
             request
             if session is request.session
@@ -501,12 +585,13 @@ class CodexEngine:
                 metadata=request.metadata,
             )
         )
-        return await execute_goal(
-            self._state,
-            raw_client=self._raw_client(),
-            request=effective_request,
-            on_event=on_event,
-        )
+        with self._hold_client():
+            return await execute_goal(
+                self._state,
+                raw_client=self._raw_client(),
+                request=effective_request,
+                on_event=on_event,
+            )
 
     async def steer(self, request: SteerRequest) -> SteerResult:
         """Inject a mid-turn steering instruction into an active Codex turn or goal."""
@@ -574,8 +659,12 @@ class CodexEngine:
         an unknown/expired thread fails honestly without creating an orphan empty session.
         """
         previous = self._state.sessions.get(session_id)
-        if not force_resume and previous is not None and previous.thread is not None:
-            return
+        if previous is not None:
+            if cwd and cwd != previous.handle.cwd:
+                raise ValueError("Codex compact workspace mismatch")
+            if not force_resume and previous.thread is not None:
+                self._check_dispatch(previous.handle.cwd)
+                return
 
         client = self._require_client()
         resolved_cwd = (
@@ -583,6 +672,7 @@ class CodexEngine:
             or (previous.handle.cwd if previous is not None else None)
             or self.config.default_cwd
         )
+        self._check_dispatch(resolved_cwd)
         resolved_model = (
             previous.handle.model
             if previous is not None and previous.handle.model
@@ -598,16 +688,17 @@ class CodexEngine:
         )
         resolved_instructions = self._resolve_developer_instructions(None)
         model_provider = self.config.active_provider_id
-        thread = await client.thread_resume(
-            session_id,
-            approval_mode=ApprovalMode.deny_all,
-            cwd=resolved_cwd,
-            model=resolved_model,
-            model_provider=model_provider,
-            sandbox=Sandbox.full_access,
-            developer_instructions=resolved_instructions,
-            config=self._thread_config_payload(),
-        )
+        with self._hold_client():
+            thread = await client.thread_resume(
+                session_id,
+                approval_mode=ApprovalMode.deny_all,
+                cwd=resolved_cwd,
+                model=sdk_model(resolved_model),
+                model_provider=model_provider,
+                sandbox=execution_sandbox(self.config),
+                developer_instructions=resolved_instructions,
+                config=self._thread_config_payload(),
+            )
         resumed_id = str(thread.id)
         existing = self._state.sessions.get(resumed_id) or previous
         metadata: dict[str, Any] = {}
@@ -641,6 +732,13 @@ class CodexEngine:
         """Trigger native ``thread/compact/start`` and wait via event routing for confirmation."""
         await self.flush_pending_reload()
 
+        await self._require_login()
+        cached = self._state.sessions.get(session_id)
+        if cached is not None:
+            if cwd and cwd != cached.handle.cwd:
+                raise ValueError("Codex compact workspace mismatch")
+            self._check_dispatch(cached.handle.cwd)
+
         async def _ensure_loaded(force_resume: bool) -> None:
             await self._ensure_thread_loaded_for_compact(
                 session_id,
@@ -648,12 +746,13 @@ class CodexEngine:
                 force_resume=force_resume,
             )
 
-        return await execute_compact(
-            self._state,
-            raw_client=self._raw_client(),
-            session_id=session_id,
-            ensure_session=_ensure_loaded,
-        )
+        with self._hold_client():
+            return await execute_compact(
+                self._state,
+                raw_client=self._raw_client(),
+                session_id=session_id,
+                ensure_session=_ensure_loaded,
+            )
 
 
 __all__ = [

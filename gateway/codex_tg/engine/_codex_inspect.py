@@ -4,9 +4,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import tempfile
 from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as distribution_version
+from pathlib import Path
 from typing import Any
 
 from openai_codex import ApprovalMode, CodexConfig, Sandbox
@@ -23,11 +25,12 @@ from openai_codex.generated.v2_all import (
 from ..config_defaults import (
     CODEX_BASELINE_VERSION,
 )
-from ..credentials import validate_key, validate_url
+from ..credentials import normalized_endpoint
 from ..storage.sanitize import redact_secret_patterns
 from ._codex_runtime import (
     CodexEngineConfig,
     CodexRuntimeState,
+    sdk_model,
 )
 from ._codex_sdk import (
     _resolve_websockets_enabled,
@@ -88,7 +91,9 @@ def check_codex_health(
     except Exception as exc:
         return EngineHealth(
             healthy=False,
-            detail=f"Codex app-server unhealthy: {exc}",
+            detail="Codex app-server unhealthy: " + scrub_runtime_text(
+                str(exc) or type(exc).__name__, state.config.endpoint_api_key,
+            )[:300],
             version=None,
             metadata={
                 "started": started,
@@ -197,13 +202,14 @@ async def probe_codex_endpoint(
 ) -> tuple[bool, str, str]:
     """Probe a Codex endpoint using an isolated ephemeral read-only thread."""
     try:
-        validated_url = validate_url(base_url)
-        validated_key = validate_key(api_key)
+        endpoint = normalized_endpoint("codex", base_url, api_key)
+        validated_url, validated_key = endpoint["base_url"], endpoint["api_key"]
     except ValueError as exc:
         return False, _scrub_probe_text(str(exc), api_key), "api_key"
 
     resolved_model = model or config.default_model
     resolved_effort = effort or config.default_effort
+    probe_home = tempfile.TemporaryDirectory(prefix="codex-endpoint-")
     probe_cfg = CodexEngineConfig(
         default_model=resolved_model,
         default_effort=resolved_effort,
@@ -213,8 +219,8 @@ async def probe_codex_endpoint(
         provider_id=config.provider_id,
         provider_name=config.provider_name,
         provider_env_key=config.provider_env_key,
-        codex_home=config.codex_home,
-        default_cwd=config.default_cwd,
+        codex_home=Path(probe_home.name),
+        default_cwd=probe_home.name,
         delivery_mcp=None,
         prompt_store=None,
         prompt_enabled=False,
@@ -226,7 +232,7 @@ async def probe_codex_endpoint(
 
     client: Any | None = None
     try:
-        sdk_config = build_sdk_config(probe_cfg)
+        sdk_config = build_sdk_config(probe_cfg, read_only=True)
         client = client_factory(sdk_config)
         enter = getattr(client, "__aenter__", None)
         if callable(enter):
@@ -241,7 +247,7 @@ async def probe_codex_endpoint(
                 approval_mode=ApprovalMode.deny_all,
                 cwd=probe_cfg.default_cwd,
                 ephemeral=True,
-                model=resolved_model,
+                model=sdk_model(resolved_model),
                 model_provider=probe_cfg.active_provider_id,
                 sandbox=Sandbox.read_only,
             ),
@@ -259,7 +265,7 @@ async def probe_codex_endpoint(
                     probe_prompt,
                     approval_mode=ApprovalMode.deny_all,
                     effort=sdk_effort,
-                    model=resolved_model,
+                    model=sdk_model(resolved_model),
                     sandbox=Sandbox.read_only,
                 ),
                 timeout=timeout_seconds,
@@ -276,7 +282,7 @@ async def probe_codex_endpoint(
                 approval_mode=ApprovalMode.deny_all,
                 cwd=probe_cfg.default_cwd,
                 effort=sdk_effort,
-                model=resolved_model,
+                model=sdk_model(resolved_model),
                 sandbox=Sandbox.read_only,
             ),
             timeout=timeout_seconds,
@@ -318,3 +324,4 @@ async def probe_codex_endpoint(
             if callable(close_fn):
                 with contextlib.suppress(Exception):
                     await close_fn()
+        probe_home.cleanup()

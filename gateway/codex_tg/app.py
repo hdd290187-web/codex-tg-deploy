@@ -1,4 +1,4 @@
-"""Lightweight compositional Gateway v3.0 assembly and runtime entrypoint."""
+"""Lightweight Gateway assembly and runtime entrypoint."""
 from __future__ import annotations
 
 import asyncio
@@ -23,21 +23,21 @@ from ._bootstrap import (
     start_engines_resilient,
     sync_initial_config_templates,
 )
-from .artifacts import validate_directory
 from .backups import Backups
 from .batches import Batches
+from .boundaries import topic_root
 from .config import Config
 from .config_sync import ConfigSync
-from .credentials import Credentials
+from .credentials import Credentials, endpoint_ready, workspace_root
 from .engine.protocol import AgentEngine
 from .engine.registry import EngineRegistry
 from .health import HealthServer
+from .i18n import locale_scope, normalize_locale, t, timezone_info, workspace_scope
 from .inbox import Inbox
 from .models import ModelCatalog
 from .operations import DeliveryService
 from .pre_instructions import PromptStore, PromptValidationError
 from .router import (
-    TELEGRAM_MENU_COMMANDS,
     CallbackRouter,
     CommandRouter,
     OpsMenuService,
@@ -46,11 +46,12 @@ from .router import (
     SettingsMenuService,
     UpdateLauncher,
     extract_topic_id,
+    register_bot_commands,
 )
 from .scheduler import TaskScheduler
 from .scheduler._recovery import monitor_recovery
 from .scheduler._runner import attachments_from_raw
-from .storage import ChatSettingsRecord, UnifiedStorage
+from .storage import ChatSettingsRecord, UnifiedStorage, make_dm_workspace_key, make_topic_workspace_key
 from .telegram import Telegram
 from .ui.edit_gate import ChatEditGateRegistry
 from .ui.formatters import Sanitizer, humanize_error, is_probable_secret
@@ -70,7 +71,8 @@ class Gateway:
         telegram: Any | None = None,
         model_catalog: ModelCatalog | None = None,
         storage: UnifiedStorage | None = None,
-        default_cwd: str = "/",
+        default_cwd: str | None = None,
+        seed_from_environment: bool = True,
         update_launcher: UpdateLauncher | None = None,
         board_min_edit_interval: float = 2.0,
         board_heartbeat_interval: float = 5.0,
@@ -80,24 +82,31 @@ class Gateway:
         edit_gate_registry: ChatEditGateRegistry | None = None,
     ) -> None:
         self.config = config
+        if default_cwd is None:
+            default_cwd = str(config.workspace_root or (workspace_root() if engines is None else config.database_path.parent))
         self.data_dir = config.database_path.parent
         self.storage = storage if storage is not None else UnifiedStorage(config.database_path)
+        self._initialize_preferences()
         self.store = self.storage  # Contract alias for Inbox and Batches.
         self.credentials = Credentials(self.data_dir / "credentials.json")
-        seed_initial_credentials(config, self.credentials)
+        if seed_from_environment:
+            seed_initial_credentials(config, self.credentials)
         self.prompt_store = PromptStore(self.data_dir / "codex-pre-instructions.txt")
         self.telegram: Any = telegram if telegram is not None else Telegram(config.telegram_token)
         self.model_catalog = model_catalog if model_catalog is not None else ModelCatalog()
         self.config_sync = ConfigSync(self.data_dir, config.release_base_url, config.config_public_key_path)
         self.backups = Backups(
-            self.data_dir, config.environment_file or Path("/etc/codex-tg.env"), codex_home=default_codex_home()
+            self.data_dir, config.environment_file or Path("/etc/codex-tg.env"),
+            codex_home=default_codex_home() if seed_from_environment else self.data_dir / "codex-home",
+            workspace_root=config.workspace_root, managed_environment=True, database_path=config.database_path,
         )
         self.stop_event = asyncio.Event()
         self.worker_event = asyncio.Event()
         self._background_tasks: set[asyncio.Task[Any]] = set()
         self.bot: dict[str, Any] = {}
         self.started_at = int(time.time())
-        self.sanitizer = Sanitizer(secrets_provider=self._secret_values, instructions_provider=self._instruction_values)
+        self.sanitizer = Sanitizer(secrets_provider=self._secret_values, instructions_provider=self._instruction_values,
+                                   include_env_secrets=seed_from_environment)
 
         resolved_engines = (
             tuple(engines)
@@ -107,7 +116,8 @@ class Gateway:
         self.registry = EngineRegistry(resolved_engines)
         default_engine = self.registry.engine_ids()[0] if len(self.registry) else "codex"
         self.workspace_manager = WorkspaceManager(
-            config=config, storage=self.storage, default_engine=default_engine, default_cwd=default_cwd
+            config=config, storage=self.storage, default_engine=default_engine, default_cwd=default_cwd,
+            bot_username=lambda: self.bot.get("username"),
         )
         self.delivery = DeliveryService(
             data_dir=self.data_dir,
@@ -119,6 +129,7 @@ class Gateway:
             secrets_provider=self._secret_values,
             sanitizer=self.sanitizer,
             stop_event=self.stop_event,
+            workspace_root=config.workspace_root,
         )
         self.pending_inputs = PendingInputStore(self.storage)
         self.scheduler = TaskScheduler(
@@ -172,6 +183,26 @@ class Gateway:
             sanitizer=self.sanitizer,
         )
 
+    def _initialize_preferences(self) -> None:
+        # Store only metadata, retaining schema 6 so a data backup remains readable by v3.2.
+        # Mark the first launch even on an empty database: a reboot must not classify a
+        # new, still unused workspace as an upgraded Chinese installation.
+        db = self.storage.db
+        with db.transaction() as conn:
+            if not conn.execute("SELECT 1 FROM meta WHERE key='workspace_locales_v1'").fetchone():
+                for prefix, value in (("locale:", "zh-CN"), ("timezone:", "Asia/Shanghai")):
+                    conn.execute("INSERT OR IGNORE INTO meta(key,value) SELECT ? || workspace_key, ? FROM workspaces",
+                                 (prefix, value))
+                conn.execute("INSERT INTO meta(key,value) VALUES('workspace_locales_v1','1')")
+            dm = make_dm_workspace_key(self.config.allowed_chat_id)
+            if self.config.initial_locale:
+                conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)",
+                             ("locale:" + dm, normalize_locale(self.config.initial_locale)))
+            if self.config.initial_timezone:
+                timezone_info(self.config.initial_timezone)
+                conn.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)",
+                             ("timezone:" + dm, self.config.initial_timezone))
+
     def _secret_values(self) -> list[str]:
         values: list[str] = [self.config.telegram_token]
         if hasattr(self, "delivery"):
@@ -220,16 +251,24 @@ class Gateway:
         chat_id: int | None = None, workspace_key: str | None = None, topic_id: int | None = None,
     ) -> int | None:
         resolved_chat = int(chat_id) if chat_id is not None else self.config.allowed_chat_id
+        if resolved_chat == self.config.allowed_chat_id:
+            if topic_id is not None or workspace_key not in (None, make_dm_workspace_key(resolved_chat)):
+                return None
+        elif (topic_id is None or workspace_key != make_topic_workspace_key(resolved_chat, topic_id)
+              or not self.workspace_manager.is_group_authorized(resolved_chat)):
+            return None
         ws = self.workspace_manager.get_workspace(workspace_key) if workspace_key else None
         if ws is None:
             ws = self.workspace_manager.resolve_workspace(
                 resolved_chat, topic_id, chat_type="supergroup" if topic_id is not None else "private"
             )
+        if ws.chat_id != resolved_chat or ws.topic_id != topic_id:
+            return None
         ep = self.router_ctx.endpoint_for(ws.engine)
-        if not ep.get("base_url") or not ep.get("api_key"):
+        if not endpoint_ready(ep):
             return None
         try:
-            validate_directory(ws.cwd)
+            self.workspace_manager.checked_directory(ws.cwd, workspace=ws)
         except (ValueError, OSError):
             return None
         submitted = await self.scheduler.submit_task(
@@ -247,11 +286,21 @@ class Gateway:
         if not auth:
             LOG.warning("unauthorized message user=%s chat=%s reason=%s", auth.user_id, auth.chat_id, auth.reason)
             return
+        sender = message.get("from")
+        language = str(sender.get("language_code") or "") if isinstance(sender, Mapping) else ""
         if auth.is_bindgroup_bootstrap:
-            await self.command_router.handle_bindgroup_bootstrap(
-                message, chat_id=auth.chat_id, chat_type=auth.chat_type, sender_id=auth.user_id, topic_id=extract_topic_id(message)
-            )
+            with locale_scope(language):
+                await self.command_router.handle_bindgroup_bootstrap(
+                    message, chat_id=auth.chat_id, chat_type=auth.chat_type, sender_id=auth.user_id,
+                    topic_id=extract_topic_id(message),
+                )
             return
+        key = (make_dm_workspace_key(auth.chat_id) if auth.chat_type == "private" else
+               make_topic_workspace_key(auth.chat_id, extract_topic_id(message) or 0))
+        with workspace_scope(self.storage, key, language):
+            await self._handle_authorized_message(message, auth.user_id)
+
+    async def _handle_authorized_message(self, message: Mapping[str, Any], user_id: int) -> None:
         workspace, chat_id, topic_id, chat_type = self.router_ctx.resolve_message_workspace(message)
         raw_text = str(message.get("text") or message.get("caption") or "")
         stripped = raw_text.strip()
@@ -264,7 +313,7 @@ class Gateway:
             self.router_ctx.mark_secret_message(chat_id, message_id)
             await self.telegram.delete_message(chat_id, message_id)
             await self.router_ctx.send(
-                chat_id, "检测到疑似 API Key 或凭据，已阻止发送给 Agent 并尝试删除原消息；请在 /settings 中配置中转站凭据。", topic_id=topic_id
+                chat_id, t("runtime.secret"), topic_id=topic_id
             )
             return
         if stripped.startswith("/"):
@@ -272,28 +321,31 @@ class Gateway:
                 return
             try:
                 await self.command_router.handle(
-                    message, workspace, chat_id=chat_id, topic_id=topic_id, chat_type=chat_type, sender_id=auth.user_id
+                    message, workspace, chat_id=chat_id, topic_id=topic_id, chat_type=chat_type, sender_id=user_id
                 )
             except Exception as exc:
-                await self.router_ctx.send(chat_id, f"命令执行失败：{humanize_error(exc, self.sanitizer)}", topic_id=topic_id)
+                await self.router_ctx.send(chat_id, t("runtime.command_error", error=humanize_error(exc, self.sanitizer)), topic_id=topic_id)
             return
         reply_obj = message.get("reply_to_message")
         reply_id = int(reply_obj["message_id"]) if isinstance(reply_obj, Mapping) and reply_obj.get("message_id") is not None else None
         steer_ws_key = self.scheduler.resolve_reply_workspace(chat_id, reply_id)
+        if steer_ws_key is not None and steer_ws_key != workspace.workspace_key:
+            await self.router_ctx.send(chat_id, t("runtime.wrong_topic"), topic_id=topic_id)
+            return
         if steer_ws_key is not None:
             try:
                 raw_atts = await self.save_attachment(message)
             except Exception as exc:
-                await self.router_ctx.send(chat_id, f"纠偏附件接收失败：{humanize_error(exc, self.sanitizer)}", topic_id=topic_id)
+                await self.router_ctx.send(chat_id, t("runtime.steer_error", error=humanize_error(exc, self.sanitizer)), topic_id=topic_id)
                 return
             await self.command_router.dispatch_steer(
-                steer_ws_key, chat_id, auth.user_id, stripped or "请结合补充附件调整当前任务。",
+                steer_ws_key, chat_id, user_id, stripped or t("runtime.steer_files"),
                 attachments=attachments_from_raw(raw_atts), topic_id=topic_id,
             )
             return
         if await self.batches.handle(message, workspace_key=workspace.workspace_key, topic_id=topic_id):
             return
-        await self._submit_regular_message(workspace, message, raw_text, stripped, chat_id, topic_id, auth.user_id)
+        await self._submit_regular_message(workspace, message, raw_text, stripped, chat_id, topic_id, user_id)
 
     async def _submit_regular_message(
         self, workspace: Any, message: Mapping[str, Any], raw_text: str, stripped: str, chat_id: int, topic_id: int | None, user_id: int
@@ -301,21 +353,25 @@ class Gateway:
         try:
             attachments = await self.save_attachment(message)
         except Exception as exc:
-            await self.router_ctx.send(chat_id, f"文件接收失败：{humanize_error(exc, self.sanitizer)}", topic_id=topic_id)
+            await self.router_ctx.send(chat_id, t("runtime.file_error", error=humanize_error(exc, self.sanitizer)), topic_id=topic_id)
             return
-        task_text = raw_text if stripped else ("请检查我上传的文件，并按内容完成需要的操作。" if attachments else "")
+        task_text = raw_text if stripped else (t("runtime.read_files") if attachments else "")
         if not task_text:
-            await self.router_ctx.send(chat_id, "请发送任务文字、图片或文件。", topic_id=topic_id)
+            await self.router_ctx.send(chat_id, t("runtime.empty"), topic_id=topic_id)
             return
         try:
-            validate_directory(workspace.cwd)
+            self.workspace_manager.checked_directory(workspace.cwd, workspace=workspace)
         except (ValueError, OSError):
-            await self.router_ctx.send(chat_id, "当前工作目录无效或不可访问，请先使用 /cd 切换。", topic_id=topic_id)
+            root = self.config.workspace_root
+            if root is not None and chat_id != self.config.allowed_chat_id:
+                root = topic_root(root, chat_id, topic_id or 0)
+            detail = t("runtime.legacy_dir", root=root) if root is not None else t("runtime.bad_cwd")
+            await self.router_ctx.send(chat_id, detail, topic_id=topic_id)
             return
         ep = self.router_ctx.endpoint_for(workspace.engine)
-        if not ep.get("base_url") or not ep.get("api_key"):
+        if not endpoint_ready(ep):
             await self.router_ctx.send(
-                chat_id, "当前引擎尚未配置中转站凭据，请先在 /settings -> 中转站凭据完成配置后再发送任务。", topic_id=topic_id
+                chat_id, t("runtime.not_configured"), topic_id=topic_id
             )
             return
         uid = message.get("_inbox_update_id")
@@ -324,9 +380,9 @@ class Gateway:
             source_ref=f"telegram:{chat_id}:{uid}" if uid is not None else None,
         )
         msg = (
-            f"当前工作区正在执行任务；新任务 #{submitted.thread_task_number} 已加入队列（第 {submitted.queue_position} 位），不会打断当前执行。"
+            t("runtime.queued", number=submitted.thread_task_number, position=submitted.queue_position)
             if submitted.queued_behind_active or submitted.queue_position > 1
-            else f"任务 #{submitted.thread_task_number} 已接收。"
+            else t("runtime.accepted", number=submitted.thread_task_number)
         )
         await self.router_ctx.send(chat_id, msg, topic_id=topic_id)
 
@@ -339,15 +395,26 @@ class Gateway:
         workspace, chat_id, topic_id, _ = self.router_ctx.resolve_message_workspace(
             msg_obj if isinstance(msg_obj, Mapping) else {}
         )
-        try:
-            await self.callback_router.handle(query, workspace, chat_id=chat_id, topic_id=topic_id, sender_id=auth.user_id)
-        except Exception as exc:
-            cb_id = str(query.get("id") or "")
-            if cb_id:
-                with contextlib.suppress(Exception):
-                    await self.router_ctx.answer_callback(cb_id, humanize_error(exc, self.sanitizer)[:160], show_alert=True)
+        sender = query.get("from")
+        language = str(sender.get("language_code") or "") if isinstance(sender, Mapping) else ""
+        with workspace_scope(self.storage, workspace.workspace_key, language):
+            try:
+                await self.callback_router.handle(query, workspace, chat_id=chat_id, topic_id=topic_id, sender_id=auth.user_id)
+            except Exception as exc:
+                cb_id = str(query.get("id") or "")
+                if cb_id:
+                    with contextlib.suppress(Exception):
+                        await self.router_ctx.answer_callback(cb_id, humanize_error(exc, self.sanitizer)[:160], show_alert=True)
 
     async def start(self) -> None:
+        with workspace_scope(self.storage, make_dm_workspace_key(self.config.allowed_chat_id)):
+            await self._start()
+
+    async def _start(self) -> None:
+        self.bot = await self.telegram.get_me()
+        hook = await self.telegram.get_webhook_info()
+        if hook.get("url") != "":
+            raise RuntimeError(t("runtime.webhook_active"))
         self.config.upload_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.config.log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         cleanup_expired_uploads(self.config, self.storage)
@@ -365,9 +432,7 @@ class Gateway:
             ),
         )
         self.workspace_manager.resolve_workspace(self.config.allowed_chat_id)
-        self.bot = await self.telegram.get_me()
-        await self.telegram.delete_webhook()
-        await self.telegram.set_my_commands(TELEGRAM_MENU_COMMANDS)
+        await register_bot_commands(self.telegram)
         await start_engines_resilient(self)
         await sync_initial_config_templates(self)
         if not self.backups.list():
@@ -378,8 +443,7 @@ class Gateway:
             with contextlib.suppress(Exception):
                 await self.router_ctx.send(
                     self.config.allowed_chat_id,
-                    f"重启恢复：{interrupted_tasks} 个任务中断，{interrupted_goals} 个 Goal 已暂停。"
-                    "未自动重试，请用 /tasks 或 /goal 查看。",
+                    t("runtime.restart", tasks=interrupted_tasks, goals=interrupted_goals),
                 )
         await self.storage.tasks.aadd_event("START", f"Gateway v{self.config.version} started")
 
@@ -390,7 +454,11 @@ class Gateway:
         await run_update_status_monitor(self)
 
     async def run(self) -> None:
-        await self.start()
+        try:
+            await self.start()
+        except BaseException:
+            await self.close()
+            raise
         await self.scheduler.start_pending_workers()
         workers = [
             asyncio.create_task(self.inbox.poll(), name="telegram-poll"),
@@ -401,21 +469,29 @@ class Gateway:
             asyncio.create_task(self.maintenance(), name="maintenance"),
             asyncio.create_task(self.update_status_monitor(), name="update-status-monitor"),
         ]
-        ws = self.workspace_manager.resolve_workspace(self.config.allowed_chat_id)
-        engine_lines = "\n".join(
-            f"{eng.capabilities.display_name}：{self.router_ctx.engine_state(eng.engine_id)[0]}" for eng in self.registry.all()
-        )
+        # A dead dispatcher must not leave a healthy-looking process behind.
+        # Fail the service so systemd can recover durable claims on restart.
+        stopping = asyncio.create_task(self.stop_event.wait(), name="gateway-stop")
         try:
-            with contextlib.suppress(Exception):
+            ws = self.workspace_manager.resolve_workspace(self.config.allowed_chat_id)
+            with workspace_scope(self.storage, ws.workspace_key), contextlib.suppress(Exception):
+                engine_lines = "\n".join(
+                    t("runtime.engine_state", engine=eng.capabilities.display_name,
+                      state=self.router_ctx.engine_state(eng.engine_id)[0]) for eng in self.registry.all()
+                )
                 await self.router_ctx.send(
                     self.config.allowed_chat_id,
-                    f"Codex TG Gateway v{self.config.version} 已上线\n主机：{platform.node()} · {platform.system()} {platform.release()}\n默认工作区引擎：{ws.engine} · 目录：{ws.cwd}\n{engine_lines}",
+                    t("runtime.online", version=self.config.version, host=f"{platform.node()} · {platform.system()} {platform.release()}", engine=ws.engine, cwd=ws.cwd, states=engine_lines),
                 )
-            await self.stop_event.wait()
+            done, _ = await asyncio.wait([stopping, *workers], return_when=asyncio.FIRST_COMPLETED)
+            if not self.stop_event.is_set():
+                failed = next(iter(done))
+                reason = type(failed.exception()).__name__ if not failed.cancelled() else "cancelled"
+                raise RuntimeError(f"Gateway worker {failed.get_name()} exited early ({reason})")
         finally:
-            for task in (*workers, *list(self._background_tasks)):
+            for task in (stopping, *workers, *list(self._background_tasks)):
                 task.cancel()
-            await asyncio.gather(*workers, *list(self._background_tasks), return_exceptions=True)
+            await asyncio.gather(stopping, *workers, *list(self._background_tasks), return_exceptions=True)
             await self.close()
 
     async def close(self) -> None:

@@ -177,8 +177,8 @@ class SessionStore:
     async def aunbind_group(self, chat_id: int) -> bool:
         return await self.db.run(self.unbind_group, chat_id)
 
-    def is_group_authorized(self, chat_id: int) -> bool:
-        return _ops.is_group_authorized_row(self.db, chat_id)
+    def is_group_authorized(self, chat_id: int, owner: int | None = None) -> bool:
+        return _ops.is_group_authorized_row(self.db, chat_id, owner)
 
     async def ais_group_authorized(self, chat_id: int) -> bool:
         return await self.db.run(self.is_group_authorized, chat_id)

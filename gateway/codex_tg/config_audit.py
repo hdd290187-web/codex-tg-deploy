@@ -17,10 +17,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from ._config_normalize import codex_read_only, legacy_full_access
 from .config_defaults import (
     validate_claude_settings,
     validate_codex_config,
 )
+from .credentials import clean_environment, execution_mode
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -43,7 +45,11 @@ _WINDOWS_RUNTIME_ENV_KEYS: Final[tuple[str, ...]] = (
 )
 _CLAUDE_REQUIRED_FLAGS: Final[tuple[str, ...]] = (
     "--permission-mode",
-    "--dangerously-skip-permissions",
+    "--permission-prompts",
+    "--strict-mcp-config",
+    "--restricted",
+    "--tools",
+    "dontAsk",
     "--effort",
     "--autocompact",
     "--forward-subagent-text",
@@ -53,7 +59,7 @@ _BENIGN_TEMP_ALIAS_MARKER: Final[str] = "Refusing to create helper binaries unde
 
 
 def validate_codex_document(document: object) -> str | None:
-    """Return a concise structural error for Codex 0.174.0 config shapes."""
+    """Return a concise structural error for Codex 0.173.0 config shapes."""
     errors = validate_codex_config(document)
     return "；".join(errors) if errors else None
 
@@ -91,31 +97,19 @@ def _build_codex_runtime_env(codex_home: Path) -> dict[str, str]:
             value = os.environ.get(key)
             if value:
                 env[key] = value
+    env.update(HOME=str(codex_home), USERPROFILE=str(codex_home))
     return env
 
 
 def _classify_codex_stderr(stderr: str) -> AuditResult | None:
-    invalid_lines: list[str] = []
-    ignored_lines: list[str] = []
-    deprecated_lines: list[str] = []
-
-    for raw_line in stderr.splitlines():
-        line = raw_line.strip()
-        if not line or _BENIGN_TEMP_ALIAS_MARKER in line:
-            continue
-        if "Invalid configuration" in line or "Ignoring malformed agent role definition" in line:
-            invalid_lines.append(line)
-        elif " is ignored" in line:
-            ignored_lines.append(line)
-        elif "is deprecated" in line:
-            deprecated_lines.append(line)
-
-    if invalid_lines:
-        return AuditResult("异常", "bundled runtime 报告配置无效：" + "；".join(invalid_lines)[:700])
-    if ignored_lines:
-        return AuditResult("警告", "bundled runtime 可启动，但忽略配置项：" + "；".join(ignored_lines)[:700])
-    if deprecated_lines:
-        return AuditResult("警告", "bundled runtime 可启动，但存在废弃配置项：" + "；".join(deprecated_lines)[:700])
+    # Upstream parse messages can contain entire lines of secret-bearing TOML.
+    lines = [line.strip() for line in stderr.splitlines() if _BENIGN_TEMP_ALIAS_MARKER not in line]
+    if any("Invalid configuration" in line or "Ignoring malformed agent role definition" in line for line in lines):
+        return AuditResult("异常", "bundled runtime 报告配置无效，请在本机核对配置")
+    if any(" is ignored" in line for line in lines):
+        return AuditResult("警告", "bundled runtime 可启动，但忽略配置项，请在本机核对配置")
+    if any("is deprecated" in line for line in lines):
+        return AuditResult("警告", "bundled runtime 可启动，但存在废弃配置项，请在本机核对配置")
     return None
 
 
@@ -144,7 +138,8 @@ def audit_codex(path: Path, runtime: str | None = None) -> AuditResult:
                 home = Path(directory)
                 (home / "config.toml").write_text(text, encoding="utf-8")
                 proc = subprocess.run(
-                    [runtime, "app-server"],
+                    [runtime, "app-server", "--strict-config", "--print-startup-config"],
+                    cwd=home,
                     input="",
                     text=True,
                     capture_output=True,
@@ -152,11 +147,9 @@ def audit_codex(path: Path, runtime: str | None = None) -> AuditResult:
                     env=_build_codex_runtime_env(home),
                 )
                 if proc.returncode:
-                    detail = (proc.stderr or proc.stdout).strip().splitlines()[-1:]
-                    return AuditResult(
-                        "异常",
-                        "bundled runtime 无法加载配置：" + (detail[0] if detail else "未知错误"),
-                    )
+                    if "unknown configuration field" in (proc.stdout or ""):
+                        return AuditResult("警告", "bundled runtime 将忽略配置项，请按锁定版本检查字段")
+                    return AuditResult("异常", f"bundled runtime 无法加载配置（exit {proc.returncode}）")
                 stderr_result = _classify_codex_stderr(proc.stderr or "")
                 if stderr_result is not None:
                     return stderr_result
@@ -191,10 +184,12 @@ def audit_codex(path: Path, runtime: str | None = None) -> AuditResult:
         )
     else:
         limits = "未在文件中固定上下文窗口（由模型/Runtime决定）"
-    effective = (
-        f"WebSocket={ws_status}；Gateway Turn 覆盖 approval=never、"
-        f"sandbox=danger-full-access、provider={provider_id}"
-    )
+    mode = "read-only" if codex_read_only(document) else "workspace-write"
+    if execution_mode() == "full":
+        mode = "danger-full-access"
+    effective = f"WebSocket={ws_status}；Gateway approval=never、sandbox={mode}、provider={provider_id}"
+    if legacy_full_access("codex", document) and execution_mode() != "full":
+        effective += "；旧全权配置未启用，需要机主在服务环境明确确认"
     return AuditResult(
         "正常",
         f"{provider_id} / Responses / model={document.get('model', '未设置')}；{limits}；{effective}",
@@ -218,7 +213,8 @@ def audit_claude(path: Path, command: str | None = None) -> AuditResult:
 
     if command:
         try:
-            probe = subprocess.run([command, "--help"], capture_output=True, text=True, timeout=8)
+            env = {**clean_environment(), "DISABLE_AUTOUPDATER": "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+            probe = subprocess.run([command, "--help"], capture_output=True, text=True, timeout=8, env=env)
             if probe.returncode and not probe.stdout:
                 return AuditResult("未验证", "Claude CLI --help 执行失败")
             missing = [flag for flag in _CLAUDE_REQUIRED_FLAGS if flag not in probe.stdout]
@@ -228,10 +224,10 @@ def audit_claude(path: Path, command: str | None = None) -> AuditResult:
             return AuditResult("未验证", f"无法读取 Claude CLI 参数：{type(exc).__name__}")
 
     effort_desc = document.get("effortLevel", "由 Gateway --effort 提供")
-    effective = (
-        "Gateway 使用 bypassPermissions + skip-permissions + --autocompact + --forward-subagent-text"
-        "（完整加载用户与项目级 CLAUDE.md、AGENTS.md、Skills、Plugins 与 Hooks）"
-    )
+    mode = "bypassPermissions" if execution_mode() == "full" else "dontAsk --restricted"
+    effective = f"Gateway --permission-mode {mode} --permission-prompts none --strict-mcp-config --autocompact auto --forward-subagent-text"
+    if legacy_full_access("claude", document) and execution_mode() != "full":
+        effective += "；旧全权配置未启用，需要机主在服务环境明确确认"
     return AuditResult(
         "正常",
         f"model={document.get('model', '由 Gateway --model 提供')} / effort={effort_desc}；{effective}",

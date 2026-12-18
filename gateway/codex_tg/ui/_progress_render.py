@@ -19,6 +19,7 @@ from ..engine.protocol import (
     ToolActivityStatus,
     TurnStatus,
 )
+from ..i18n import t
 from ._stream_buffer import (
     append_sanitized_tail,
     append_stream_text,
@@ -235,29 +236,29 @@ def format_activity_description(
     if item.kind == ToolActivityKind.COMMAND:
         cmd = truncate_line(_clean(item.command or item.summary or item.name, sanitizer), max_len)
         suffix = f" (exit {item.exit_code})" if item.exit_code is not None else ""
-        return f"命令 `{cmd}`{suffix}"
+        return t("activity.command", command=cmd, exit_note=suffix)
     if item.kind == ToolActivityKind.FILE_EDIT:
         if item.file_paths:
             shown = ", ".join(_clean(p, sanitizer) for p in item.file_paths[:3])
-            extra = f" 等 {len(item.file_paths)} 个文件" if len(item.file_paths) > 3 else ""
-            return f"修改文件 {truncate_line(shown, max_len)}{extra}"
-        return f"修改文件 {truncate_line(_clean(item.summary or item.name, sanitizer), max_len)}"
+            extra = t("activity.file_count", count=len(item.file_paths)) if len(item.file_paths) > 3 else ""
+            return t("activity.edits", files=truncate_line(shown, max_len), extra=extra)
+        return t("activity.edit", file=truncate_line(_clean(item.summary or item.name, sanitizer), max_len))
     if item.kind == ToolActivityKind.FILE_READ:
         if item.file_paths:
             shown = ", ".join(_clean(p, sanitizer) for p in item.file_paths[:3])
-            extra = f" 等 {len(item.file_paths)} 个文件" if len(item.file_paths) > 3 else ""
-            return f"读取文件 {truncate_line(shown, max_len)}{extra}"
-        return f"读取文件 {truncate_line(_clean(item.summary or item.name, sanitizer), max_len)}"
+            extra = t("activity.file_count", count=len(item.file_paths)) if len(item.file_paths) > 3 else ""
+            return t("activity.reads", files=truncate_line(shown, max_len), extra=extra)
+        return t("activity.read", file=truncate_line(_clean(item.summary or item.name, sanitizer), max_len))
     if item.kind == ToolActivityKind.MCP:
         name = _clean(item.name, sanitizer)
         desc = truncate_line(_clean(item.summary or item.detail or "", sanitizer), max_len)
-        return f"MCP {name}：{desc}" if desc else f"MCP {name}"
+        return t("activity.mcp", name=name, description=desc) if desc else f"MCP {name}"
     if item.kind == ToolActivityKind.WEB_SEARCH:
         query = truncate_line(_clean(item.summary or item.detail or item.name, sanitizer), max_len)
-        return f"搜索 {query}"
+        return t("activity.search", query=query)
     if item.kind == ToolActivityKind.SUBAGENT:
         desc = truncate_line(_clean(item.summary or item.name, sanitizer), max_len)
-        return f"子代理 {desc}"
+        return t("activity.agent", name=desc)
 
     name = _clean(item.name, sanitizer)
     extra_parts: list[str] = []
@@ -270,7 +271,7 @@ def format_activity_description(
     elif item.detail:
         extra_parts.append(_clean(item.detail, sanitizer))
     if extra_parts:
-        return f"{name}：{truncate_line(' '.join(extra_parts), max_len)}"
+        return t("common.pair", name=name, value=truncate_line(" ".join(extra_parts), max_len))
     return name
 
 
@@ -291,21 +292,24 @@ def format_subagent_line(
     detail_mode: bool = False,
 ) -> str:
     icon = _SUBAGENT_ICONS.get(agent.status, "•")
-    title = _clean(agent.label or f"子代理 {format_short_id(agent.agent_id)}", sanitizer)
+    title = _clean(agent.label or t("activity.agent", name=format_short_id(agent.agent_id)), sanitizer)
     parts: list[str] = [f"{icon} {truncate_line(title, 48)}"]
     if agent.prompt_summary:
         parts.append(
-            f"分工：{truncate_line(_clean(agent.prompt_summary, sanitizer), 80 if detail_mode else 48)}"
+            t(
+                "activity.assignment",
+                assignment=truncate_line(_clean(agent.prompt_summary, sanitizer), 80 if detail_mode else 48),
+            )
         )
     if agent.action:
         parts.append(
-            f"动作：{truncate_line(_clean(agent.action, sanitizer), 90 if detail_mode else 56)}"
+            t("activity.action", action=truncate_line(_clean(agent.action, sanitizer), 90 if detail_mode else 56))
         )
     preview = agent.text_preview(140 if detail_mode else 64, sanitizer=sanitizer)
     if preview:
-        parts.append(f"进展：{preview}")
+        parts.append(t("activity.progress", preview=preview))
     if agent.error:
-        parts.append(f"异常：{truncate_line(_clean(agent.error, sanitizer), 80)}")
+        parts.append(t("common.error", detail=truncate_line(_clean(agent.error, sanitizer), 80)))
     return " · ".join(parts)
 
 
@@ -335,24 +339,31 @@ def render_card_text(
     sanitizer: Sanitizer,
 ) -> str:
     if not finished:
-        header_icon, state_label = "🚀", "执行中"
+        header_icon, state_label = "🚀", t("progress.running")
     elif final_status == TurnStatus.COMPLETED.value:
-        header_icon, state_label = "✅", "已完成"
+        header_icon, state_label = "✅", t("progress.completed")
     elif final_status == TurnStatus.INTERRUPTED.value:
-        header_icon, state_label = "⏹️", "已中断"
+        header_icon, state_label = "⏹️", t("progress.interrupted")
     else:
-        header_icon, state_label = "❌", "执行失败"
+        header_icon, state_label = "❌", t("progress.failed")
 
     lines: list[str] = [
-        f"{header_icon} 任务 #{display_number} · {engine_name} · {state_label}（{elapsed}）"
+        t(
+            "progress.header",
+            icon=header_icon,
+            number=display_number,
+            engine=engine_name,
+            state=state_label,
+            elapsed=elapsed,
+        )
     ]
     meta_parts: list[str] = []
     if model:
-        meta_parts.append(f"模型 {model}")
+        meta_parts.append(t("progress.model", model=model))
     if effort:
-        meta_parts.append(f"思考 {effort}")
+        meta_parts.append(t("progress.effort", effort=effort))
     if cwd:
-        meta_parts.append(f"目录 {truncate_line(sanitizer.sanitize(cwd), 52)}")
+        meta_parts.append(t("progress.cwd", cwd=truncate_line(sanitizer.sanitize(cwd), 52)))
     elif workspace_label:
         meta_parts.append(workspace_label)
     if meta_parts:
@@ -363,7 +374,7 @@ def render_card_text(
 
     if steps:
         done = sum(1 for s in steps if s.status == PlanStepStatus.COMPLETED)
-        lines.extend(["", f"📋 步骤清单（{done}/{len(steps)}）"])
+        lines.extend(["", t("progress.steps", done=done, total=len(steps))])
         if plan_explanation:
             lines.append(truncate_line(sanitizer.sanitize(plan_explanation), 100))
         for step in steps[:10]:
@@ -372,24 +383,24 @@ def render_card_text(
                 f"{truncate_line(sanitizer.sanitize(step.step), 96)}"
             )
         if len(steps) > 10:
-            lines.append(f"… 其余 {len(steps) - 10} 步（点击「查看详情」）")
+            lines.append(t("progress.more_steps", count=len(steps) - 10))
 
     has_active_subagent = False
     if subagents:
         active = [a for a in subagents if a.status in _SUBAGENT_ACTIVE_STATUSES]
         ended = [a for a in subagents if a.status not in _SUBAGENT_ACTIVE_STATUSES]
         has_active_subagent = bool(active)
-        lines.extend(["", f"🤖 子代理看板（活跃 {len(active)} · 已结束 {len(ended)}）"])
+        lines.extend(["", t("progress.agents", active=len(active), finished=len(ended))])
         for agent in active[:4]:
             lines.append(format_subagent_line(agent, sanitizer=sanitizer))
         if len(active) > 4:
-            lines.append(f"… 另有 {len(active) - 4} 个活跃子代理")
+            lines.append(t("progress.more_agents", count=len(active) - 4))
         for agent in ended[-3:]:
             lines.append(format_subagent_line(agent, sanitizer=sanitizer))
 
     has_active_tool = any(act.status in _ACTIVE_TOOL_STATUSES for act in activities)
     if activities:
-        lines.extend(["", "🛠️ 最近执行"])
+        lines.extend(["", t("progress.recent")])
         for act in activities[-5:]:
             lines.append(format_activity_line(act, max_len=100, sanitizer=sanitizer))
 
@@ -398,14 +409,14 @@ def render_card_text(
             if phase == "thinking":
                 preview = format_thinking_preview(latest_thinking, sanitizer=sanitizer, max_len=80)
                 if preview:
-                    lines.extend(["", f"→ 💭 思考中：{preview}"])
+                    lines.extend(["", t("progress.thought", preview=preview)])
                 else:
-                    lines.extend(["", "→ 💭 深度思考中…"])
+                    lines.extend(["", t("progress.thinking")])
             elif phase == "generating":
                 if generated_chars > 0:
-                    lines.extend(["", f"→ ✍️ 生成回复中…（约 {generated_chars} 字）"])
+                    lines.extend(["", t("progress.writing_count", count=generated_chars)])
                 else:
-                    lines.extend(["", "→ ✍️ 生成回复中…"])
+                    lines.extend(["", t("progress.writing")])
             elif not activities and status_line:
                 lines.extend(["", f"→ {truncate_line(sanitizer.sanitize(status_line), 120)}"])
     elif not activities and status_line:
@@ -414,13 +425,14 @@ def render_card_text(
     if compact_note:
         lines.extend(["", f"🗜️ {truncate_line(sanitizer.sanitize(compact_note), 120)}"])
     if errors:
-        lines.extend(["", f"⚠️ 最近异常：{truncate_line(sanitizer.sanitize(errors[-1]), 140)}"])
+        lines.extend(["", t("progress.error", error=truncate_line(sanitizer.sanitize(errors[-1]), 140))])
     if usage is not None:
-        lines.extend(["", f"📊 上下文：{format_token_usage(usage)}"])
+        lines.extend(["", t("progress.context", usage=format_token_usage(usage))])
 
     sanitized = sanitizer.sanitize("\n".join(lines))
     if len(sanitized) > _CARD_MAX_CHARS:
-        sanitized = sanitized[: _CARD_MAX_CHARS - 20].rstrip() + "\n…（更多见「查看详情」）"
+        suffix = t("progress.more")
+        sanitized = sanitized[: _CARD_MAX_CHARS - len(suffix)].rstrip() + suffix
     return sanitized
 
 
@@ -440,15 +452,15 @@ def render_detail_text(
     usage: TokenUsage | None,
     sanitizer: Sanitizer,
 ) -> str:
-    lines: list[str] = [f"🔎 任务 #{display_number} 执行详情 · {engine_name}（{elapsed}）"]
+    lines: list[str] = [t("progress.detail", number=display_number, engine=engine_name, elapsed=elapsed)]
     if cwd:
-        lines.append(f"目录：{sanitizer.sanitize(cwd)}")
+        lines.append(t("common.cwd", cwd=sanitizer.sanitize(cwd)))
     if model or effort:
-        lines.append(f"配置：模型 {model or '默认'} · 思考 {effort or '默认'}")
+        lines.append(t("progress.config", model=model or t("common.default"), effort=effort or t("common.default")))
     if goal_state is not None:
         lines.extend(["", format_goal_summary(goal_state, sanitizer=sanitizer)])
     if steps:
-        lines.extend(["", f"📋 完整步骤（{len(steps)} 项）"])
+        lines.extend(["", t("progress.all_steps", count=len(steps))])
         for idx, step in enumerate(steps, start=1):
             icon = _PLAN_ICONS.get(step.status, "⏳")
             suffix = (
@@ -460,23 +472,24 @@ def render_detail_text(
                 f"{idx}. {icon} {truncate_line(sanitizer.sanitize(step.step), 120)}{suffix}"
             )
     if subagents:
-        lines.extend(["", f"🤖 子代理记录（共 {len(subagents)} 个）"])
+        lines.extend(["", t("progress.agent_history", count=len(subagents))])
         for agent in subagents:
             lines.append(format_subagent_line(agent, sanitizer=sanitizer, detail_mode=True))
     if activities:
         recent_all = activities[-25:]
-        lines.extend(["", f"🛠️ 执行明细（最近 {len(recent_all)} 条）"])
+        lines.extend(["", t("progress.activity", count=len(recent_all))])
         for act in recent_all:
             lines.append(format_activity_line(act, max_len=140, sanitizer=sanitizer))
     if errors:
-        lines.extend(["", "⚠️ 异常记录"])
+        lines.extend(["", t("progress.errors")])
         for err in errors[-5:]:
             lines.append(f"• {truncate_line(sanitizer.sanitize(err), 180)}")
-    lines.extend(["", f"📊 上下文用量：{format_token_usage(usage)}"])
+    lines.extend(["", t("progress.usage", usage=format_token_usage(usage))])
 
     sanitized = sanitizer.sanitize("\n".join(lines))
     if len(sanitized) > _DETAIL_MAX_CHARS:
-        sanitized = sanitized[: _DETAIL_MAX_CHARS - 16].rstrip() + "\n…（内容已截断）"
+        suffix = t("progress.truncated")
+        sanitized = sanitized[: _DETAIL_MAX_CHARS - len(suffix)].rstrip() + suffix
     return sanitized
 
 

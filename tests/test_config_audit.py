@@ -37,7 +37,8 @@ def test_claude_template_uses_official_model_settings_shape(tmp_path: Path) -> N
     path.write_text(default_config_template('claude'), encoding='utf-8')
     result = audit_claude(path, claude_probe())
     assert result.state == '正常'
-    assert 'bypassPermissions' in result.detail
+    assert 'dontAsk --restricted' in result.detail
+    assert 'bypassPermissions' not in result.detail
 
     old = json.loads('{"modelSettings":{"effortLevel":"high"}}')
     path.write_text(json.dumps(old), encoding='utf-8')

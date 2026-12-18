@@ -442,7 +442,7 @@ def test_workspace_strict_auth_bindgroup_unbind_and_non_admin_denials(tmp_path: 
     group_id = -100987654
 
     with UnifiedStorage(cfg.database_path) as storage:
-        wm = WorkspaceManager(config=cfg, storage=storage)
+        wm = WorkspaceManager(config=cfg, storage=storage, bot_username=lambda: "MyBot")
 
         # Admin DM allowed; wrong user or wrong DM chat denied
         assert wm.check_message_auth({"from": {"id": 7}, "chat": {"id": 9, "type": "private"}, "text": "hi"}).allowed

@@ -4,7 +4,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from openai_codex import ApprovalMode, Sandbox
+from openai_codex import ApprovalMode
 from openai_codex.generated.v2_all import (
     ContextCompactedNotification,
     ContextCompactionThreadItem,
@@ -20,6 +20,7 @@ from openai_codex.generated.v2_all import (
 from ._codex_runtime import (
     ActiveRun,
     CodexRuntimeState,
+    sdk_model,
 )
 from ._engine_secrets import (
     scrub_runtime_text,
@@ -212,8 +213,10 @@ async def execute_turn(
         approval_mode=ApprovalMode.deny_all,
         cwd=request.session.cwd,
         effort=sdk_effort,
-        model=resolved_model,
-        sandbox=Sandbox.full_access,
+        model=sdk_model(resolved_model),
+        # Inherit the policy established by thread/start or thread/resume. In
+        # 0.173.0 the turn preset explicitly resets both tmp exclusions to false.
+        sandbox=None,
     )
     turn_id = str(handle.id)
     active_run = ActiveRun(

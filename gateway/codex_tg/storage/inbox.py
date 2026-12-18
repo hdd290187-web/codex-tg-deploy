@@ -152,7 +152,7 @@ class InboxStore:
                 """
                 UPDATE inbound_updates
                 SET state='PROCESSING', replayable=?
-                WHERE update_id=?
+                WHERE update_id=? AND state='RECEIVED'
                 """,
                 (int(replayable), update_id),
             )

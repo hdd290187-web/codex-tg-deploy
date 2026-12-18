@@ -1,4 +1,4 @@
-"""Pure Codex 0.174.0 notification/item/usage mapping helpers for CodexEngine."""
+"""Pure Codex 0.173.0 notification/item/usage mapping helpers for CodexEngine."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -224,7 +224,7 @@ def map_codex_notification(
     turns_completed: int | None = None,
     max_turns: int | None = None,
 ) -> MappedNotification:
-    """Purely map a Codex 0.174.0 SDK :class:`Notification` to unified events and state deltas."""
+    """Purely map a Codex 0.173.0 SDK :class:`Notification` to unified events and state deltas."""
     payload: object = notification.payload
     mapped = MappedNotification()
 

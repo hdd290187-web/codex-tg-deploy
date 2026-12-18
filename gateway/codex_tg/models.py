@@ -13,7 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from .config_defaults import MODEL_NAME_RE, is_valid_model_name
-from .credentials import validate_url
+from .credentials import endpoint_ready, normalized_endpoint, validate_url
 from .model_capabilities import ModelCapabilities
 
 MODEL_ID = MODEL_NAME_RE
@@ -112,8 +112,18 @@ class ModelCatalog:
     ) -> list[ProviderModel]:
         if engine not in _ENGINE_MODEL_SPECS:
             raise ModelDiscoveryError("未知引擎")
-        if not endpoint.get("base_url") or not endpoint.get("api_key"):
-            raise ModelDiscoveryError("尚未配置中转站，请先在 /settings 配置中转站")
+        if endpoint.get("engine", engine) != engine:
+            raise ModelDiscoveryError("Endpoint belongs to a different engine")
+        if endpoint.get("auth") == "login":
+            # The CLI owns the login. Never extract, refresh or forward its token.
+            return []
+        if not endpoint_ready(endpoint):
+            raise ModelDiscoveryError("尚未配置中转站或官方 API，请先在 /settings 配置")
+        try:
+            endpoint = normalized_endpoint(engine, str(endpoint.get("base_url") or ""), str(endpoint["api_key"]),
+                                           str(endpoint.get("auth") or "api_key"))
+        except ValueError as exc:
+            raise ModelDiscoveryError(str(exc)) from None
         identity = self.identity(engine, endpoint)
         cached = self.cache.get(identity)
         if cached and not refresh and time.monotonic() - cached[0] < 60:

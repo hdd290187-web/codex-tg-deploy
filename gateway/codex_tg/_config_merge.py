@@ -14,6 +14,8 @@ from ._config_normalize import (
     CODEX_AGENTS_THREADS_CANONICAL,
     CODEX_CANONICAL_MULTI_AGENT,
     CODEX_DEPRECATED_MULTI_AGENT,
+    restrict_permissions,
+    template_data,
 )
 
 MISSING: Any = object()
@@ -104,6 +106,45 @@ def three_way(
 
     merged = merge(base, current, template, ())
     return merged if isinstance(merged, dict) else {}, changes, conflicts
+
+
+def bind_template(
+    engine: str, local: dict[str, Any], template: dict[str, Any],
+) -> dict[str, Any]:
+    """Freeze routing, executable settings and permissions before resolving any conflicts."""
+    from .config_defaults import DEFAULT_CODEX_BASE_URL, DEFAULT_CODEX_ENV_KEY, DEFAULT_CODEX_PROVIDER_ID
+
+    portable = template_data(engine, template)
+    if engine == "claude":
+        portable["permissions"] = copy.deepcopy(local.get("permissions", {}))
+    else:
+        pid = str(local.get("model_provider") or DEFAULT_CODEX_PROVIDER_ID)
+        local_providers = local.get("model_providers", {})
+        if not isinstance(local_providers, dict):
+            raise ValueError("model_providers must be a table")
+        target = copy.deepcopy(local_providers)
+        if pid != "openai":
+            # The name and retry/transport settings are portable. The credential
+            # destination and all auth metadata are always local, even on first sync.
+            source = portable.get("model_providers", {}).get(pid, {})
+            saved = target.get(pid, {})
+            if not isinstance(saved, dict):
+                raise ValueError("Invalid model provider")
+            if not saved:
+                saved = {"name": "Codex TG", "base_url": DEFAULT_CODEX_BASE_URL}
+            saved.update(source)
+            if pid == DEFAULT_CODEX_PROVIDER_ID:
+                saved.update(env_key=DEFAULT_CODEX_ENV_KEY, wire_api="responses", requires_openai_auth=False)
+            target[pid] = saved
+        portable["model_provider"] = pid
+        if target:
+            portable["model_providers"] = target
+        else:
+            portable.pop("model_providers", None)
+        if local.get("sandbox_mode") == "read-only":
+            portable["sandbox_mode"] = "read-only"
+    restrict_permissions(engine, portable)
+    return portable
 
 
 def set_path(value: dict[str, Any], path: Sequence[str], item: Any, delete: bool = False) -> None:

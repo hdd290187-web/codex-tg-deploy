@@ -52,6 +52,9 @@ class SteerFallbackEntry:
     attachments: tuple[AttachmentRef, ...]
     created_at: float
     expires_at: float
+    task_id: int
+    cwd: str
+    engine_id: str
 
 
 @dataclass(frozen=True, slots=True)

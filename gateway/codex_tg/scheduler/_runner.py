@@ -7,9 +7,11 @@ import inspect
 import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, cast
 
-from ..artifacts import validate_directory
+from ..boundaries import checked_upload
+from ..credentials import endpoint_ready
 from ..engine.protocol import (
     AgentEvent,
     AttachmentRef,
@@ -21,6 +23,7 @@ from ..engine.protocol import (
     TurnStatus,
     UsageEvent,
 )
+from ..i18n import t, workspace_scope
 from ..storage import WorkspaceRecord
 from ..ui.formatters import humanize_error
 from ..ui.progress_board import ProgressBoard
@@ -107,7 +110,7 @@ async def execute_scheduled_task(
     model = str(task.get("model") or workspace.model or "") or None
     effort = str(task.get("effort") or workspace.effort or "") or None
     raw_cwd = str(task.get("cwd") or workspace.cwd or "/")
-    resolved_goal = goal_from_task(task)
+    unsupported_budget = False
 
     async def _alert(alert_text: str) -> None:
         if authorized_task(scheduler, task):
@@ -132,6 +135,7 @@ async def execute_scheduled_task(
         min_edit_interval=scheduler._board_min_edit_interval,
         clock=scheduler._board_clock,
         sleeper=scheduler._board_sleeper,
+        can_deliver=lambda: authorized_task(scheduler, task),
         alert_callback=_alert,
         on_event_logged=_log_event,
         edit_gate=scheduler.edit_gate_registry.get_gate(chat_id),
@@ -143,9 +147,19 @@ async def execute_scheduled_task(
     running: Any = None
     committed = False
     try:
-        cwd = validate_directory(raw_cwd)
+        # A goal admitted by an older version may predate the chat-side check.
+        # Reject it before loading a provider, creating a session or starting a turn.
+        resolved_goal = goal_from_task(task)
+        if resolved_goal and resolved_goal.max_budget_usd is not None and engine_id != "claude":
+            unsupported_budget = True
+            raise ValueError(t("goal.codex_usd"))
+        cwd = scheduler.workspace_manager.checked_directory(raw_cwd, workspace=workspace)
+        policy = scheduler.workspace_manager.config
+        if policy.workspace_root is not None:
+            for attachment in task.get("attachments") or ():
+                checked_upload(Path(attachment["path"]), policy.upload_dir, chat_id, policy.max_upload_bytes)
         board.cwd = cwd
-        card_msg_id = await board.start("正在准备运行环境…")
+        card_msg_id = await board.start(t("runtime.preparing"))
 
         dev_instructions: str | None = None
         if scheduler._prompt_provider is not None:
@@ -158,28 +172,11 @@ async def execute_scheduled_task(
         endpoint_meta: dict[str, Any] = {}
         if scheduler.credentials is not None:
             endpoint = scheduler.credentials.get(engine_id, task.get("endpoint_ref"))
-            if endpoint.get("base_url") and endpoint.get("api_key"):
+            if task.get("endpoint_ref") and not endpoint_ready(endpoint):
+                raise ValueError(t("runtime.missing_revision"))
+            if endpoint_ready(endpoint):
                 endpoint_meta["endpoint"] = endpoint
-                has_active_fn = getattr(engine, "has_active_runs", None)
-                engine_busy = scheduler.has_active_engine_run(
-                    engine_id, exclude_workspace=workspace_key
-                ) or bool(callable(has_active_fn) and has_active_fn())
-                if engine_busy:
-                    cfg_fn = getattr(engine, "configure_endpoint", None)
-                    if callable(cfg_fn):
-                        cfg_fn(
-                            endpoint.get("base_url"),
-                            endpoint.get("api_key"),
-                            str(endpoint.get("auth") or "api_key"),
-                        )
-                else:
-                    apply_fn = getattr(engine, "apply_endpoint", None)
-                    if callable(apply_fn):
-                        await apply_fn(
-                            endpoint.get("base_url"),
-                            endpoint.get("api_key"),
-                            str(endpoint.get("auth") or "api_key"),
-                        )
+                await scheduler.reserve_endpoint(engine_id, task_id, endpoint)
 
         explicit_session_id = str(task["session_id"]).strip() if task.get("session_id") else None
         resolved_session_id = (
@@ -271,7 +268,14 @@ async def execute_scheduled_task(
                 await scheduler._record_compaction(workspace_key, engine_id, session_handle.session_id, event)
             await board.handle_event(event)
 
-        await board.set_status("⏳ 等待模型响应…")
+        await board.set_status(t("runtime.waiting"))
+        # Session initialization and sending the progress card can both yield to
+        # a revocation. Check again immediately before dispatching any user work.
+        if not authorized_task(scheduler, task):
+            await scheduler.storage.tasks.afail(task_id, t("runtime.revoked"), interrupted=True)
+            await scheduler.storage.tasks.aacknowledge_reply(task_id)
+            return
+        scheduler.workspace_manager.checked_directory(cwd, workspace=workspace)
         result: TurnResult = (
             await engine.run_goal(turn_request, on_event=_on_event)
             if kind == "goal"
@@ -288,26 +292,26 @@ async def execute_scheduled_task(
             await scheduler.storage.tasks.afail(task_id, "Interrupted by user", interrupted=True)
             committed = True
             await scheduler.storage.tasks.aadd_event("INTERRUPTED", "Task interrupted", task_id)
-            await board.finish(status=TurnStatus.INTERRUPTED, summary="任务已中断")
+            await board.finish(status=TurnStatus.INTERRUPTED, summary=t("runtime.task_interrupted"))
             await scheduler.storage.tasks.aacknowledge_reply(task_id)
         elif result.status == TurnStatus.FAILED:
-            err_msg = humanize_error(result.error or "执行失败", scheduler.sanitizer)
+            err_msg = humanize_error(result.error or t("runtime.execution_failed"), scheduler.sanitizer)
             await scheduler.storage.tasks.afail(task_id, err_msg)
             committed = True
             await scheduler.storage.tasks.aadd_event("ERROR", err_msg[:300], task_id)
             await board.finish(status=TurnStatus.FAILED, summary=err_msg)
             await deliver_reply(
                 scheduler, task,
-                f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}\n{retry_hint(task_id)}",
+                t("runtime.task_error", engine=engine.capabilities.display_name, number=display_number, error=err_msg, hint=retry_hint(task_id)),
             )
         else:
-            reply = scheduler.sanitizer.sanitize(result.final_text or "任务已完成。")
+            reply = scheduler.sanitizer.sanitize(result.final_text or t("runtime.complete"))
             await scheduler.storage.tasks.acomplete(task_id, reply)
             committed = True
             await scheduler.storage.tasks.aadd_event("DONE", "Task completed", task_id)
             if scheduler.delivery_service is not None:
                 scheduler.delivery_service.notify_delivery_available()
-            await board.finish(status=TurnStatus.COMPLETED, summary="执行完成")
+            await board.finish(status=TurnStatus.COMPLETED, summary=t("runtime.execution_done"))
             await deliver_reply(scheduler, task, reply)
     except Exception as exc:
         if committed:
@@ -322,7 +326,8 @@ async def execute_scheduled_task(
         with contextlib.suppress(Exception):
             await deliver_reply(
                 scheduler, task,
-                f"{engine.capabilities.display_name} 任务 #{display_number} 失败：{err_msg}\n{retry_hint(task_id)}",
+                t("runtime.task_error", engine=engine.capabilities.display_name, number=display_number, error=err_msg,
+                  hint="" if unsupported_budget else retry_hint(task_id)),
             )
     finally:
         await board.close()
@@ -334,12 +339,7 @@ async def execute_scheduled_task(
             if scheduler._active_runs.get(workspace_key) is running:
                 scheduler._active_runs.pop(workspace_key, None)
             running.done_event.set()
-        flush_fn = getattr(engine, "flush_pending_reload", None)
-        if callable(flush_fn) and not scheduler.has_active_engine_run(
-            engine_id, exclude_workspace=workspace_key
-        ):
-            with contextlib.suppress(Exception):
-                await flush_fn()
+        await scheduler.release_endpoint(engine_id, task_id)
 
 
 async def run_workspace_worker(
@@ -382,17 +382,21 @@ async def run_workspace_worker(
                 ws_engine = ws_rec.engine if ws_rec is not None else ""
             scheduler._inflight_tasks[workspace_key] = (tid, ws_engine)
             try:
-                if not authorized_task(scheduler, task):
-                    await scheduler.storage.tasks.afail(tid, "工作区授权已失效，已取消执行。", interrupted=True)
-                    continue
-                await execute_scheduled_task(
-                    scheduler=scheduler,
-                    running_task_cls=running_task_cls,
-                    workspace_key=workspace_key,
-                    task=task,
-                    record_usage=scheduler._record_usage,
-                    record_detail=scheduler._record_detail,
-                )
+                with workspace_scope(scheduler.storage, workspace_key):
+                    if not authorized_task(scheduler, task):
+                        await scheduler.storage.tasks.afail(tid, t("runtime.revoked"), interrupted=True)
+                        continue
+                    if not scheduler.registry.get(ws_engine):
+                        await scheduler.storage.tasks.afail(tid, t("runtime.missing_engine"), interrupted=True)
+                        continue
+                    await execute_scheduled_task(
+                        scheduler=scheduler,
+                        running_task_cls=running_task_cls,
+                        workspace_key=workspace_key,
+                        task=task,
+                        record_usage=scheduler._record_usage,
+                        record_detail=scheduler._record_detail,
+                    )
             except Exception as exc:
                 # Early setup errors must not strand a RUNNING claim and block the entire lane.
                 await scheduler.storage.tasks.afail(tid, humanize_error(exc, scheduler.sanitizer))
@@ -403,7 +407,10 @@ async def run_workspace_worker(
                 scheduler._pending_compacts.discard(workspace_key)
                 raw_topic = task.get("topic_id")
                 topic_id = int(raw_topic) if raw_topic is not None else None
-                await scheduler._run_deferred_compact(workspace_key, int(task["chat_id"]), topic_id)
+                if not authorized_task(scheduler, task):
+                    continue
+                with workspace_scope(scheduler.storage, workspace_key):
+                    await scheduler._run_deferred_compact(workspace_key, int(task["chat_id"]), topic_id)
     except asyncio.CancelledError:
         raise
     except Exception as exc:

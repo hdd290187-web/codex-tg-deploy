@@ -16,6 +16,7 @@ from typing import Any, Final
 
 from ..config_defaults import CLAUDE_BASELINE_VERSION, CLAUDE_EFFORT_LEVELS
 from ..config_files import claude_snapshot
+from ..credentials import normalized_endpoint
 from ..storage.goals import GoalStore
 from ._claude_command import (
     build_claude_command,
@@ -147,6 +148,9 @@ class ClaudeEngine:
         auth: str = "api_key",
     ) -> None:
         """Update Claude endpoint and auth settings for subsequent turns."""
+        if base_url or api_key:
+            ep = normalized_endpoint("claude", base_url or "", api_key or "", auth)
+            base_url, api_key = ep["base_url"], ep["api_key"]
         self.config.endpoint_base_url = base_url
         self.config.endpoint_api_key = api_key
         self.config.endpoint_auth = (auth or "api_key").strip().lower() or "api_key"

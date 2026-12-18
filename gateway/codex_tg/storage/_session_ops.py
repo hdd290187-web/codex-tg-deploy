@@ -64,11 +64,11 @@ def unbind_group_row(db: StorageDB, chat_id: int) -> bool:
         return cursor.rowcount > 0
 
 
-def is_group_authorized_row(db: StorageDB, chat_id: int) -> bool:
+def is_group_authorized_row(db: StorageDB, chat_id: int, owner: int | None = None) -> bool:
     with db.connect() as conn:
         row = conn.execute(
-            "SELECT 1 FROM authorized_groups WHERE chat_id=? AND active=1 LIMIT 1",
-            (chat_id,),
+            "SELECT 1 FROM authorized_groups WHERE chat_id=? AND active=1 AND (? IS NULL OR bound_by_user_id=?)",
+            (chat_id, owner, owner),
         ).fetchone()
     return row is not None
 

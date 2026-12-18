@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+import tomlkit
+from openai_codex import Sandbox
+
+from .._config_normalize import codex_read_only
 from ..config_defaults import (
     DEFAULT_CODEX_EFFORT,
     DEFAULT_CODEX_ENV_KEY,
@@ -14,6 +18,7 @@ from ..config_defaults import (
     DEFAULT_CODEX_PROVIDER_ID,
     DEFAULT_CODEX_PROVIDER_NAME,
 )
+from ..credentials import execution_mode, workspace_root
 from ..pre_instructions import PromptStore
 from ..storage.goals import GoalStore
 from .protocol import (
@@ -38,7 +43,7 @@ class CodexEngineConfig:
     provider_name: str = DEFAULT_CODEX_PROVIDER_NAME
     provider_env_key: str = DEFAULT_CODEX_ENV_KEY
     codex_home: Path | None = None
-    default_cwd: str = "/"
+    default_cwd: str = field(default_factory=lambda: str(workspace_root()))
     delivery_mcp: Mapping[str, Any] | None = None
     prompt_store: PromptStore | None = None
     prompt_enabled: bool = False
@@ -46,11 +51,28 @@ class CodexEngineConfig:
     compact_timeout_seconds: float = 120.0
     codex_bin: str | None = None
     extra_config_overrides: tuple[str, ...] = ()
+    endpoint_auth: str = "api_key"
     runtime_provider_id: str | None = field(default=None, init=False)
 
     @property
     def active_provider_id(self) -> str | None:
-        return (self.runtime_provider_id or self.provider_id) if self.endpoint_base_url else None
+        if self.endpoint_auth == "login":
+            return "openai"
+        return (self.runtime_provider_id or self.provider_id) if self.endpoint_api_key else None
+
+
+def execution_sandbox(config: CodexEngineConfig) -> Sandbox:
+    if execution_mode() == "full":
+        return Sandbox.full_access
+    if config.codex_home is not None:
+        path = config.codex_home / "config.toml"
+        if path.is_file() and codex_read_only(tomlkit.loads(path.read_text(encoding="utf-8-sig"))):
+            return Sandbox.read_only
+    return Sandbox.workspace_write
+
+
+def sdk_model(value: str | None) -> str | None:
+    return None if value == DEFAULT_CODEX_MODEL else value
 
 
 @dataclass(slots=True)

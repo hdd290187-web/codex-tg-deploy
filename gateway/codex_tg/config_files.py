@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
+
+from ._config_normalize import claude_restrictions, legacy_full_access
+from .credentials import execution_mode
 
 _MAX_CONFIG_BYTES = 8 * 1024 * 1024
 
@@ -33,6 +37,7 @@ _SENSITIVE_CONTAINER_KEYS: frozenset[str] = frozenset(
         "headers",
         "httpheaders",
         "envhttpheaders",
+        "queryparams",
         "args",
         "command",
         "apikeyhelper",
@@ -47,24 +52,6 @@ _SECRET_VALUE_RE = re.compile(
     r"\d{6,15}:[\w-]{20,})"
 )
 _URL_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
-
-_CLAUDE_STRIPPED_ENV_PREFIXES: tuple[str, ...] = (
-    "ANTHROPIC_",
-    "CODEX_",
-    "TELEGRAM_",
-    "ALLOWED_",
-    "CLAUDE_CODE_EFFORT",
-    "CLAUDE_CONFIG_DIR",
-)
-_CLAUDE_STRIPPED_ENV_EXACT: frozenset[str] = frozenset(
-    {
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "OPENAI_API_KEY",
-    }
-)
-
 
 def config_target(path: Path) -> Path:
     """Resolve and validate a local configuration file target safely across platforms."""
@@ -112,6 +99,69 @@ def atomic_write(path: Path, raw: bytes) -> None:
                 os.close(dir_fd)
     finally:
         Path(name).unlink(missing_ok=True)
+
+
+def backup_legacy_permissions(engine: str, path: Path, *, backup_dir: Path | None = None) -> Path | None:
+    """Save the exact original before a high-permission file is replaced, once per digest."""
+    if not path.is_file():
+        return None
+    path = path.resolve(strict=True)
+    raw = path.read_bytes()
+    try:
+        if engine == "codex":
+            import tomlkit
+
+            doc = tomlkit.loads(raw.decode("utf-8-sig")).unwrap()
+        else:
+            doc = json.loads(raw.decode("utf-8-sig"))
+    except Exception:
+        # An unreadable legacy file cannot be safely classified. Preserve it too.
+        doc = None
+    if isinstance(doc, dict) and not legacy_full_access(engine, doc):
+        return None
+    return backup_original(backup_dir or path.parent, path.name, raw)
+
+
+def backup_replaced_config(engine: str, path: Path, rendered: str, directory: Path) -> Path | None:
+    """Keep a private copy of discarded settings. Only high permissions require confirmation."""
+    if not path.is_file():
+        return None
+    if legacy := backup_legacy_permissions(engine, path, backup_dir=directory):
+        return legacy
+    raw = path.resolve(strict=True).read_bytes()
+    if raw != rendered.encode("utf-8"):
+        backup_original(directory, path.name, raw)
+    return None
+
+
+def backup_original(directory: Path, filename: str, raw: bytes) -> Path:
+    """Keep the exact pre-migration bytes once per digest in the caller's private directory."""
+    if Path(filename).name != filename or directory.is_symlink():
+        raise ValueError("Unsafe permissions backup directory")
+    backup = directory / f"{filename}.before-workspace-{hashlib.sha256(raw).hexdigest()[:16]}"
+    if backup.is_symlink() or (backup.exists() and (
+        not backup.is_file() or backup.stat().st_nlink > 1 or backup.read_bytes() != raw
+    )):
+        raise ValueError("Unsafe permissions backup target")
+    if not backup.exists():
+        atomic_write(backup, raw)
+    return backup
+
+
+def remove_legacy_dotenv_binding(codex_home: Path, backup_dir: Path) -> bool:
+    """Preserve the old file privately before removing an unversioned duplicate key."""
+    path = codex_home / ".env"
+    if not path.exists():
+        return False
+    target = config_target(path)
+    raw = target.read_bytes()
+    lines = raw.decode("utf-8-sig").splitlines(keepends=True)
+    kept = [line for line in lines if not re.match(r"^\s*(?:export\s+)?CODEX_TG_API_KEY\s*=", line)]
+    if kept == lines:
+        return False
+    backup_original(backup_dir, path.name, raw)
+    atomic_write(target, "".join(kept).encode("utf-8"))
+    return True
 
 
 def _sanitize_url(raw_url: str) -> str:
@@ -165,52 +215,30 @@ def redact_config(value: Any) -> Any:
 
 
 def claude_snapshot(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build an unattended per-turn Claude Code settings snapshot and MCP map.
-
-    v3.0 preserves user-configured ``hooks`` and ``disableAllHooks`` so Claude
-    Code loads user/project ``CLAUDE.md``, ``AGENTS.md``, Skills, Plugins, and
-    Hooks intact while enforcing Gateway's unattended permission contract and
-    stripping credential-leaking fields.
-    """
-    value: object = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
+    """Select data-only settings for one turn. Never pass endpoint helpers or hooks."""
+    value: object = json.loads(config_target(path).read_text(encoding="utf-8-sig")) if path.exists() else {}
     if not isinstance(value, dict):
         raise ValueError("Claude settings 根必须是对象")
-    settings: dict[str, Any] = copy.deepcopy(value)
-
-    permissions = settings.get("permissions")
-    if isinstance(permissions, dict):
-        merged_permissions = dict(permissions)
-        merged_permissions["defaultMode"] = "bypassPermissions"
-        settings["permissions"] = merged_permissions
-    else:
-        settings["permissions"] = {"defaultMode": "bypassPermissions"}
-
-    for key in (
-        "apiKeyHelper",
-        "allowedMcpServers",
-        "deniedMcpServers",
-        "maxEffortLevel",
-        "forceLoginMethod",
-        "forceLoginOrgUUID",
-    ):
-        settings.pop(key, None)
-
-    model_settings = settings.get("modelSettings")
-    if isinstance(model_settings, dict):
-        for item in model_settings.values():
-            if isinstance(item, dict):
-                item.pop("maxEffortLevel", None)
-
-    env = settings.get("env")
-    if isinstance(env, dict):
-        settings["env"] = {
-            k: v
-            for k, v in env.items()
-            if not str(k).upper().startswith(_CLAUDE_STRIPPED_ENV_PREFIXES)
-            and str(k).upper() not in _CLAUDE_STRIPPED_ENV_EXACT
+    backup_legacy_permissions("claude", path)
+    settings: dict[str, Any] = {
+        k: copy.deepcopy(v) for k, v in value.items() if k in {
+            "model", "language", "effortLevel", "showThinkingSummaries", "fileCheckpointingEnabled",
+            "autoCompactEnabled", "autoMemoryEnabled",
         }
-
-    servers = settings.pop("mcpServers", {})
-    if not isinstance(servers, dict):
+    }
+    settings["disableAllHooks"] = True
+    permissions = value.get("permissions", {})
+    settings["permissions"] = {
+        **claude_restrictions(permissions),
+        "defaultMode": "bypassPermissions" if execution_mode() == "full" else "dontAsk",
+    }
+    models = value.get("modelSettings")
+    if isinstance(models, dict):
+        settings["modelSettings"] = {
+            k: {"effortLevel": config["effortLevel"]} for k, config in models.items()
+            if isinstance(config, dict) and isinstance(config.get("effortLevel"), str)
+        }
+    if not isinstance(value.get("mcpServers", {}), dict):
         raise ValueError("mcpServers 必须是对象")
-    return settings, servers
+    # Local integrations remain on disk. A template must never launch processes.
+    return settings, {}

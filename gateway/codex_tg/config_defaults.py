@@ -1,6 +1,6 @@
 """Single authoritative default configuration templates and validators.
 
-This module is the sole source of truth for Codex (0.174.0+) ``config.toml``
+This module is the sole source of truth for Codex (0.173.0+) ``config.toml``
 and Claude Code (2.1.332+) ``settings.json`` default templates, structural
 validators, and CLI export/validation helpers shared by the Gateway,
 Deployment Center, and installer.
@@ -32,6 +32,7 @@ from ._config_normalize import (
 from ._config_normalize import (
     normalize_config_with_report as normalize_config_with_report,
 )
+from .credentials import official_base_url, validate_url
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -40,27 +41,27 @@ else:  # pragma: no cover - Python 3.10 compatibility (Ubuntu 22.04)
 
 EngineName = Literal["codex", "claude"]
 
-CODEX_BASELINE_VERSION: Final[str] = "0.174.0"
+CODEX_BASELINE_VERSION: Final[str] = "0.173.0"
 CLAUDE_BASELINE_VERSION: Final[str] = "2.1.332"
 
 DEFAULT_CODEX_PROVIDER_ID: Final[str] = "codex_tg"
-DEFAULT_CODEX_PROVIDER_NAME: Final[str] = "Codex TG Relay"
+DEFAULT_CODEX_PROVIDER_NAME: Final[str] = "Codex TG"
 DEFAULT_CODEX_ENV_KEY: Final[str] = "CODEX_TG_API_KEY"
-DEFAULT_CODEX_BASE_URL: Final[str] = "https://api.openzzai.com/v1"
-DEFAULT_CODEX_MODEL: Final[str] = "gpt-6.3-astra"
-DEFAULT_CODEX_REVIEW_MODEL: Final[str] = "gpt-6.2-sol"
-DEFAULT_CODEX_EFFORT: Final[str] = "xhigh"
+DEFAULT_CODEX_BASE_URL: Final[str] = official_base_url("codex")
+DEFAULT_CODEX_MODEL: Final[str] = "default"
+DEFAULT_CODEX_REVIEW_MODEL: Final[str] = "default"
+DEFAULT_CODEX_EFFORT: Final[str] = "medium"
 DEFAULT_CODEX_PLAN_EFFORT: Final[str] = DEFAULT_CODEX_EFFORT
-DEFAULT_CODEX_CONTEXT_WINDOW: Final[int] = 872_000
-DEFAULT_CODEX_AUTO_COMPACT_LIMIT: Final[int] = 740_000
+DEFAULT_CODEX_CONTEXT_WINDOW: Final[int | None] = None
+DEFAULT_CODEX_AUTO_COMPACT_LIMIT: Final[int | None] = None
 DEFAULT_CODEX_REASONING_SUMMARY: Final[str] = "detailed"
 DEFAULT_CODEX_VERBOSITY: Final[str] = "medium"
 
 DEFAULT_CLAUDE_MODEL: Final[str] = "sonnet"
 DEFAULT_CLAUDE_EFFORT: Final[str] = "high"
-DEFAULT_CLAUDE_LANGUAGE: Final[str] = "chinese"
+DEFAULT_CLAUDE_LANGUAGE: Final[str] = ""
 
-CODEX_MODEL_PRESETS: Final[tuple[str, ...]] = (DEFAULT_CODEX_MODEL, DEFAULT_CODEX_REVIEW_MODEL, "gpt-6.2-astra")
+CODEX_MODEL_PRESETS: Final[tuple[str, ...]] = (DEFAULT_CODEX_MODEL,)
 CLAUDE_MODEL_PRESETS: Final[tuple[str, ...]] = (
     "sonnet",
     "opus",
@@ -93,19 +94,19 @@ MANAGED_TEMPLATE_FIELDS: Final[dict[str, tuple[dict[str, str], ...]]] = {
         {
             "field": "approval_policy / sandbox_mode",
             "managed_by": "gateway",
-            "description": "Gateway 运行时强制无人值守全权（approval_policy=never、sandbox_mode=danger-full-access）",
+            "description": "默认仅允许工作区写入，拒绝需要交互审批的操作。仅机主可在服务环境显式开启全权。",
         },
     ),
     "claude": (
         {
             "field": "permissions.defaultMode",
             "managed_by": "gateway",
-            "description": "由 Gateway 保障为 bypassPermissions，避免交互式权限阻塞",
+            "description": "默认使用受限模式，自动拒绝需要交互审批的请求。",
         },
         {
             "field": "CLI 启动参数（--autocompact / --forward-subagent-text / --mcp-config）",
             "managed_by": "gateway",
-            "description": "由 Gateway 启动 Claude Code 时自动装配，完整加载用户与项目级 CLAUDE.md、Skills、Plugins 与 Hooks",
+            "description": "由 Gateway 装配受限文件工具和文件交付 MCP，禁用模板钩子与外部 MCP",
         },
     ),
 }
@@ -207,16 +208,9 @@ def _is_strict_int(value: object) -> TypeGuard[int]:
 def _is_valid_http_url(value: object) -> bool:
     if not isinstance(value, str):
         return False
-    stripped = value.strip()
-    if not stripped:
-        return False
     try:
-        parsed = urlsplit(stripped)
-        return (
-            parsed.scheme in {"http", "https"} and bool(parsed.hostname) and parsed.username is None
-            and not parsed.query and not parsed.fragment and parsed.port != 0
-            and not any(ch.isspace() or ord(ch) < 32 for ch in stripped)
-        )
+        validate_url(value)
+        return True
     except ValueError:
         return False
 
@@ -226,7 +220,7 @@ def codex_catalog_url(base_url: str, explicit: object = None) -> str | None:
     if not _is_valid_http_url(base_url):
         return None
     if explicit is None:
-        return DEFAULT_CODEX_BASE_URL + "/models" if base_url.rstrip("/") == DEFAULT_CODEX_BASE_URL else None
+        return None
     if not isinstance(explicit, str) or not _is_valid_http_url(explicit):
         return None
 
@@ -254,8 +248,8 @@ class CodexTemplateOptions:
     context_window: int | None = DEFAULT_CODEX_CONTEXT_WINDOW
     auto_compact_token_limit: int | None = DEFAULT_CODEX_AUTO_COMPACT_LIMIT
     approval_policy: str = "never"
-    sandbox_mode: str = "danger-full-access"
-    web_search: str = "live"
+    sandbox_mode: str = "workspace-write"
+    web_search: str = "disabled"
     supports_websockets: bool | None = None
     websocket_connect_timeout_ms: int | None = None
     request_max_retries: int = 4
@@ -277,7 +271,7 @@ class ClaudeTemplateOptions:
     model: str = DEFAULT_CLAUDE_MODEL
     effort: str = DEFAULT_CLAUDE_EFFORT
     language: str = DEFAULT_CLAUDE_LANGUAGE
-    default_permission_mode: str = "bypassPermissions"
+    default_permission_mode: str = "dontAsk"
     auto_compact_enabled: bool = True
     auto_memory_enabled: bool = True
     file_checkpointing_enabled: bool = True
@@ -297,7 +291,7 @@ class ValidationReport:
 
 
 def build_codex_config(options: CodexTemplateOptions | None = None) -> dict[str, Any]:
-    """Build and validate a Codex 0.174.0 configuration dictionary."""
+    """Build and validate a Codex 0.173.0 configuration dictionary."""
     opts = options or CodexTemplateOptions()
     plan_effort = opts.plan_effort if opts.plan_effort is not None else opts.effort
 
@@ -345,8 +339,8 @@ def build_codex_config(options: CodexTemplateOptions | None = None) -> dict[str,
 
     document: dict[str, Any] = {
         "model_provider": opts.provider_id,
-        "model": opts.model,
-        "review_model": opts.review_model,
+        **({"model": opts.model} if opts.model != DEFAULT_CODEX_MODEL else {}),
+        **({"review_model": opts.review_model} if opts.review_model != DEFAULT_CODEX_REVIEW_MODEL else {}),
         "model_reasoning_effort": opts.effort,
         "plan_mode_reasoning_effort": plan_effort,
         "model_reasoning_summary": opts.reasoning_summary,
@@ -358,8 +352,8 @@ def build_codex_config(options: CodexTemplateOptions | None = None) -> dict[str,
         document["model_auto_compact_token_limit"] = opts.auto_compact_token_limit
     document.update(
         {
-            "approval_policy": opts.approval_policy,
-            "sandbox_mode": opts.sandbox_mode,
+            "approval_policy": "never",
+            "sandbox_mode": "read-only" if opts.sandbox_mode == "read-only" else "workspace-write",
             "web_search": opts.web_search,
             "features": {feature: True for feature in CODEX_STABLE_FEATURES},
             "agents": agents_table,
@@ -437,13 +431,13 @@ def build_claude_settings(options: ClaudeTemplateOptions | None = None) -> dict[
     document: dict[str, Any] = {
         "model": opts.model,
         "effortLevel": opts.effort,
-        "language": opts.language,
+        **({"language": opts.language} if opts.language else {}),
         "autoCompactEnabled": opts.auto_compact_enabled,
         "autoMemoryEnabled": opts.auto_memory_enabled,
         "fileCheckpointingEnabled": opts.file_checkpointing_enabled,
         "showThinkingSummaries": opts.show_thinking_summaries,
         "permissions": {
-            "defaultMode": opts.default_permission_mode,
+            "defaultMode": "dontAsk",
         },
     }
     if opts.model_settings:
@@ -626,7 +620,7 @@ def _validate_codex_agents(agents: object, errors: list[str]) -> None:
         elif key == "default_subagent_reasoning_effort":
             if not isinstance(value, str) or value not in CODEX_REASONING_EFFORTS:
                 errors.append(
-                    f"[agents].default_subagent_reasoning_effort={value!r} 无效，"
+                    "[agents].default_subagent_reasoning_effort=[REDACTED] 无效，"
                     f"仅接受 {'/'.join(CODEX_REASONING_EFFORTS)}"
                 )
         elif key in {
@@ -665,7 +659,7 @@ def _validate_codex_agent_role(role_name: str, role: dict[object, object], error
 
 
 def validate_codex_config(document: object) -> list[str]:
-    """Validate a parsed Codex 0.174.0 configuration dictionary.
+    """Validate a parsed Codex 0.173.0 configuration dictionary.
 
     Returns a list of human-readable validation error strings (empty if valid).
     """
@@ -678,6 +672,8 @@ def validate_codex_config(document: object) -> list[str]:
     providers = document.get("model_providers")
     if not isinstance(provider_id, str) or not provider_id.strip():
         errors.append("缺少有效的 model_provider")
+    elif provider_id == "openai" and (providers is None or isinstance(providers, dict) and "openai" not in providers):
+        pass  # Built-in provider for explicit Codex CLI login.
     elif not isinstance(providers, dict) or provider_id not in providers:
         errors.append(f"model_provider={provider_id} 没有对应的 [model_providers.{provider_id}] 表")
     else:
@@ -703,7 +699,7 @@ def validate_codex_config(document: object) -> list[str]:
         if not isinstance(model, str) or not model.strip():
             errors.append(f"{field} 必须是非空字符串")
         elif not is_valid_model_name(model):
-            errors.append(f"{field}={model!r} 格式无效")
+            errors.append(f"{field}=[REDACTED] 格式无效")
 
     enum_checks: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("approval_policy", CODEX_APPROVAL_POLICIES),
@@ -719,7 +715,7 @@ def validate_codex_config(document: object) -> list[str]:
             val = document[field_name]
             if not isinstance(val, str) or val not in allowed:
                 errors.append(
-                    f"{field_name}={val!r} 无效，仅接受 {'/'.join(allowed)}"
+                    f"{field_name}=[REDACTED] 无效，仅接受 {'/'.join(allowed)}"
                 )
 
     context_window = document.get("model_context_window")
@@ -780,7 +776,7 @@ def validate_claude_settings(document: object) -> list[str]:
         if not isinstance(val, str) or not val.strip():
             errors.append("model 必须是非空字符串")
         elif not is_valid_model_name(val):
-            errors.append(f"model={val!r} 格式无效")
+            errors.append("model=[REDACTED] 格式无效")
 
     if "language" in document and document["language"] is not None:
         lang = document["language"]
@@ -804,7 +800,7 @@ def validate_claude_settings(document: object) -> list[str]:
         else:
             mode = permissions.get("defaultMode")
             if mode is not None and (not isinstance(mode, str) or mode not in CLAUDE_PERMISSION_MODES):
-                errors.append(f"permissions.defaultMode={mode!r} 无效")
+                errors.append("permissions.defaultMode=[REDACTED] 无效")
             for list_key in ("allow", "deny", "ask"):
                 if list_key in permissions:
                     items = permissions[list_key]

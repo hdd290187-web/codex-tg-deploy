@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .artifacts import Artifacts
-from .credentials import Credentials
+from .boundaries import scoped_directory
+from .credentials import Credentials, workspace_root
+from .i18n import t, workspace_scope
 from .storage import UnifiedStorage
 
 TOOLS: list[dict[str, Any]] = [
@@ -21,7 +23,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "telegram_send_file",
         "description": (
             "Send existing VPS files to the current Telegram user when they ask to receive/download them. "
-            "Accepts absolute file paths from any normal working directory; no delivery directory is required. "
+            "Use absolute file paths inside the working directory for this task. "
             "Queues immutable copies for background upload, with large-file splitting and retries. "
             "QUEUED is not a delivery receipt; use telegram_file_status to check. "
             "Do not send unrequested or credential files."
@@ -289,7 +291,7 @@ def call_tool(
             if (
                 multi_task_mode
                 and cand_chat_id != int(chat_id)
-                and not storage.sessions.is_group_authorized(cand_chat_id)
+                and not storage.sessions.is_group_authorized(cand_chat_id, user_id)
             ):
                 continue
             found = storage.tasks.task(cand_task_id, cand_chat_id)
@@ -352,44 +354,51 @@ def call_tool(
         protected.extend(_load_env_secrets(resolved_env))
 
         artifacts = Artifacts(data, storage, lambda: protected)
+        boundary = None
+        if os.environ.get("CODEX_TG_WORKSPACE_ROOT"):
+            boundary = scoped_directory(workspace_root(), Path(str(task.get("cwd") or "")),
+                                        effective_chat_id, task.get("topic_id"), str(task.get("workspace_key") or ""))
         files: list[dict[str, Any]] = []
-        for path_str in dict.fromkeys(paths):
-            try:
-                record = artifacts.register(
-                    Path(path_str),
-                    effective_chat_id,
-                    int(task["id"]),
-                    workspace_key=task.get("workspace_key"),
-                    topic_id=task.get("topic_id"),
-                )
-                item = storage.artifacts.get_artifact(record, effective_chat_id)
-                assert item is not None
-                files.append(
-                    {
-                        "id": record,
-                        "name": item["name"],
-                        "status": item["status"],
-                        "size": item["size"],
-                    }
-                )
-            except zipfile.BadZipFile:
-                files.append(
-                    {
-                        "path": path_str,
-                        "status": "REJECTED",
-                        "reason": "压缩包格式损坏，无法安全检查",
-                    }
-                )
-            except (OSError, ValueError) as exc:
-                # Never echo arbitrary file bytes, API responses, or credential values.
-                raw_reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
-                files.append(
-                    {
-                        "path": path_str,
-                        "status": "REJECTED",
-                        "reason": _scrub_reason(raw_reason, protected),
-                    }
-                )
+        with workspace_scope(storage, str(task.get("workspace_key") or "")):
+            for path_str in dict.fromkeys(paths):
+                try:
+                    if boundary is not None and not Path(path_str).resolve(strict=True).is_relative_to(boundary):
+                        raise ValueError(t("runtime.outside_workspace"))
+                    record = artifacts.register(
+                        Path(path_str),
+                        effective_chat_id,
+                        int(task["id"]),
+                        workspace_key=task.get("workspace_key"),
+                        topic_id=task.get("topic_id"),
+                    )
+                    item = storage.artifacts.get_artifact(record, effective_chat_id)
+                    assert item is not None
+                    files.append(
+                        {
+                            "id": record,
+                            "name": item["name"],
+                            "status": item["status"],
+                            "size": item["size"],
+                        }
+                    )
+                except zipfile.BadZipFile:
+                    files.append(
+                        {
+                            "path": path_str,
+                            "status": "REJECTED",
+                            "reason": t("runtime.zip_corrupt"),
+                        }
+                    )
+                except (OSError, ValueError) as exc:
+                    # Never echo arbitrary file bytes, API responses, or credential values.
+                    raw_reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                    files.append(
+                        {
+                            "path": path_str,
+                            "status": "REJECTED",
+                            "reason": _scrub_reason(raw_reason, protected),
+                        }
+                    )
 
         return {
             "files": files,

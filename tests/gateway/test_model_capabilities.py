@@ -7,6 +7,7 @@ import pytest
 from _commander_doubles import FakeEngine, FakeModelCatalog, FakeTelegram, make_callback, make_message, make_test_config
 
 from codex_tg.app import Gateway
+from codex_tg.i18n import locale_scope
 from codex_tg.model_capabilities import ModelCapabilities
 from codex_tg.models import ModelCatalog, ProviderModel
 
@@ -25,6 +26,16 @@ def test_capabilities_do_not_guess_from_missing_or_malformed_fields() -> None:
     })
     assert caps == ModelCapabilities(max_input_tokens=9216, image_input=False, image_generation=False, tools=True)
     assert "上下文 未知 · 最大输入 9,216" in caps.summary()
+
+
+def test_unknown_capabilities_are_localized_without_guessing() -> None:
+    caps = ModelCapabilities.from_catalog({"input_modalities": ["unknown"], "context_length": "1000000"})
+    assert caps.image_input is None and caps.context_window is None
+    with locale_scope("en"):
+        assert caps.summary().count("Unknown") == 4
+        assert "Context 4,096" in ModelCapabilities(context_window=4096, image_generation=True).summary()
+    with locale_scope("zh-CN"):
+        assert caps.summary().count("未知") == 4
 
 
 def test_incomplete_modality_list_does_not_rule_out_image_input() -> None:

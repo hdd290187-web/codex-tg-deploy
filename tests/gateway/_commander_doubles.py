@@ -76,6 +76,7 @@ def make_message(
     text: str = "",
     *,
     user_id: int = 1001,
+    language_code: str | None = "zh-CN",
     chat_id: int = 2002,
     chat_type: str = "private",
     chat_title: str = "",
@@ -90,7 +91,7 @@ def make_message(
         chat["title"] = chat_title
     msg: dict[str, Any] = {
         "message_id": message_id,
-        "from": {"id": user_id},
+        "from": {"id": user_id, **({"language_code": language_code} if language_code is not None else {})},
         "chat": chat,
     }
     if document is not None:
@@ -115,6 +116,7 @@ def make_callback(
     *,
     callback_id: str = "cb-1",
     user_id: int = 1001,
+    language_code: str | None = "zh-CN",
     chat_id: int = 2002,
     chat_type: str = "private",
     message_id: int = 500,
@@ -128,7 +130,7 @@ def make_callback(
         msg["message_thread_id"] = topic_id
     return {
         "id": callback_id,
-        "from": {"id": user_id},
+        "from": {"id": user_id, **({"language_code": language_code} if language_code is not None else {})},
         "data": data,
         "message": msg,
     }
@@ -146,6 +148,8 @@ class FakeTelegram:
         self.documents: list[dict[str, Any]] = []
         self.commands_set: list[list[tuple[str, str]]] = []
         self.download_payloads: dict[str, bytes] = {}
+        self.webhook_info: dict[str, Any] = {"url": "", "pending_update_count": 0}
+        self.command_languages: list[str] = []
         self.webhook_deleted: bool = False
         self.closed: bool = False
         self._next_mid: int = 100
@@ -157,11 +161,14 @@ class FakeTelegram:
     async def get_me(self) -> dict[str, Any]:
         return {"id": 999999, "username": "codex_tg_test_bot"}
 
+    async def get_webhook_info(self) -> dict[str, Any]:
+        return dict(self.webhook_info)
+
     async def delete_webhook(self) -> None:
         self.webhook_deleted = True
 
     async def set_my_commands(
-        self, commands: Sequence[tuple[str, str]] | Sequence[Mapping[str, str]]
+        self, commands: Sequence[tuple[str, str]] | Sequence[Mapping[str, str]], *, language_code: str = ""
     ) -> None:
         normalized: list[tuple[str, str]] = []
         for entry in commands:
@@ -170,6 +177,7 @@ class FakeTelegram:
             else:
                 normalized.append((str(entry[0]), str(entry[1])))
         self.commands_set.append(normalized)
+        self.command_languages.append(language_code)
 
     async def network_status(self) -> dict[str, str]:
         return {"network": "DIRECT", "state": "正常"}

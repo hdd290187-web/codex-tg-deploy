@@ -11,6 +11,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .i18n import t
+
 DEFAULT_TELEGRAM_API_BASE = "https://api.telegram.org"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -26,12 +28,14 @@ def resolve_telegram_api_base(
     cleaned = value.strip().rstrip("/")
     if not cleaned:
         return DEFAULT_TELEGRAM_API_BASE
-    if any(ch in cleaned for ch in "\r\n\x00"):
+    if (any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in cleaned)
+            or "\\" in cleaned or "#" in cleaned or "?" in cleaned):
         raise ValueError("CODEX_TG_TELEGRAM_API_BASE contains invalid control characters")
     parsed = urlsplit(cleaned)
     if not parsed.netloc or not parsed.hostname:
         raise ValueError("CODEX_TG_TELEGRAM_API_BASE missing host")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+    if (parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment
+            or parsed.port == 0 or parsed.netloc.endswith(":") or "%" in parsed.netloc):
         raise ValueError("CODEX_TG_TELEGRAM_API_BASE must not contain credentials, query, or fragment")
     if parsed.scheme == "https":
         return cleaned
@@ -64,24 +68,44 @@ def safe_error(text: str, token: str, *secrets: str) -> str:
         if secret and len(secret) >= 6:
             result = result.replace(secret, "[REDACTED]")
     result = re.sub(r"(?i)(authorization\s*:\s*bearer\s+)[A-Za-z0-9._~-]+", r"\1[REDACTED]", result)
-    result = re.sub(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b", "[REDACTED_BOT_TOKEN]", result)
+    result = re.sub(r"(?<![0-9])[0-9]{6,15}:[A-Za-z0-9_-]{20,}", "[REDACTED_BOT_TOKEN]", result)
     result = re.sub(r"\bsk-[A-Za-z0-9._-]{12,}\b", "[REDACTED_API_KEY]", result)
     return result
 
 
 def split_text(text: str, limit: int = 3900) -> list[str]:
-    text = text or "（Agent 未返回文本）"
+    """Split plain Unicode text, preferring a line boundary without swallowing blank lines."""
+    if limit < 1:
+        raise ValueError("Message limit must be positive")
+    text = text or t("telegram.no_reply")
     parts: list[str] = []
-    remaining = text
-    while len(remaining) > limit:
-        cut = remaining.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        parts.append(remaining[:cut])
-        remaining = remaining[cut:].lstrip("\n")
-    if remaining:
-        parts.append(remaining)
+    start = 0
+    while len(text) - start > limit:
+        end = start + limit
+        split = text.rfind("\n", start, end)
+        if split > start and split - start >= limit // 2:
+            parts.append(text[start:split])
+            start = split + 1
+        else:
+            parts.append(text[start:end])
+            start = end
+    if start < len(text):
+        parts.append(text[start:])
     return parts
+
+
+def _validate_keyboard(keyboard: list[list[dict[str, str]]]) -> None:
+    for row in keyboard:
+        for button in row:
+            if "callback_data" in button and not 1 <= len(button["callback_data"].encode("utf-8")) <= 64:
+                raise ValueError(t("telegram.callback_length"))
+
+
+def _edit_text(text: str) -> str:
+    if len(text) <= 4096:
+        return text or t("telegram.no_reply")
+    suffix = t("progress.truncated")
+    return text[: 4096 - len(suffix)] + suffix
 
 
 def clean_filename(filename: str) -> str:
@@ -131,7 +155,7 @@ class Telegram:
     async def network_status(self) -> dict[str, str]:
         return {
             "network": "DIRECT",
-            "state": "正常" if self.last_success else self.last_error_code,
+            "state": t("common.ok") if self.last_success else self.last_error_code,
         }
 
     async def close(self) -> None:
@@ -174,13 +198,11 @@ class Telegram:
                 if files and not isinstance(
                     exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
                 ):
-                    raise TelegramDeliveryUncertain(
-                        "Telegram 未确认文件发送结果；请核对聊天后从 /files 手动重发"
-                    ) from None
+                    raise TelegramDeliveryUncertain(t("telegram.uncertain")) from None
                 if attempt == attempts - 1:
                     raise TelegramError(
                         safe_error(
-                            f"Telegram network error ({self.last_error_code}): {exc}",
+                            t("telegram.network_error", code=self.last_error_code, detail=exc),
                             self.token,
                         )
                     ) from exc
@@ -193,9 +215,7 @@ class Telegram:
                 return payload.get("result")
 
             if files and response.status_code >= 500:
-                raise TelegramDeliveryUncertain(
-                    "Telegram 服务端失败，发送结果待确认；请从 /files 核对后重发"
-                )
+                raise TelegramDeliveryUncertain(t("telegram.service_error"))
             if response.status_code >= 500 and attempt < attempts - 1:
                 await self._sleep(float(min(2**attempt, 10)))
                 continue
@@ -203,9 +223,9 @@ class Telegram:
             if response.status_code == 429:
                 wait = _extract_retry_after(payload, response.headers)
                 raw_desc = (
-                    payload.get("description", "Too Many Requests")
+                    payload.get("description", t("telegram.rate_limit"))
                     if isinstance(payload, Mapping)
-                    else "Too Many Requests"
+                    else t("telegram.rate_limit")
                 )
                 description = safe_error(str(raw_desc), self.token)
                 if raise_on_rate_limit or attempt >= attempts - 1:
@@ -216,15 +236,15 @@ class Telegram:
                 continue
 
             raw_desc = (
-                payload.get("description", "Telegram API failed")
+                payload.get("description", t("telegram.api_failure"))
                 if isinstance(payload, Mapping)
-                else "Telegram API failed"
+                else t("telegram.api_failure")
             )
             description = safe_error(str(raw_desc), self.token)
             self.last_success = False
             self.last_error_code = "TOKEN_ERROR" if response.status_code in {401, 404} else "API_ERROR"
             raise TelegramError(description)
-        raise TelegramError("Telegram retry limit exceeded")
+        raise TelegramError(t("telegram.retry_limit"))
 
     async def get_updates(self, offset: int) -> list[dict[str, Any]]:
         result = await self.call(
@@ -237,12 +257,21 @@ class Telegram:
         result = await self.call("getMe")
         return dict(result) if isinstance(result, Mapping) else {}
 
+    async def get_webhook_info(self) -> dict[str, Any]:
+        """Inspect the current webhook without changing it or dropping pending updates."""
+        result = await self.call("getWebhookInfo")
+        if not isinstance(result, Mapping) or not isinstance(result.get("url"), str):
+            raise TelegramError(t("telegram.invalid_webhook"))
+        return dict(result)
+
     async def delete_webhook(self) -> None:
         await self.call("deleteWebhook", {"drop_pending_updates": False})
 
     async def set_my_commands(
         self,
         commands: Sequence[tuple[str, str]] | Sequence[Mapping[str, str]],
+        *,
+        language_code: str = "",
     ) -> None:
         normalized: list[dict[str, str]] = []
         for entry in commands:
@@ -254,7 +283,12 @@ class Telegram:
                 desc = str(entry[1]).strip()
             if cmd and desc:
                 normalized.append({"command": cmd[:32], "description": desc[:256]})
-        await self.call("setMyCommands", {"commands": normalized})
+        payload: dict[str, Any] = {"commands": normalized}
+        if language_code:
+            if not re.fullmatch(r"[a-z]{2}", language_code):
+                raise ValueError("Expected an ISO 639-1 language code")
+            payload["language_code"] = language_code
+        await self.call("setMyCommands", payload)
 
     async def send(
         self,
@@ -288,15 +322,24 @@ class Telegram:
         message_thread_id: int | None = None,
         reply_to_message_id: int | None = None,
     ) -> int:
+        _validate_keyboard(keyboard)
+        parts = split_text(text)
+        for idx, part in enumerate(parts[:-1]):
+            await self.send(
+                chat_id,
+                part,
+                message_thread_id=message_thread_id,
+                reply_to_message_id=reply_to_message_id if idx == 0 else None,
+            )
         payload: dict[str, Any] = {
             "chat_id": chat_id,
-            "text": text[:3900],
+            "text": parts[-1],
             "disable_web_page_preview": True,
             "reply_markup": {"inline_keyboard": keyboard},
         }
         if message_thread_id is not None:
             payload["message_thread_id"] = int(message_thread_id)
-        if reply_to_message_id is not None:
+        if reply_to_message_id is not None and len(parts) == 1:
             payload["reply_to_message_id"] = int(reply_to_message_id)
         result = await self.call("sendMessage", payload)
         return int(result["message_id"])
@@ -310,13 +353,14 @@ class Telegram:
         *,
         raise_on_rate_limit: bool = False,
     ) -> None:
+        _validate_keyboard(keyboard)
         try:
             await self.call(
                 "editMessageText",
                 {
                     "chat_id": chat_id,
                     "message_id": message_id,
-                    "text": text[:3900],
+                    "text": _edit_text(text),
                     "disable_web_page_preview": True,
                     "reply_markup": {"inline_keyboard": keyboard},
                 },
@@ -355,7 +399,7 @@ class Telegram:
         try:
             await self.call(
                 "editMessageText",
-                {"chat_id": chat_id, "message_id": message_id, "text": text[:3900]},
+                {"chat_id": chat_id, "message_id": message_id, "text": _edit_text(text)},
                 raise_on_rate_limit=raise_on_rate_limit,
             )
         except TelegramRateLimitError:
@@ -396,7 +440,7 @@ class Telegram:
             or not isinstance(result.get("document"), dict)
             or not result["document"].get("file_id")
         ):
-            raise TelegramDeliveryUncertain("Telegram 返回未包含文件确认；请核对聊天后重发")
+            raise TelegramDeliveryUncertain(t("telegram.missing_receipt"))
         return result
 
     async def file_info(self, file_id: str) -> dict[str, Any]:
@@ -407,7 +451,7 @@ class Telegram:
         info = await self.file_info(file_id)
         size = int(info.get("file_size") or 0)
         if size and size > max_bytes:
-            raise TelegramError(f"文件超过限制（最大 {max_bytes // 1024 // 1024} MiB）")
+            raise TelegramError(t("telegram.oversize", limit=max_bytes // 1024 // 1024))
         target.parent.mkdir(parents=True, exist_ok=True)
         temp = target.with_suffix(target.suffix + ".part")
         downloaded = 0
@@ -418,7 +462,7 @@ class Telegram:
                     async for chunk in response.aiter_bytes():
                         downloaded += len(chunk)
                         if downloaded > max_bytes:
-                            raise TelegramError("文件下载过程中超过大小限制")
+                            raise TelegramError(t("telegram.download_limit"))
                         output.write(chunk)
             temp.replace(target)
             target.chmod(0o600)
@@ -430,7 +474,7 @@ class Telegram:
             self.last_error_code = self._network_failure(exc)
             raise TelegramError(
                 safe_error(
-                    f"Telegram file download failed ({self.last_error_code}): {exc}",
+                    t("telegram.download_failed", code=self.last_error_code, detail=exc),
                     self.token,
                 )
             ) from exc

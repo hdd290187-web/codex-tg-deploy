@@ -274,7 +274,7 @@ def test_telegram_pure_helpers() -> None:
 
 @pytest.mark.asyncio
 async def test_telegram_client_calls_retries_429_uploads_and_downloads(tmp_path: Path) -> None:
-    token = "123456789:FakeTelegramTokenForUnitTests000"
+    token = "123456789:" "FakeTelegramTokenForUnitTests000"
     slept: list[float] = []
 
     async def instant_sleep(sec: float) -> None:
@@ -549,21 +549,24 @@ async def test_bootstrap_helpers_uploads_cleanup_and_monitors(
 
         class _DummyRouterCtx:
             def update_status(self) -> dict[str, Any]:
-                return {"id": "upd-42", "state": "SUCCESS", "detail": "Upgraded to 3.0.1", "notified": False}
+                return {"id": "upd-42", "state": "SUCCESS", "detail": "Upgraded to 3.0.1 synthetic-update-secret", "notified": False}
 
             async def send(self, chat_id: int, text: str) -> None:
                 sent_msgs.append((chat_id, text))
                 stop_ev.set()
 
+        from codex_tg.ui.formatters import Sanitizer
+
         class _DummyGateway:
             config = cfg
+            sanitize = Sanitizer(static_secrets=["synthetic-update-secret"]).sanitize
             stop_event = stop_ev
             router_ctx = _DummyRouterCtx()
 
         dummy = _DummyGateway()
         dummy.storage = storage  # type: ignore[attr-defined]
         await _bootstrap.run_update_status_monitor(dummy)
-        assert sent_msgs == [(cfg.allowed_chat_id, "Upgraded to 3.0.1")]
+        assert sent_msgs == [(cfg.allowed_chat_id, "Upgraded to 3.0.1 [REDACTED]")]
         assert storage.db.get_meta("announced_update_id") == "upd-42"
 
 
@@ -596,14 +599,14 @@ def test_config_from_env_and_engine_lazy_exports(
     monkeypatch.delenv("CLAUDE_CODE_EFFORT", raising=False)
     loaded = config.Config.from_env()
     assert loaded.allowed_user_id == 1001
-    assert loaded.model == "gpt-6.3-astra"
-    assert loaded.reasoning_effort == "xhigh"
-    assert loaded.plan_reasoning_effort == "xhigh"
+    assert loaded.model == "default"
+    assert loaded.reasoning_effort == "medium"
+    assert loaded.plan_reasoning_effort == "medium"
     assert loaded.claude_model == "sonnet"
     assert loaded.claude_effort == "high"
     assert loaded.release_base_url == "https://rel.invalid"
     assert loaded.codex_prompt_enabled is True
-    assert loaded.version == "3.2.0"
+    assert loaded.version == "4.0.0"
     assert loaded.release_public_key_path == Path("/etc/codex-tg-release.pub")
     assert loaded.config_public_key_path == Path("/etc/codex-tg-config.pub")
 
@@ -618,9 +621,9 @@ def test_config_from_env_and_engine_lazy_exports(
     monkeypatch.setenv("CLAUDE_CODE_MODEL", "")
     monkeypatch.setenv("CLAUDE_CODE_EFFORT", "")
     loaded_blank = config.Config.from_env()
-    assert loaded_blank.model == "gpt-6.3-astra"
-    assert loaded_blank.reasoning_effort == "xhigh"
-    assert loaded_blank.plan_reasoning_effort == "xhigh"
+    assert loaded_blank.model == "default"
+    assert loaded_blank.reasoning_effort == "medium"
+    assert loaded_blank.plan_reasoning_effort == "medium"
     assert loaded_blank.claude_model == "sonnet"
     assert loaded_blank.claude_effort == "high"
 

@@ -14,7 +14,7 @@ from ..config_defaults import (
     CLAUDE_BASELINE_VERSION,
 )
 from ..config_files import atomic_write
-from ..credentials import validate_key, validate_url
+from ..credentials import clean_environment, normalized_endpoint
 from ..storage.sanitize import redact_secret_patterns
 from ._claude_command import (
     build_claude_command,
@@ -63,6 +63,7 @@ async def check_claude_health(state: ClaudeRuntimeState) -> EngineHealth:
         proc = await state.process_factory(
             command_bin,
             "--version",
+            env=clean_environment(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -133,8 +134,8 @@ def build_honest_compact_result(
 ) -> CompactResult:
     """Honest ``/compact`` report: never spawns a subprocess or fakes a prompt."""
     usage = state.session_usage.get(session_id)
-    cli_threshold, _ = normalize_auto_compact_threshold(state.config.auto_compact_threshold)
-    threshold_label = cli_threshold if cli_threshold is not None else "auto"
+    cli_threshold, percent = normalize_auto_compact_threshold(state.config.auto_compact_threshold)
+    threshold_label = f"{percent}%" if percent else cli_threshold or "auto"
 
     if usage is not None:
         effective = usage.effective_total_tokens
@@ -424,8 +425,8 @@ async def probe_claude_endpoint(
 ) -> tuple[bool, str, str]:
     """Probe a Claude endpoint, auto-detecting ``api_key`` vs ``bearer`` auth."""
     try:
-        validated_url = validate_url(base_url)
-        validated_key = validate_key(api_key)
+        endpoint = normalized_endpoint("claude", base_url, api_key)
+        validated_url, validated_key = endpoint["base_url"], endpoint["api_key"]
         resolved_model = validate_model(model if model is not None else state.config.default_model)
         resolved_effort = validate_effort(
             effort if effort is not None else state.config.default_effort

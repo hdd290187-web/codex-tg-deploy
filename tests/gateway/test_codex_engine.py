@@ -1,4 +1,4 @@
-"""Comprehensive tests for CodexEngine (0.174.0) and EngineRegistry."""
+"""Comprehensive tests for CodexEngine (0.173.0) and EngineRegistry."""
 from __future__ import annotations
 
 import ast
@@ -27,6 +27,7 @@ from openai_codex.generated import v2_all as v2
 from openai_codex.models import InitializeResponse, Notification, ServerInfo
 
 from codex_tg.config_defaults import CODEX_BASELINE_VERSION, CODEX_REASONING_EFFORTS
+from codex_tg.credentials import workspace_root
 from codex_tg.engine import _codex_inspect
 from codex_tg.engine import codex as codex_module
 from codex_tg.engine import codex_events as codex_events_module
@@ -566,6 +567,18 @@ class StubClaudeEngine:
         )
 
 
+@pytest.fixture(autouse=True)
+def isolate_workspaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CODEX_TG_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.delenv("CODEX_TG_EXECUTION_MODE", raising=False)
+
+
+def _workspace(relative: str) -> str:
+    path = workspace_root() / relative
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+
 def _make_engine(
     config: CodexEngineConfig | None = None,
     *,
@@ -578,8 +591,11 @@ def _make_engine(
         created.append(client)
         return client
 
+    config = config or CodexEngineConfig()
+    if not config.endpoint_api_key and config.codex_home is None:
+        config.endpoint_api_key = "synthetic-fake-client-key"
     engine = CodexEngine(
-        config or CodexEngineConfig(),
+        config,
         goal_store=goal_store,
         client_factory=factory,
     )
@@ -624,10 +640,11 @@ async def test_protocol_conformance_capabilities_and_health() -> None:
     assert ready.metadata["websockets_enabled"] is False
 
     # Metadata failure reports unhealthy safely
-    clients[0].metadata_error = RuntimeError("broken pipe")
+    clients[0].metadata_error = RuntimeError(f"broken pipe {engine.config.endpoint_api_key}")
     degraded = await engine.health_check()
     assert degraded.healthy is False
     assert "broken pipe" in degraded.detail
+    assert "synthetic-fake-client-key" not in degraded.detail and "[REDACTED]" in degraded.detail
 
     # After close: unhealthy again
     await engine.close()
@@ -832,12 +849,14 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
 
     # create_session injects composed developer_instructions and plan_mode_reasoning_effort
     session = await engine.create_session(
-        cwd="/workspace/alpha",
+        cwd=_workspace("workspace/alpha"),
         workspace_key="chat:1:topic:10",
         developer_instructions="Run pytest before replying.",
     )
     start_call = clients[0].thread_start_calls[0]
-    assert start_call["cwd"] == "/workspace/alpha"
+    assert start_call["cwd"] == _workspace("workspace/alpha")
+    assert start_call["sandbox"] == Sandbox.workspace_write
+    assert start_call["approval_mode"] == ApprovalMode.deny_all
     assert start_call["model"] == "gpt-6.2-sol"
     assert start_call["model_provider"] == "codex_tg"
     assert start_call["config"] == {"plan_mode_reasoning_effort": "max"}
@@ -848,7 +867,7 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     # resume_session passes official developer_instructions too
     resumed = await engine.resume_session(
         session.session_id,
-        cwd="/workspace/alpha",
+        cwd=_workspace("workspace/alpha"),
         workspace_key="chat:1:topic:10",
     )
     assert resumed.session_id == session.session_id
@@ -861,7 +880,7 @@ async def test_startup_config_websockets_mcp_agents_md_and_dev_instructions(
     )
     fallback = await engine.resume_session(
         "stale-thread",
-        cwd="/workspace/alpha",
+        cwd=_workspace("workspace/alpha"),
         workspace_key="chat:1:topic:10",
     )
     assert fallback.session_id != "stale-thread"
@@ -953,7 +972,7 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
     engine, clients = _make_engine()
     await engine.start()
     session = await engine.create_session(
-        cwd="/repo/main", workspace_key="chat:1:main"
+        cwd=_workspace("repo/main"), workspace_key="chat:1:main"
     )
 
     notifications = [
@@ -1014,7 +1033,7 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
                         id="cmd-1",
                         command="pytest -q",
                         command_actions=[],
-                        cwd=v2.LegacyAppPathString(root="/repo/main"),
+                        cwd=v2.LegacyAppPathString(root=_workspace("repo/main")),
                         status=v2.CommandExecutionStatus.in_progress,
                         type="commandExecution",
                     )
@@ -1032,7 +1051,7 @@ async def test_run_turn_full_v2_event_mapping_and_attachments() -> None:
                         id="cmd-1",
                         command="pytest -q",
                         command_actions=[],
-                        cwd=v2.LegacyAppPathString(root="/repo/main"),
+                        cwd=v2.LegacyAppPathString(root=_workspace("repo/main")),
                         exit_code=0,
                         aggregated_output="12 passed",
                         status=v2.CommandExecutionStatus.completed,
@@ -1470,10 +1489,10 @@ async def test_concurrent_topics_keep_isolated_cwd_and_handles() -> None:
     await engine.start()
 
     session_a = await engine.create_session(
-        cwd="/repos/topic-alpha", workspace_key="chat:1:topic:101"
+        cwd=_workspace("repos/topic-alpha"), workspace_key="chat:1:topic:101"
     )
     session_b = await engine.create_session(
-        cwd="/repos/topic-beta", workspace_key="chat:1:topic:202"
+        cwd=_workspace("repos/topic-beta"), workspace_key="chat:1:topic:202"
     )
 
     started_a = asyncio.Event()
@@ -1589,8 +1608,8 @@ async def test_concurrent_topics_keep_isolated_cwd_and_handles() -> None:
     assert res_b.status == TurnStatus.INTERRUPTED
     assert res_b.final_text == "Beta reply"
 
-    assert clients[0].threads[session_a.session_id].turn_calls[0]["cwd"] == "/repos/topic-alpha"
-    assert clients[0].threads[session_b.session_id].turn_calls[0]["cwd"] == "/repos/topic-beta"
+    assert clients[0].threads[session_a.session_id].turn_calls[0]["cwd"] == _workspace("repos/topic-alpha")
+    assert clients[0].threads[session_b.session_id].turn_calls[0]["cwd"] == _workspace("repos/topic-beta")
     assert all(e.session_id == session_a.session_id for e in events_a)
     assert all(e.session_id == session_b.session_id for e in events_b)
 
@@ -1604,7 +1623,7 @@ async def test_concurrent_topics_keep_isolated_cwd_and_handles() -> None:
 async def test_steer_no_active_turn_and_structured_error_fallbacks() -> None:
     engine, clients = _make_engine()
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:1")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:1")
 
     # Idle workspace -> NO_ACTIVE_TURN
     idle_res = await engine.steer(
@@ -1743,7 +1762,7 @@ async def test_native_goal_lifecycle_sqlite_persistence_and_recovery(
     engine, clients = _make_engine(goal_store=goal_store)
     await engine.start()
 
-    session = await engine.create_session(cwd="/repo", workspace_key="chat:7:topic:3")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="chat:7:topic:3")
     raw = clients[0]._client
 
     # Multi-turn goal script including a stale pre-start ThreadGoalClearedNotification
@@ -2034,7 +2053,7 @@ async def test_goal_mid_run_steer_interrupt_and_max_turns_guardrail(
         goal_store = GoalStore(db)
         engine, clients = _make_engine(goal_store=goal_store)
         await engine.start()
-        session = await engine.create_session(cwd="/repo", workspace_key="ws:goal")
+        session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:goal")
         raw = clients[0]._client
 
         raw.goal_started_gate = asyncio.Event()
@@ -2192,7 +2211,7 @@ async def test_event_driven_compact_success_failure_timeout_and_active_waiter() 
         CodexEngineConfig(compact_timeout_seconds=0.15)
     )
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:compact")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:compact")
     raw = clients[0]._client
     thread = clients[0].threads[session.session_id]
 
@@ -2347,7 +2366,7 @@ async def test_compact_during_active_goal_confirmed_and_unconfirmed_exit() -> No
     # Large timeout proves waiter wakes immediately on goal exit (never hangs 120s)
     engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=120.0))
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:goal-compact")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:goal-compact")
     raw = clients[0]._client
 
     # Scenario A: Active goal receives ContextCompactedNotification -> wakes compact() with COMPACTED
@@ -2496,7 +2515,7 @@ async def test_compact_during_active_goal_confirmed_and_unconfirmed_exit() -> No
 async def test_concurrent_idle_compact_coalescing_and_register_error_handling() -> None:
     engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=2.0))
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:idle-compact")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:idle-compact")
     raw = clients[0]._client
 
     # Two concurrent idle compact() calls coalesce onto one register_goal_operation + thread_compact
@@ -2545,7 +2564,7 @@ async def test_goal_token_budget_failure_cleans_up_router_for_recovery(
             goal_store=goal_store,
         )
         await engine.start()
-        session = await engine.create_session(cwd="/repo", workspace_key="ws:recover")
+        session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:recover")
         raw = clients[0]._client
 
         # Secondary thread/goal/set (with tokenBudget) fails AFTER start_goal_operation succeeded
@@ -2658,7 +2677,7 @@ async def test_run_goal_after_restart_resumes_uncached_session_first(
     restored_session = SessionHandle(
         engine_id="codex",
         session_id="thread-restored-42",
-        cwd="/repos/restored",
+        cwd=_workspace("repos/restored"),
         workspace_key="chat:9:topic:4",
         model="gpt-6.2-sol",
         effort="xhigh",
@@ -2718,9 +2737,9 @@ async def test_run_goal_after_restart_resumes_uncached_session_first(
     assert len(clients[0].thread_resume_calls) == 1
     resume_call = clients[0].thread_resume_calls[0]
     assert resume_call["thread_id"] == "thread-restored-42"
-    assert resume_call["cwd"] == "/repos/restored"
+    assert resume_call["cwd"] == _workspace("repos/restored")
     assert resume_call["approval_mode"] == ApprovalMode.deny_all
-    assert resume_call["sandbox"] == Sandbox.full_access
+    assert resume_call["sandbox"] == Sandbox.workspace_write
     assert resume_call["model"] == "gpt-6.2-sol"
     assert resume_call["config"] == {"plan_mode_reasoning_effort": "max"}
     assert resume_call["developer_instructions"] == (
@@ -2742,7 +2761,7 @@ async def test_turn_failure_transport_error_and_goal_start_failure(
         goal_store = GoalStore(db)
         engine, clients = _make_engine(goal_store=goal_store)
         await engine.start()
-        session = await engine.create_session(cwd="/repo", workspace_key="ws:err")
+        session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:err")
 
         # Turn completed with failed status
         clients[0].enqueue_handle(
@@ -2823,7 +2842,7 @@ async def test_apply_endpoint_defers_reload_while_turn_active_and_flushes_when_i
     )
     await engine.start()
     assert len(clients) == 1
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:live-reload")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:live-reload")
 
     after_first = asyncio.Event()
     gate = asyncio.Event()
@@ -2894,7 +2913,7 @@ async def test_compact_v0174_item_completed_and_turn_completed_without_legacy_no
     """Codex 0.174.0 emits ContextCompactionThreadItem + turn/completed (no legacy thread/compacted)."""
     engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=10.0))
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:compact-0174")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:compact-0174")
     raw = clients[0]._client
 
     raw.compact_scripts[session.session_id] = [
@@ -3002,7 +3021,7 @@ async def test_compact_v0174_item_completed_grace_period_without_turn_completed(
     monkeypatch.setattr(codex_ops_module, "_COMPACT_POST_ITEM_GRACE_SECONDS", 0.03)
     engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=10.0))
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:compact-grace")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:compact-grace")
     raw = clients[0]._client
 
     raw.compact_scripts[session.session_id] = [
@@ -3043,7 +3062,7 @@ async def test_compact_during_active_goal_wakes_on_context_compaction_thread_ite
     """Active Goal waiter wakes immediately on ItemCompletedNotification(ContextCompactionThreadItem)."""
     engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=120.0))
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:goal-compact-item")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:goal-compact-item")
     raw = clients[0]._client
 
     raw.goal_started_gate = asyncio.Event()
@@ -3144,7 +3163,7 @@ async def test_compact_during_active_goal_wakes_on_context_compaction_thread_ite
 async def test_repeated_compactions_preserve_only_fresh_main_thread_samples() -> None:
     engine, clients = _make_engine()
     await engine.start()
-    session = await engine.create_session(cwd="/repo", workspace_key="ws:compact-stream")
+    session = await engine.create_session(cwd=_workspace("repo"), workspace_key="ws:compact-stream")
     sid = session.session_id
     turn = "turn-compact"
     first = v2.ThreadItem(v2.ContextCompactionThreadItem(id="first", type="contextCompaction"))
@@ -3243,9 +3262,9 @@ async def test_compact_cold_session_resumes_first_and_coalesces_concurrent_calls
         ),
     ]
 
-    t1 = asyncio.create_task(engine.compact(cold_sid, cwd="/workspace/proj-a"))
+    t1 = asyncio.create_task(engine.compact(cold_sid, cwd=_workspace("workspace/proj-a")))
     await asyncio.wait_for(client.resume_started_gate.wait(), timeout=2.0)
-    t2 = asyncio.create_task(engine.compact(cold_sid, cwd="/workspace/proj-a"))
+    t2 = asyncio.create_task(engine.compact(cold_sid, cwd=_workspace("workspace/proj-a")))
     await asyncio.sleep(0.02)
     client.resume_release_gate.set()
 
@@ -3256,9 +3275,9 @@ async def test_compact_cold_session_resumes_first_and_coalesces_concurrent_calls
     assert len(client.thread_start_calls) == 0
     resume_call = client.thread_resume_calls[0]
     assert resume_call["thread_id"] == cold_sid
-    assert resume_call["cwd"] == "/workspace/proj-a"
+    assert resume_call["cwd"] == _workspace("workspace/proj-a")
     assert resume_call["approval_mode"] == ApprovalMode.deny_all
-    assert resume_call["sandbox"] == Sandbox.full_access
+    assert resume_call["sandbox"] == Sandbox.workspace_write
     assert resume_call["model"] == "gpt-6.2-sol"
     assert resume_call["model_provider"] == "codex_tg"
     assert resume_call["developer_instructions"] == "Keep answers concise."
@@ -3285,7 +3304,7 @@ async def test_compact_cold_session_missing_rollout_fails_without_creating_orpha
         -32600, f"no rollout found for thread id {missing_sid}"
     )
 
-    res = await engine.compact(missing_sid, cwd="/workspace/proj-missing")
+    res = await engine.compact(missing_sid, cwd=_workspace("workspace/proj-missing"))
     assert res.outcome == CompactOutcome.FAILED
     assert "no rollout found" in res.detail.lower()
     assert len(client.thread_resume_calls) == 1
@@ -3300,7 +3319,7 @@ async def test_compact_cached_session_retries_once_with_force_resume_on_thread_n
     """Cached session evicted by app-server retries once with force_resume on 'thread not found'."""
     engine, clients = _make_engine(CodexEngineConfig(compact_timeout_seconds=5.0))
     await engine.start()
-    session = await engine.create_session(cwd="/workspace/proj-evicted", workspace_key="ws:evicted")
+    session = await engine.create_session(cwd=_workspace("workspace/proj-evicted"), workspace_key="ws:evicted")
     client = clients[0]
     raw = client._client
 
@@ -3337,7 +3356,7 @@ async def test_compact_cached_session_retries_once_with_force_resume_on_thread_n
     assert res.outcome == CompactOutcome.COMPACTED
     assert len(client.thread_resume_calls) == 1
     assert client.thread_resume_calls[0]["thread_id"] == session.session_id
-    assert client.thread_resume_calls[0]["cwd"] == "/workspace/proj-evicted"
+    assert client.thread_resume_calls[0]["cwd"] == _workspace("workspace/proj-evicted")
     assert raw.compact_calls == [session.session_id, session.session_id]
     assert [name for name, _ in raw.events_log] == [
         "register_goal_operation",
@@ -3368,12 +3387,12 @@ async def test_run_goal_strips_endpoint_and_secrets_before_persisting_to_sqlite(
     db = StorageDB(db_path)
     goal_store = GoalStore(db)
     engine, clients = _make_engine(
-        CodexEngineConfig(endpoint_api_key=sentinel_key),
+        CodexEngineConfig(endpoint_api_key=sentinel_key, endpoint_base_url="https://relay.example.invalid/v1"),
         goal_store=goal_store,
     )
     try:
         await engine.start()
-        session = await engine.create_session(cwd="/repo/app", workspace_key="topic:-1009:7")
+        session = await engine.create_session(cwd=_workspace("repo/app"), workspace_key="topic:-1009:7")
         raw = clients[0]._client
 
         raw.goal_scripts[session.session_id] = [
@@ -3414,7 +3433,7 @@ async def test_run_goal_strips_endpoint_and_secrets_before_persisting_to_sqlite(
             "chat_id": -1009,
             "topic_id": 7,
             "task_id": 501,
-            "cwd": "/repo/app",
+            "cwd": _workspace("repo/app"),
             "model": "gpt-5.4",
             "effort": "high",
             "thread_id": "thr-sec-1",
@@ -3483,7 +3502,7 @@ async def test_run_goal_strips_endpoint_and_secrets_before_persisting_to_sqlite(
             "chat_id": -1009,
             "topic_id": 7,
             "task_id": 501,
-            "cwd": "/repo/app",
+            "cwd": _workspace("repo/app"),
             "model": "gpt-5.4",
             "effort": "high",
             "thread_id": "thr-sec-1",
@@ -3503,7 +3522,7 @@ async def test_run_goal_strips_endpoint_and_secrets_before_persisting_to_sqlite(
                     objective="Trigger error scrub",
                     goal_id="goal-codex-sec-err",
                 ),
-                metadata={"chat_id": -1009, "endpoint": {"api_key": sentinel_key}},
+                metadata={"chat_id": -1009, "endpoint": request_metadata["endpoint"]},
             )
         )
         assert failed.status == TurnStatus.FAILED

@@ -16,38 +16,59 @@ from typing import Any
 from ..backups import Backups
 from ..config import Config
 from ..config_sync import ConfigSync
-from ..credentials import Credentials, validate_key, validate_url
+from ..credentials import Credentials, endpoint_ready, official_base_url, validate_key, validate_url
 from ..engine.protocol import TokenUsage
 from ..engine.registry import EngineRegistry
+from ..i18n import locale_scope, t
 from ..models import ModelCatalog
 from ..operations import DeliveryService
 from ..pre_instructions import PromptState, PromptStore, PromptValidationError, validate_prompt
 from ..scheduler.task_scheduler import TaskScheduler
 from ..storage import UnifiedStorage, WorkspaceRecord
-from ..ui.formatters import Sanitizer
+from ..ui.formatters import Sanitizer, humanize_error
 from ..workspace.manager import WorkspaceManager
 
 LOG = logging.getLogger("codex_tg.router")
 
-TELEGRAM_MENU_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("help", "全部命令与常用操作"),
-    ("status", "工作区、当前任务与用量"),
-    ("new", "在当前目录新建会话"),
-    ("sessions", "切换历史会话"),
-    ("cd", "查看或切换工作目录"),
-    ("models", "切换模型与查看能力"),
-    ("context", "上下文占用与压缩记录"),
-    ("goal", "启动或查看长任务"),
-    ("stop", "停止本工作区的当前任务"),
-    ("queue", "查看或清空等待队列"),
-    ("tasks", "任务详情与重试"),
-    ("files", "查看与重发成品"),
-    ("settings", "引擎、凭据和群组设置"),
-    ("diagnose", "检查主机、数据库与服务"),
-    ("update", "检查版本与升级组件"),
+_MENU_NAMES = (
+    "help",
+    "status",
+    "new",
+    "sessions",
+    "cd",
+    "models",
+    "context",
+    "goal",
+    "stop",
+    "queue",
+    "tasks",
+    "files",
+    "settings",
+    "diagnose",
+    "update",
 )
 
+
+def telegram_menu_commands(locale: str) -> tuple[tuple[str, str], ...]:
+    with locale_scope(locale):
+        return tuple((name, t(f"menu.{name}")) for name in _MENU_NAMES)
+
+
+TELEGRAM_MENU_COMMANDS = telegram_menu_commands("en")
+
+
+async def register_bot_commands(telegram: Any) -> None:
+    """Default to English and register Chinese for Telegram's two-letter language scope."""
+    await telegram.set_my_commands(TELEGRAM_MENU_COMMANDS)
+    # Older Telegram adapters only accepted the positional default menu.
+    params = inspect.signature(telegram.set_my_commands).parameters.values()
+    if any(p.name == "language_code" or p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        await telegram.set_my_commands(telegram_menu_commands("zh-CN"), language_code="zh")
+
+
 AUXILIARY_COMMANDS: tuple[str, ...] = (
+    "language",
+    "timezone",
     "retry",
     "steer",
     "compact",
@@ -131,6 +152,7 @@ class ConfirmEntry:
 
     token: str
     kind: str
+    owner_id: int
     chat_id: int
     workspace_key: str
     topic_id: int | None
@@ -274,6 +296,10 @@ class RouterContext:
             return [result]
         return []
 
+    def _safe_keyboard(self, keyboard: list[list[dict[str, str]]]) -> list[list[dict[str, str]]]:
+        # Sanitize captions before delivery. callback_data is an opaque protocol field.
+        return [[{**button, "text": self.sanitizer.sanitize(button["text"])} for button in row] for row in keyboard]
+
     async def send_keyboard(
         self,
         chat_id: int,
@@ -284,7 +310,7 @@ class RouterContext:
     ) -> int:
         safe_text = self.sanitizer.sanitize(text)
         kwargs = thread_kwargs(self.telegram.send_keyboard, topic_id)
-        return int(await self.telegram.send_keyboard(chat_id, safe_text, keyboard, **kwargs))
+        return int(await self.telegram.send_keyboard(chat_id, safe_text, self._safe_keyboard(keyboard), **kwargs))
 
     async def edit_keyboard(
         self,
@@ -294,7 +320,7 @@ class RouterContext:
         keyboard: list[list[dict[str, str]]],
     ) -> None:
         safe_text = self.sanitizer.sanitize(text)
-        await self.telegram.edit_keyboard(chat_id, message_id, safe_text, keyboard)
+        await self.telegram.edit_keyboard(chat_id, message_id, safe_text, self._safe_keyboard(keyboard))
 
     async def send_or_edit_keyboard(
         self,
@@ -360,13 +386,84 @@ class RouterContext:
         endpoint = self.credentials.get(engine_id)
         base_url = str(endpoint["base_url"]) if endpoint.get("base_url") else None
         api_key = str(endpoint["api_key"]) if endpoint.get("api_key") else None
-        configured = bool(base_url and api_key)
+        if endpoint.get("auth") == "login" and endpoint_ready(endpoint):
+            return "LOGIN", t("endpoint.login"), None
+        configured = endpoint_ready(endpoint)
         state = (
-            self.storage.db.get_meta(f"endpoint_state:{engine_id}", "READY")
+            self.storage.db.get_meta(f"endpoint_state:{engine_id}", "UNTESTED")
             if configured
             else "UNCONFIGURED"
         )
         return state, base_url, api_key
+
+    def endpoint_label(self, engine_id: str) -> str:
+        ep = self.endpoint_for(engine_id)
+        if not endpoint_ready(ep):
+            return t("common.unconfigured")
+        if ep.get("auth") == "login":
+            return t("endpoint.login")
+        url = str(ep["base_url"])
+        kind = "endpoint.official" if url == official_base_url(engine_id) else "endpoint.custom"
+        return t(kind, url=url)
+
+    async def visible_session_ids(self, workspace: WorkspaceRecord, candidates: set[str]) -> set[str]:
+        """Check page IDs and old selection buttons against the same engine and cwd bindings."""
+        if not candidates:
+            return set()
+
+        def visible() -> set[str]:
+            # The engine catalog is global. Limit the query to this page, including old
+            # cwd bindings that may no longer be the workspace's active session.
+            slots = ",".join("?" for _ in candidates)
+            params = (workspace.engine, *candidates)
+            owned: set[str] = set()
+            foreign: set[str] = set()
+            with self.storage.db.connect() as conn:
+                rows = conn.execute(
+                    f"""SELECT workspace_key, cwd, session_id, chat_id, topic_id, user_id FROM tasks
+                        WHERE engine=? AND session_id IN ({slots})
+                        UNION SELECT 'dm:' || chat_id, cwd, session_id, chat_id, NULL, ? FROM dm_cwd_sessions
+                        WHERE engine=? AND session_id IN ({slots})""",
+                    (*params, self.config.allowed_user_id, *params),
+                )
+                for key, cwd, sid, chat, topic, owner in rows:
+                    if (key, cwd, chat, topic, owner) == (
+                        workspace.workspace_key,
+                        workspace.cwd,
+                        workspace.chat_id,
+                        workspace.topic_id,
+                        self.config.allowed_user_id,
+                    ):
+                        owned.add(sid)
+                    else:
+                        foreign.add(sid)
+
+            # A freshly created session need not have a task yet. Topics also keep
+            # previous directory bindings in workspace metadata when /cd is used.
+            for record in self.storage.sessions.list_workspaces():
+                if record.engine == workspace.engine and record.session_id and record.session_id in candidates:
+                    if record.workspace_key == workspace.workspace_key and record.cwd == workspace.cwd:
+                        owned.add(record.session_id)
+                    else:
+                        foreign.add(record.session_id)
+                if record.mode == "topic":
+                    by_engine = record.metadata.get("cwd_sessions") or {}
+                    by_cwd = by_engine.get(workspace.engine, {}) if isinstance(by_engine, Mapping) else {}
+                    if isinstance(by_cwd, Mapping):
+                        for cwd, sid in by_cwd.items():
+                            if (
+                                isinstance(sid, str)
+                                and sid in candidates
+                                and (record.workspace_key, cwd) != (workspace.workspace_key, workspace.cwd)
+                            ):
+                                foreign.add(sid)
+            # Legacy single-owner installations also expose CLI history not yet bound
+            # to a Gateway task. Never expose these unknown IDs in a Topic.
+            if workspace.mode == "dm" and self.config.workspace_root is None:
+                owned.update(candidates)
+            return owned - foreign
+
+        return await self.storage.db.run(visible)
 
     def is_workspace_busy(self, workspace_key: str) -> bool:
         return (
@@ -461,7 +558,11 @@ class RouterContext:
                 try:
                     sync_fn(enabled=enabled, instructions=instructions)
                 except PromptValidationError as exc:
-                    msg = f"{engine.capabilities.display_name} AGENTS.md 同步失败：{exc}"
+                    msg = t(
+                        "instructions.sync_failed",
+                        engine=engine.capabilities.display_name,
+                        error=humanize_error(exc, self.sanitizer),
+                    )
                     LOG.warning("Pre-instructions sync validation error for %s: %s", engine.engine_id, exc)
                     with contextlib.suppress(Exception):
                         self.storage.tasks.add_event("PROMPT_SYNC_ERROR", self.sanitizer.sanitize(msg)[:300])
@@ -536,85 +637,81 @@ class RouterContext:
         has_active_fn = getattr(engine, "has_active_runs", None) if engine is not None else None
         return bool(callable(has_active_fn) and has_active_fn())
 
-    async def save_and_probe_endpoint(
-        self,
-        engine_id: str,
-        base_url: str,
-        api_key: str,
-        *,
-        model: str | None = None,
-        effort: str | None = None,
-    ) -> tuple[bool, str]:
+    async def save_endpoint(self, engine_id: str, base_url: str, api_key: str) -> str:
+        """Store a fresh credential revision without sending an inference request."""
         validated_url = validate_url(base_url)
         validated_key = validate_key(api_key)
         engine = self.registry.require(engine_id)
-        auth = "api_key"
-        ok = True
-        detail = "Endpoint / Key 已保存"
-
-        probe_fn = getattr(engine, "probe_endpoint", None)
-        if callable(probe_fn):
-            probe_ok, probe_detail, detected_auth = await probe_fn(
-                validated_url,
-                validated_key,
-                model=model,
-                effort=effort,
-            )
-            ok = bool(probe_ok)
-            auth = str(detected_auth or "api_key")
-            detail = self.sanitizer.sanitize(str(probe_detail))
-
-        self.credentials.save(engine_id, validated_url, validated_key, auth)
+        current = self.credentials.get(engine_id)
+        same_url = current.get("base_url") == validated_url
+        if not same_url and validated_key in self.credentials.secrets():
+            return t("endpoint.reuse")
+        auth = str(current.get("auth") or "api_key") if same_url else "api_key"
+        revision = self.credentials.save(engine_id, validated_url, validated_key, auth)
         self.sanitizer.add_secret(validated_key)
         self.model_catalog.invalidate()
-        self.storage.db.set_meta(f"endpoint_state:{engine_id}", "READY" if ok else "ERROR")
+        self.storage.db.set_meta(f"endpoint_state:{engine_id}", "UNTESTED")
+        try:
+            deferred = await self._apply_endpoint(engine_id, validated_url, validated_key, auth)
+        except Exception:
+            if self.credentials.current_ref(engine_id) != revision:
+                return t("endpoint.changed")
+            self.storage.db.set_meta(f"endpoint_state:{engine_id}", "ERROR")
+            return t("endpoint.reload_failed", name=engine.capabilities.display_name)
+        if self.credentials.current_ref(engine_id) != revision:
+            return t("endpoint.changed")
+        return t("endpoint.deferred" if deferred else "endpoint.saved", name=engine.capabilities.display_name)
 
-        deferred_note = ""
-        if self.engine_has_active_runs(engine_id):
-            cfg_fn = getattr(engine, "configure_endpoint", None)
-            if callable(cfg_fn):
-                cfg_fn(validated_url, validated_key, auth)
-            deferred_note = "（已保存，将在当前运行任务结束后生效）"
-        else:
-            apply_fn = getattr(engine, "apply_endpoint", None)
-            if callable(apply_fn):
-                await apply_fn(validated_url, validated_key, auth)
+    async def _apply_endpoint(self, engine_id: str, url: str, key: str, auth: str) -> bool:
+        async with self.scheduler.endpoint_lock(engine_id):
+            current = self.credentials.get(engine_id)
+            if (current.get("base_url"), current.get("api_key"), current.get("auth")) != (url, key, auth):
+                return True
+            engine = self.registry.require(engine_id)
+            if self.engine_has_active_runs(engine_id):
+                configure = getattr(engine, "configure_endpoint", None)
+                if callable(configure):
+                    configure(url, key, auth)
+                return True
+            apply = getattr(engine, "apply_endpoint", None)
+            if callable(apply):
+                await apply(url, key, auth)
+            return False
 
-        if ok:
-            return True, f"{engine.capabilities.display_name} 凭据已保存并测试通过：{detail}{deferred_note}"
-        return (
-            False,
-            f"{engine.capabilities.display_name} 凭据已保存，但连通测试失败：{detail}{deferred_note}\n"
-            "新配置已保存，可在 /settings 中调整模型后重试测试。",
-        )
-
-    async def probe_current_endpoint(
-        self, engine_id: str, workspace: WorkspaceRecord
-    ) -> tuple[bool, str]:
+    async def probe_current_endpoint(self, engine_id: str, workspace: WorkspaceRecord) -> tuple[bool, str]:
         engine = self.registry.require(engine_id)
+        revision = self.credentials.current_ref(engine_id)
         endpoint = self.credentials.get(engine_id)
         base_url = str(endpoint.get("base_url") or "")
         api_key = str(endpoint.get("api_key") or "")
-        if not base_url or not api_key:
-            return False, f"{engine.capabilities.display_name} 尚未配置中转站凭据。"
+        if not endpoint_ready(endpoint) or endpoint.get("auth") == "login":
+            return False, t("endpoint.missing", name=engine.capabilities.display_name)
         probe_fn = getattr(engine, "probe_endpoint", None)
         if not callable(probe_fn):
-            return True, f"{engine.capabilities.display_name} 凭据已配置。"
+            return False, t("endpoint.unsupported", name=engine.capabilities.display_name)
         model = workspace.model if workspace.engine == engine_id else None
         effort = workspace.effort if workspace.engine == engine_id else None
-        ok, raw_detail, auth = await probe_fn(base_url, api_key, model=model, effort=effort)
+        try:
+            ok, raw_detail, auth = await probe_fn(base_url, api_key, model=model, effort=effort)
+        except Exception as exc:
+            # A provider exception can contain the original request, including credentials.
+            ok, raw_detail, auth = False, t("endpoint.probe_failed", error=type(exc).__name__), None
+        if self.credentials.current_ref(engine_id) != revision:
+            return False, t("endpoint.changed")
         if ok and auth and auth != endpoint.get("auth"):
-            self.credentials.save(engine_id, base_url, api_key, str(auth))
-            if self.engine_has_active_runs(engine_id):
-                cfg_fn = getattr(engine, "configure_endpoint", None)
-                if callable(cfg_fn):
-                    cfg_fn(base_url, api_key, str(auth))
-            else:
-                apply_fn = getattr(engine, "apply_endpoint", None)
-                if callable(apply_fn):
-                    await apply_fn(base_url, api_key, str(auth))
+            try:
+                revision = self.credentials.save(engine_id, base_url, api_key, str(auth))
+                await self._apply_endpoint(engine_id, base_url, api_key, str(auth))
+            except Exception:
+                if self.credentials.current_ref(engine_id) == revision:
+                    self.storage.db.set_meta(f"endpoint_state:{engine_id}", "ERROR")
+                return False, t("endpoint.auth_failed")
+            if self.credentials.current_ref(engine_id) != revision:
+                return False, t("endpoint.changed")
         self.storage.db.set_meta(f"endpoint_state:{engine_id}", "READY" if ok else "ERROR")
-        return bool(ok), self.sanitizer.sanitize(str(raw_detail))
+        if ok:
+            return True, t("endpoint.success")
+        return False, humanize_error(str(raw_detail).replace(api_key, "[REDACTED]"), self.sanitizer)
 
     def update_status(self) -> dict[str, Any] | None:
         path = self.config.database_path.parent / "update-status.json"
@@ -635,10 +732,13 @@ class RouterContext:
         ttl_seconds: float = 300.0,
     ) -> str:
         self._prune_confirms()
-        token = uuid.uuid4().hex[:12]
+        while len(self._confirm_tokens) >= 256:
+            self._confirm_tokens.pop(next(iter(self._confirm_tokens)))
+        token = uuid.uuid4().hex[:24]
         self._confirm_tokens[token] = ConfirmEntry(
             token=token,
             kind=kind,
+            owner_id=self.config.allowed_user_id,
             chat_id=int(chat_id),
             workspace_key=workspace_key,
             topic_id=topic_id,
@@ -647,9 +747,65 @@ class RouterContext:
         )
         return token
 
-    def pop_confirm(self, token: str) -> ConfirmEntry | None:
+    def pop_confirm(
+        self,
+        token: str,
+        *,
+        workspace_key: str,
+        chat_id: int,
+        topic_id: int | None,
+        kinds: tuple[str, ...] = (),
+    ) -> ConfirmEntry | None:
+        """A foreign callback must neither execute nor invalidate the original button."""
         self._prune_confirms()
-        return self._confirm_tokens.pop(token, None)
+        entry = self._confirm_tokens.get(token)
+        if (
+            entry is None
+            or entry.owner_id != self.config.allowed_user_id
+            or (kinds and entry.kind not in kinds)
+            or (entry.workspace_key, entry.chat_id, entry.topic_id) != (workspace_key, chat_id, topic_id)
+        ):
+            return None
+        return self._confirm_tokens.pop(token)
+
+    def pop_message_confirm(
+        self,
+        kind: str,
+        message_id: int,
+        *,
+        workspace_key: str,
+        chat_id: int,
+        topic_id: int | None,
+    ) -> ConfirmEntry | None:
+        """Bind legacy callback data without a token to the exact issued Telegram message."""
+        token = next(
+            (
+                tok
+                for tok, item in self._confirm_tokens.items()
+                if item.kind == kind and item.chat_id == chat_id and item.payload.get("message_id") == message_id
+            ),
+            "",
+        )
+        return self.pop_confirm(token, workspace_key=workspace_key, chat_id=chat_id, topic_id=topic_id, kinds=(kind,))
+
+    def confirmation_is_current(self, entry: ConfirmEntry) -> bool:
+        """Recheck authorization after callback acknowledgement or another await."""
+        if entry.owner_id != self.config.allowed_user_id or entry.expires_at <= time.monotonic():
+            return False
+        if entry.chat_id == self.config.allowed_chat_id:
+            return entry.topic_id is None
+        return self.workspace_manager.is_group_authorized(entry.chat_id)
+
+    def cancel_confirmations(self, kind: str, workspace_key: str) -> None:
+        for token, entry in list(self._confirm_tokens.items()):
+            if entry.kind == kind and entry.workspace_key == workspace_key:
+                del self._confirm_tokens[token]
+
+    def invalidate_interactions(self) -> None:
+        """A restored configuration invalidates prompts and approvals from the previous one."""
+        self._confirm_tokens.clear()
+        for key in self.pending_inputs.any_pending() or {}:
+            self.pending_inputs.clear(key)
 
     def _prune_confirms(self) -> None:
         now = time.monotonic()

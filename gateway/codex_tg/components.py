@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -15,27 +16,28 @@ def codex_components() -> dict[str, Any]:
     runtime = Path(bundled_codex_path()).resolve()
     global_cli = shutil.which('codex')
 
-    def version(path: Path | str) -> str:
+    # Never execute a second, unrelated command discovered via PATH. The SDK
+    # actually uses the pinned executable. Probe only that executable in a new
+    # profile with no Telegram, provider, proxy or user configuration variables.
+    with tempfile.TemporaryDirectory(prefix="codex-tg-runtime-") as private_home:
+        env = {name: os.environ[name] for name in ("SYSTEMROOT", "WINDIR") if name in os.environ}
+        env.update(HOME=private_home, USERPROFILE=private_home, CODEX_HOME=private_home, PATH="", LANG="C.UTF-8")
         try:
-            result = subprocess.run([str(path), '--version'], capture_output=True, text=True, timeout=10)
-            return result.stdout.strip() if result.returncode == 0 else '不可执行'
-        except (OSError, subprocess.TimeoutExpired):
-            return '不可执行'
-
-    result: dict[str, Any] = {'python': sys.executable, 'sdk': metadata.version('openai-codex'),
-              'runtime_package': metadata.version('openai-codex-cli-bin'), 'runtime_path': str(runtime),
-              'runtime_version': version(runtime), 'cli_path': global_cli or '未安装',
-              'cli_version': version(global_cli) if global_cli else '未安装'}
-    resolved = str(Path(global_cli).resolve()) if global_cli else ''
-    managed = False
-    if global_cli:
-        with Path(global_cli).open('rb') as source:
-            managed = b'Codex TG managed' in source.read(512)
-    result['cli_installation'] = ('Gateway 管理' if '/opt/codex-tg/' in resolved or managed else
-                                  'npm' if 'node_modules' in resolved or '/.nvm/' in resolved else
-                                  'native/手动' if global_cli else '未安装')
-    result['paired'] = result['sdk'] == result['runtime_package'] and result['runtime_package'] in result['runtime_version']
-    return result
+            result = subprocess.run([str(runtime), "--version"], capture_output=True, text=True, timeout=10,
+                                    cwd=private_home, env=env)
+            version = result.stdout.strip() if result.returncode == 0 else ""
+        except (OSError, subprocess.TimeoutExpired, UnicodeError):
+            version = ""
+    sdk = metadata.version("openai-codex")
+    package = metadata.version("openai-codex-cli-bin")
+    same_binary = bool(global_cli and Path(global_cli).resolve() == runtime)
+    return {
+        "python": sys.executable, "sdk": sdk, "runtime_package": package,
+        "runtime_path": str(runtime), "runtime_version": version,
+        "cli_path": global_cli or "", "cli_version": version if same_binary else "",
+        "cli_installation": "bundled" if same_binary else "external" if global_cli else "absent",
+        "paired": sdk == package and version in {package, f"codex-cli {package}"},
+    }
 
 
 if __name__ == '__main__':

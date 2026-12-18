@@ -5,6 +5,7 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
+from ..i18n import t
 from .db import StorageDB
 
 
@@ -194,9 +195,9 @@ class ArtifactStore:
             cursor = conn.execute(
                 """
                 UPDATE artifacts
-                SET status='UNKNOWN', error='发送期间重启；请核对 Telegram 后手动重发'
+                SET status='UNKNOWN', error=?
                 WHERE status='SENDING'
-                """
+                """, (t("runtime.file_restart"),)
             )
             return max(0, cursor.rowcount)
 

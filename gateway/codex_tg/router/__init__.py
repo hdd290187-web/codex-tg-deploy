@@ -15,6 +15,8 @@ from .context import (
     RouterContext,
     extract_command,
     extract_topic_id,
+    register_bot_commands,
+    telegram_menu_commands,
 )
 from .menus import OpsMenuService, SettingsMenuService, dispatch_pending_input
 from .ops_menu import UpdateLauncher
@@ -34,5 +36,7 @@ __all__ = [
     "dispatch_pending_input",
     "extract_command",
     "extract_topic_id",
+    "register_bot_commands",
+    "telegram_menu_commands",
     "parse_goal_arguments",
 ]

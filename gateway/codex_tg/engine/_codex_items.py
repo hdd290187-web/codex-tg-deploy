@@ -1,4 +1,4 @@
-"""Codex 0.174.0 thread item & status mapping helpers composed by :mod:`codex_events`."""
+"""Codex 0.173.0 thread item & status mapping helpers composed by :mod:`codex_events`."""
 from __future__ import annotations
 
 import json

@@ -25,6 +25,7 @@ from ..engine.protocol import (
     TurnStatus,
     UsageEvent,
 )
+from ..i18n import current_locale, current_timezone, locale_scope, localize_internal, t
 from ..telegram import TelegramError, TelegramRateLimitError
 from ._progress_render import (
     ACTIVE_TOOL_STATUSES,
@@ -70,6 +71,7 @@ class ProgressBoard:
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], Awaitable[None]] | None = None,
         alert_callback: Callable[[str], Awaitable[None]] | None = None,
+        can_deliver: Callable[[], bool] | None = None,
         on_event_logged: Callable[[str, str], None] | None = None,
         edit_gate: ChatEditGate | None = None,
         heartbeat_interval: float = 5.0,
@@ -77,6 +79,8 @@ class ProgressBoard:
         jitter_fn: Callable[[], float] | None = None,
     ) -> None:
         self._telegram = telegram
+        self._locale = current_locale()
+        self._zone = current_timezone()
         self.chat_id = int(chat_id)
         self.task_id = int(task_id)
         self.engine_name = engine_name
@@ -95,6 +99,7 @@ class ProgressBoard:
             heartbeat_sleeper or asyncio.sleep
         )
         self._alert_callback = alert_callback
+        self._can_deliver = can_deliver or (lambda: True)
         self._on_event_logged = on_event_logged
         self._edit_gate: ChatEditGate = (
             edit_gate
@@ -117,7 +122,7 @@ class ProgressBoard:
         self._finished: bool = False
         self._final_status: str = TurnStatus.IN_PROGRESS.value
         self._phase: BoardPhase = "status"
-        self._status_line: str = "正在准备运行环境…"
+        self._status_line: str = t("progress.preparing")
         self._plan_explanation: str | None = None
         self._steps: list[PlanStep] = []
         self._subagents: dict[str, SubAgentTrack] = {}
@@ -162,16 +167,20 @@ class ProgressBoard:
         )
 
     def _keyboard(self) -> list[list[dict[str, str]]]:
-        detail_btn = {"text": "查看详情", "callback_data": f"task:detail:{self.task_id}"}
+        detail_btn = {"text": t("button.details"), "callback_data": f"task:detail:{self.task_id}"}
         if self._finished:
             return [[detail_btn]]
-        return [[detail_btn, {"text": "停止", "callback_data": f"task:stop:{self.task_id}"}]]
+        return [[detail_btn, {"text": t("button.stop"), "callback_data": f"task:stop:{self.task_id}"}]]
 
-    async def start(self, initial_status: str = "正在准备运行环境…") -> int:
+    async def start(self, initial_status: str | None = None) -> int:
         """Send the initial commander progress card, register gate, and start heartbeat."""
+        if not self._can_deliver():
+            with locale_scope(self._locale, self._zone):
+                raise TelegramError(t("runtime.revoked"))
         self._started_at = self._clock()
         self._phase = "status"
-        self._status_line = initial_status
+        if initial_status is not None:
+            self._status_line = initial_status
         text, keyboard = self.render_card()
         kwargs: dict[str, Any] = {}
         thread_id = self._effective_thread_id()
@@ -202,7 +211,7 @@ class ProgressBoard:
             await self.request_render()
 
     async def _emit_critical_alert(self, alert_key: str, text: str) -> None:
-        if self._alert_callback is None or alert_key in self._sent_alerts:
+        if self._alert_callback is None or alert_key in self._sent_alerts or not self._can_deliver():
             return
         self._sent_alerts.add(alert_key)
         try:
@@ -237,7 +246,11 @@ class ProgressBoard:
                 self._text_buf.append(event.delta, self._sanitizer)
 
     async def handle_event(self, event: AgentEvent) -> None:
-        """Ingest any unified AgentEvent and schedule a throttled in-place card update."""
+        """Events may arrive on a different task from the one that created the board."""
+        with locale_scope(self._locale, self._zone):
+            await self._handle_event(event)
+
+    async def _handle_event(self, event: AgentEvent) -> None:
         if self._finished:
             return
         if isinstance(event, PlanStepEvent):
@@ -292,10 +305,12 @@ class ProgressBoard:
                 alert_key = f"goal:{event.goal_id or event.session_id}:{event.status.value}"
                 summary = format_goal_summary(event, sanitizer=self._sanitizer)
                 await self._emit_critical_alert(
-                    alert_key, f"⚠️ 任务 #{self.display_number} 目标需要关注\n{summary}"
+                    alert_key, t("progress.goal_alert", number=self.display_number, summary=summary)
                 )
         elif isinstance(event, CompactEvent):
-            self._compact_note = event.detail or f"上下文压缩：{event.outcome.value}"
+            self._compact_note = localize_internal(event.detail or "") or t(
+                "progress.compaction", outcome=event.outcome.value
+            )
             if event.usage is not None or event.outcome == CompactOutcome.COMPACTED:
                 self._usage = event.usage
         elif isinstance(event, ErrorEvent):
@@ -304,7 +319,7 @@ class ProgressBoard:
             if event.severity in {ErrorSeverity.ERROR, ErrorSeverity.CRITICAL}:
                 alert_key = f"error:{event.severity.value}:{friendly[:80]}"
                 await self._emit_critical_alert(
-                    alert_key, f"❗ 任务 #{self.display_number} 出现异常：{friendly}"
+                    alert_key, t("progress.error_alert", number=self.display_number, error=friendly)
                 )
         elif isinstance(event, TurnCompletedEvent):
             current = event.result.context_usage
@@ -317,7 +332,11 @@ class ProgressBoard:
         await self.request_render()
 
     def render_card(self) -> tuple[str, list[list[dict[str, str]]]]:
-        """Render the concise commander status card text and inline keyboard."""
+        """Keep the active task's language even during shared-gate and terminal edits."""
+        with locale_scope(self._locale, self._zone):
+            return self._render_card()
+
+    def _render_card(self) -> tuple[str, list[list[dict[str, str]]]]:
         elapsed = format_duration(self._clock() - self._started_at)
         text = render_card_text(
             display_number=self.display_number, engine_name=self.engine_name,
@@ -334,7 +353,11 @@ class ProgressBoard:
         return text, self._keyboard()
 
     def render_detail(self) -> str:
-        """Render the full sanitized detail view for the inline '查看详情' button."""
+        """Keep language consistent when a background worker requests the detail view."""
+        with locale_scope(self._locale, self._zone):
+            return self._render_detail()
+
+    def _render_detail(self) -> str:
         elapsed = format_duration(self._clock() - self._started_at)
         return render_detail_text(
             display_number=self.display_number, engine_name=self.engine_name, elapsed=elapsed,
@@ -469,6 +492,8 @@ class ProgressBoard:
             if text == self._last_sent_text and keyboard == self._last_sent_keyboard:
                 self._dirty = False
                 return True
+            if not self._can_deliver():
+                return False
             try:
                 await self._edit_telegram(text, keyboard)
                 edit_now = self._clock()
@@ -493,7 +518,7 @@ class ProgressBoard:
                     self._dirty = True
                 return False
             except TelegramError as exc:
-                logger.warning("ProgressBoard edit failed for task %s: %s", self.task_id, exc)
+                logger.warning("ProgressBoard edit failed for task %s: %s", self.task_id, type(exc).__name__)
                 return False
 
     async def _cancel_task(self, attr_name: str) -> None:
@@ -515,24 +540,48 @@ class ProgressBoard:
         """Render final terminal state reliably (highest priority, respects 429 backoff)."""
         self._finished = True
         self._final_status = status.value if isinstance(status, TurnStatus) else str(status)
-        if summary:
-            self._status_line = summary
+        self._status_line = summary
         await self._cancel_task("_ticker_task")
         await self._cancel_task("_flush_task")
         try:
-            if self.message_id is None:
+            if self.message_id is None or not self._can_deliver():
                 return
+            sent = False
             for _ in range(_TERMINAL_MAX_ATTEMPTS):
                 now = self._clock()
                 wait = self._edit_gate.backoff_remaining(now)
                 if wait > 0.0:
                     await self._sleep(wait)
                     self._edit_gate.clear_backoff_if_stalled(now, wait)
-                ok = await self.flush(priority="terminal")
-                if ok or not self._edit_gate.is_backed_off(self._clock()):
+                sent = await self.flush(priority="terminal")
+                if sent or not self._edit_gate.is_backed_off(self._clock()):
                     break
+            if not sent:
+                await self._replace_terminal_card()
         finally:
             self._unregister_gate()
+
+    async def _replace_terminal_card(self) -> None:
+        """If the original message disappeared, send one terminal card to the same topic."""
+        wait = self._edit_gate.backoff_remaining(self._clock())
+        if wait > 0:
+            await self._sleep(wait)
+        if not self._can_deliver() or (self._effective_thread_id() is not None and not self._send_kb_has_thread):
+            return
+        text, keyboard = self.render_card()
+        kwargs = {}
+        if self._send_kb_has_thread and self._effective_thread_id() is not None:
+            kwargs["message_thread_id"] = self._effective_thread_id()
+        try:
+            self.message_id = int(await self._telegram.send_keyboard(self.chat_id, text, keyboard, **kwargs))
+        except TelegramError as exc:
+            logger.warning("Terminal card delivery failed for task %s: %s", self.task_id, type(exc).__name__)
+            if self._on_event_logged is not None:
+                self._on_event_logged("CARD_DELIVERY_FAILED", type(exc).__name__)
+        else:
+            self._last_sent_text = text
+            self._last_sent_keyboard = keyboard
+            self._dirty = False
 
     async def close(self) -> None:
         """Cancel heartbeat and pending flush tasks and unregister from edit gate."""

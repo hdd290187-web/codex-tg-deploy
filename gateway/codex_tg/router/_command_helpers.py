@@ -2,26 +2,30 @@
 from __future__ import annotations
 
 import contextlib
+import math
+import re
 
+from ..credentials import execution_mode
 from ..engine.protocol import GoalSpec, GoalStatus
+from ..i18n import t
 from ..storage import WorkspaceRecord
 from ..ui.formatters import (
     format_goal_summary,
     format_short_id,
     format_token_usage,
-    truncate_line,
 )
 from .context import RouterContext
 
 
 def parse_goal_arguments(argument: str) -> GoalSpec:
     """Parse ``/goal`` objective and optional guardrail flags cleanly."""
-    tokens = argument.strip().split()
+    raw_tokens = list(re.finditer(r"\S+", argument))
+    tokens = [match.group() for match in raw_tokens]
     max_turns: int | None = None
     token_budget: int | None = None
     max_budget_usd: float | None = None
     max_runtime_seconds: int | None = None
-    objective_parts: list[str] = []
+    objective_tokens: list[int] = []
 
     idx = 0
     while idx < len(tokens):
@@ -30,7 +34,7 @@ def parse_goal_arguments(argument: str) -> GoalSpec:
         val: str | None = None
         if tok in {"--max-turns", "--token-budget", "--max-budget-usd", "--max-runtime-seconds"}:
             if idx + 1 >= len(tokens):
-                raise ValueError(f"参数 {tok} 缺少数值")
+                raise ValueError(t("goal.missing_value", flag=tok))
             flag, val = tok, tokens[idx + 1]
             idx += 2
         elif "=" in tok and tok.startswith("--"):
@@ -39,11 +43,11 @@ def parse_goal_arguments(argument: str) -> GoalSpec:
                 flag, val = left, right
                 idx += 1
             else:
-                objective_parts.append(tok)
+                objective_tokens.append(idx)
                 idx += 1
                 continue
         else:
-            objective_parts.append(tok)
+            objective_tokens.append(idx)
             idx += 1
             continue
 
@@ -52,40 +56,43 @@ def parse_goal_arguments(argument: str) -> GoalSpec:
             try:
                 parsed_int = int(val)
             except ValueError as exc:
-                raise ValueError("--max-turns 必须是正整数") from exc
+                raise ValueError(t("goal.invalid_turns")) from exc
             if parsed_int <= 0:
-                raise ValueError("--max-turns 必须是正整数")
+                raise ValueError(t("goal.invalid_turns"))
             max_turns = parsed_int
         elif flag == "--token-budget":
             try:
                 parsed_budget = int(val)
             except ValueError as exc:
-                raise ValueError("--token-budget 必须是正整数") from exc
+                raise ValueError(t("goal.invalid_tokens")) from exc
             if parsed_budget <= 0:
-                raise ValueError("--token-budget 必须是正整数")
+                raise ValueError(t("goal.invalid_tokens"))
             token_budget = parsed_budget
         elif flag == "--max-budget-usd":
             try:
                 parsed_usd = float(val)
             except ValueError as exc:
-                raise ValueError("--max-budget-usd 必须是正数") from exc
-            if parsed_usd <= 0:
-                raise ValueError("--max-budget-usd 必须是正数")
+                raise ValueError(t("goal.invalid_cost")) from exc
+            if not math.isfinite(parsed_usd) or parsed_usd <= 0:
+                raise ValueError(t("goal.invalid_cost"))
             max_budget_usd = parsed_usd
         elif flag == "--max-runtime-seconds":
             try:
                 parsed_sec = int(val)
             except ValueError as exc:
-                raise ValueError("--max-runtime-seconds 必须是正整数") from exc
+                raise ValueError(t("goal.invalid_duration")) from exc
             if parsed_sec <= 0:
-                raise ValueError("--max-runtime-seconds 必须是正整数")
+                raise ValueError(t("goal.invalid_duration"))
             max_runtime_seconds = parsed_sec
 
-    objective = " ".join(objective_parts).strip()
+    # Preserve newlines, code indentation and repeated spaces in the user's objective.
+    # Only recognized guardrail flags and their values are removed.
+    objective = "".join(
+        argument[raw_tokens[i - 1].end() if position else raw_tokens[i].start() : raw_tokens[i].end()]
+        for position, i in enumerate(objective_tokens)
+    )
     if not objective:
-        raise ValueError(
-            "请提供目标描述，例如：/goal 重构路由并补全测试 --max-turns 10 --token-budget 200000"
-        )
+        raise ValueError(t("goal.example"))
     return GoalSpec(
         objective=objective,
         max_turns=max_turns,
@@ -100,8 +107,10 @@ async def pause_workspace_goal(ctx: RouterContext, workspace: WorkspaceRecord) -
         workspace.workspace_key, include_paused=False
     )
     run = ctx.scheduler.active_run(workspace.workspace_key)
-    if goal is None and (run is None or run.kind != "goal"):
-        return "当前工作区没有正在进行的 Goal。"
+    if run is not None and run.kind != "goal":
+        run = None
+    if goal is None and run is None:
+        return t("goal.inactive")
     session_id = (run.session_id if run else None) or (goal.session_id if goal else None) or workspace.session_id
     engine_id = run.engine_id if run else (goal.engine if goal else workspace.engine)
     if session_id:
@@ -109,20 +118,31 @@ async def pause_workspace_goal(ctx: RouterContext, workspace: WorkspaceRecord) -
         if engine is not None:
             with contextlib.suppress(Exception):
                 await engine.pause_goal(session_id)
-    if run is not None and run.kind == "goal":
-        await ctx.scheduler.stop_workspace(workspace.workspace_key)
+    if run is not None:
+        await ctx.scheduler.stop_task(run.task_id)
     if goal is not None:
-        await ctx.storage.goals.aset_status(goal.goal_id, GoalStatus.PAUSED, detail="用户手动暂停")
-    return "⏸️ 已暂停当前工作区的 Goal。"
+        await ctx.storage.goals.aset_status(goal.goal_id, GoalStatus.PAUSED, detail=t("goal.user_pause"))
+    return t("goal.paused")
 
 
-async def clear_workspace_goal(ctx: RouterContext, workspace: WorkspaceRecord) -> str:
-    goal = await ctx.storage.goals.aget_active_goal_for_workspace(
-        workspace.workspace_key, include_paused=True
-    )
+async def clear_workspace_goal(
+    ctx: RouterContext,
+    workspace: WorkspaceRecord,
+    *,
+    expected_goal: tuple[str, str, int | None] | None = None,
+) -> str:
+    goal = await ctx.storage.goals.aget_active_goal_for_workspace(workspace.workspace_key, include_paused=True)
     run = ctx.scheduler.active_run(workspace.workspace_key)
-    if goal is None and (run is None or run.kind != "goal"):
-        return "当前工作区没有活跃或已暂停的 Goal。"
+    if run is not None and run.kind != "goal":
+        run = None
+    if (
+        expected_goal is not None
+        and (goal.goal_id if goal else "", goal.session_id if goal else "", run.task_id if run else None)
+        != expected_goal
+    ):
+        return t("confirm.expired")
+    if goal is None and run is None:
+        return t("goal.none_to_clear")
     session_id = (run.session_id if run else None) or (goal.session_id if goal else None) or workspace.session_id
     engine_id = run.engine_id if run else (goal.engine if goal else workspace.engine)
     if session_id:
@@ -130,12 +150,12 @@ async def clear_workspace_goal(ctx: RouterContext, workspace: WorkspaceRecord) -
         if engine is not None:
             with contextlib.suppress(Exception):
                 await engine.clear_goal(session_id)
-        await ctx.storage.goals.aclear_goal(session_id, detail="用户手动清除")
-    if run is not None and run.kind == "goal":
-        await ctx.scheduler.stop_workspace(workspace.workspace_key)
+        await ctx.storage.goals.aclear_goal(session_id, detail=t("goal.user_clear"))
+    if run is not None:
+        await ctx.scheduler.stop_task(run.task_id)
     if goal is not None:
-        await ctx.storage.goals.aset_status(goal.goal_id, GoalStatus.CLEARED, detail="用户手动清除")
-    return "🧹 已清除当前工作区的 Goal。"
+        await ctx.storage.goals.aset_status(goal.goal_id, GoalStatus.CLEARED, detail=t("goal.user_clear"))
+    return t("goal.cleared")
 
 
 async def render_status_text(ctx: RouterContext, workspace: WorkspaceRecord) -> str:
@@ -143,52 +163,68 @@ async def render_status_text(ctx: RouterContext, workspace: WorkspaceRecord) -> 
     active_eng = ctx.registry.require(ws.engine)
     run = ctx.scheduler.active_run(ws.workspace_key)
     ws_queue = await ctx.storage.tasks.aqueue_count(workspace_key=ws.workspace_key)
-    active_total = ctx.scheduler.active_count()
     goal = await ctx.storage.goals.aget_active_goal_for_workspace(ws.workspace_key, include_paused=True)
-    prompt_state = ctx.prompt_state()
-    update = ctx.update_status()
     try:
         tg_net = await ctx.telegram.network_status()
         net_label = str(tg_net.get("network") or "DIRECT")
     except Exception:
         net_label = "UNKNOWN"
 
-    mode_label = "私聊（按目录隔离）" if ws.mode == "dm" else f"群组 Topic #{ws.topic_id or 0}"
+    mode_label = t("workspace.dm") if ws.mode == "dm" else t("workspace.topic", topic=ws.topic_id or 0)
     plan_note = f" · Plan {ws.plan_effort}" if ws.plan_effort else ""
     lines = [
-        f"📡 Gateway v{ctx.config.version} · 状态总览",
-        f"工作区：{mode_label}",
-        f"工作目录：{ws.cwd}",
-        f"当前引擎：{active_eng.capabilities.display_name} · 模型 {ws.model or '默认'} · 思考 {ws.effort or '默认'}{plan_note}",
-        f"当前会话：{format_short_id(ws.session_id)}",
-        f"运行中任务：#{run.task_id}（{truncate_line(run.prompt, 80)}）" if run is not None else "运行中任务：无（空闲）",
-        f"当前工作区排队：{ws_queue} · 全局活跃并发工作区：{active_total}",
+        t("status.title", version=ctx.config.version),
+        t("status.workspace", workspace=mode_label),
+        t("status.cwd", cwd=ws.cwd),
+        t("permissions.mode", mode=execution_mode()),
+        t(
+            "status.engine",
+            engine=active_eng.capabilities.display_name,
+            model=ws.model or t("common.default"),
+            effort=ws.effort or t("common.default"),
+            plan=plan_note,
+        ),
+        t("status.session", session=format_short_id(ws.session_id)),
+        t("status.running", number=run.task_id, prompt=ctx.sanitizer.preview(run.prompt, 80))
+        if run is not None
+        else t("status.idle"),
+        t("status.queue", queued=ws_queue, active=ctx.scheduler.active_count())
+        if ws.mode == "dm"
+        else t("status.topic_queue", queued=ws_queue),
     ]
     if goal is not None:
         lines.extend(["", format_goal_summary(goal, sanitizer=ctx.sanitizer)])
     else:
-        lines.append("当前 Goal：无")
+        lines.append(t("status.no_goal"))
 
-    lines.extend(["", "📊 实时上下文 Token 占用（全引擎）"])
+    lines.extend(["", t("status.usage")])
     for eng in ctx.registry.all():
         usage = ctx.workspace_usage_for_engine(ws, eng.engine_id)
-        lines.append(f"• {eng.capabilities.display_name}：{format_token_usage(usage)}")
+        lines.append(t("common.item", name=eng.capabilities.display_name, value=format_token_usage(usage)))
 
-    lines.extend(["", "🔌 引擎凭据状态"])
+    if ws.mode != "dm":
+        lines.extend(["", t("settings.private_hint")])
+        return "\n".join(lines)
+
+    prompt_state = ctx.prompt_state()
+    update = ctx.update_status()
+    lines.extend(["", t("status.credentials")])
     for eng in ctx.registry.all():
-        st, url, _ = ctx.engine_state(eng.engine_id)
-        lines.append(f"• {eng.capabilities.display_name}：{st} · {url or '未配置'}")
+        st, _, _ = ctx.engine_state(eng.engine_id)
+        lines.append(
+            t("status.endpoint", engine=eng.capabilities.display_name, state=st, url=ctx.endpoint_label(eng.engine_id))
+        )
 
     upd_text = (
-        f"{update.get('state', '无')} · {truncate_line(str(update.get('detail') or ''), 120)}"
+        f"{update.get('state', t('common.none'))} · {ctx.sanitizer.preview(str(update.get('detail') or ''), 120)}"
         if update
-        else "无"
+        else t("common.none")
     )
     lines.extend(
         [
             "",
-            f"前置指令：{'ON' if prompt_state.enabled else 'OFF'}（{prompt_state.length} 字符）",
-            f"Telegram 网络：{net_label} · 最近更新：{upd_text}",
+            t("status.instructions", enabled="ON" if prompt_state.enabled else "OFF", length=prompt_state.length),
+            t("status.network", network=net_label, update=upd_text),
         ]
     )
     return "\n".join(lines)

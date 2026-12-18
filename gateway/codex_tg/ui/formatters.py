@@ -5,10 +5,10 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime, timezone
 from typing import Any
 
 from ..engine.protocol import GoalStateEvent, GoalStatus, TokenUsage
+from ..i18n import current_timezone, local_datetime, localize_internal, t
 from ..storage.goals import GoalRecord
 
 _ENV_SECRET_MARKERS: tuple[str, ...] = ("TOKEN", "KEY", "SECRET", "PASSWORD")
@@ -49,7 +49,7 @@ _AUTH_HEADER_RE = re.compile(
 _BEARER_BASIC_RE = re.compile(
     r"(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{10,}"
 )
-_BOT_TOKEN_RE = re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{20,}\b")
+_BOT_TOKEN_RE = re.compile(r"(?<![0-9])[0-9]{6,15}:[A-Za-z0-9_-]{20,}")
 _API_KEY_RE = re.compile(
     r"(?<![A-Za-z0-9._-])"
     r"(?:sk-ant-|sk-proj-|sk-|xai-|gsk_|tvly-)[A-Za-z0-9._-]{12,}"
@@ -80,14 +80,14 @@ _PROBABLE_SECRET_RE = re.compile(
 )
 
 _GOAL_STATUS_LABELS: dict[str, str] = {
-    GoalStatus.ACTIVE.value: "🎯 进行中",
-    GoalStatus.PAUSED.value: "⏸️ 已暂停",
-    GoalStatus.BLOCKED.value: "⛔ 已阻塞",
-    GoalStatus.USAGE_LIMITED.value: "⚠️ 达到用量上限",
-    GoalStatus.BUDGET_LIMITED.value: "⚠️ 达到预算上限",
-    GoalStatus.COMPLETED.value: "✅ 已完成",
-    GoalStatus.CLEARED.value: "🧹 已清除",
-    GoalStatus.FAILED.value: "❌ 失败",
+    GoalStatus.ACTIVE.value: "goal.state.active",
+    GoalStatus.PAUSED.value: "goal.state.paused",
+    GoalStatus.BLOCKED.value: "goal.state.blocked",
+    GoalStatus.USAGE_LIMITED.value: "goal.state.usage_limited",
+    GoalStatus.BUDGET_LIMITED.value: "goal.state.budget_limited",
+    GoalStatus.COMPLETED.value: "goal.state.completed",
+    GoalStatus.CLEARED.value: "goal.state.cleared",
+    GoalStatus.FAILED.value: "goal.state.failed",
 }
 
 
@@ -168,6 +168,10 @@ class Sanitizer:
                 collected.add(value)
         return sorted(collected, key=len, reverse=True)
 
+    def preview(self, text: str, max_len: int) -> str:
+        """Redact complete values before a preview can split a secret at its length limit."""
+        return truncate_line(self.sanitize(text), max_len)
+
     def sanitize(self, text: str) -> str:
         """Redact pre-instructions, explicit secrets, key patterns, and sensitive paths."""
         if not text:
@@ -204,18 +208,15 @@ def humanize_error(
     exc_or_text: BaseException | str,
     sanitizer: Sanitizer | None = None,
 ) -> str:
-    """Translate technical/relay errors into concise Chinese explanations with strict redaction."""
+    """Translate technical/relay errors into actionable explanations with strict redaction."""
     active_sanitizer = sanitizer if sanitizer is not None else Sanitizer()
     raw = str(exc_or_text) if isinstance(exc_or_text, str) else (str(exc_or_text) or type(exc_or_text).__name__)
-    cleaned = active_sanitizer.sanitize(raw).strip()
+    cleaned = localize_internal(active_sanitizer.sanitize(raw).strip())
     exc_type_name = "" if isinstance(exc_or_text, str) else type(exc_or_text).__name__.lower()
     lowered = f"{exc_type_name} {cleaned.lower()}".strip() if exc_type_name else cleaned.lower()
 
     if "illegal short-input distillation" in lowered or "heartbeat probing" in lowered:
-        msg = (
-            "当前中转站拒绝了短输入或探测请求（Gateway 不会主动发送心跳探测）。"
-            "请重试一次；如仍失败，请在 /settings 中更换中转站。"
-        )
+        msg = t("error.short_request")
     elif any(
         marker in lowered
         for marker in (
@@ -229,7 +230,7 @@ def humanize_error(
             "forbidden",
         )
     ):
-        msg = "中转站鉴权失败（HTTP 401/403），请检查 /settings 中的 API Key、Base URL 与认证方式。"
+        msg = t("error.auth")
     elif any(
         marker in lowered
         for marker in (
@@ -241,14 +242,11 @@ def humanize_error(
             "quota exceeded",
         )
     ):
-        msg = "中转站触发限流或额度不足（HTTP 429），请稍后重试或切换模型/中转站。"
-    elif any(
-        marker in lowered
-        for marker in ("timed out", "timeout", "readtimeout", "connecttimeout", "超时")
-    ):
-        msg = "请求超时，请检查 VPS 网络或中转站连通性后重试。"
+        msg = t("error.rate")
+    elif any(marker in lowered for marker in ("timed out", "timeout", "readtimeout", "connecttimeout", "超时")):
+        msg = t("error.timeout")
     elif "no rollout found for thread id" in lowered:
-        msg = "历史会话记录已缺失，无法继续恢复该会话；请使用 /new 创建新会话。"
+        msg = t("error.session")
     elif any(
         marker in lowered
         for marker in (
@@ -259,7 +257,7 @@ def humanize_error(
             "filenotfounderror",
         )
     ):
-        msg = "工作目录或目标路径不存在，请使用 /cd 查看当前目录并切换到有效目录。"
+        msg = t("error.path")
     elif any(
         marker in lowered
         for marker in (
@@ -270,7 +268,7 @@ def humanize_error(
             "model_not_supported",
         )
     ):
-        msg = "当前所选模型不被该中转站支持，请在 /settings 中重新选择模型。"
+        msg = t("error.model")
     elif any(
         marker in lowered
         for marker in (
@@ -282,7 +280,7 @@ def humanize_error(
             "connection reset",
         )
     ):
-        msg = "无法连接到目标服务或中转站，请检查地址与网络连接。"
+        msg = t("error.connection")
     elif any(
         marker in lowered
         for marker in (
@@ -297,9 +295,9 @@ def humanize_error(
         )
     ):
         detail_tail = truncate_line(cleaned, 180)
-        msg = f"Agent 子进程异常退出，请重试或运行 /diagnose 检查环境（{detail_tail}）。"
+        msg = t("error.process", detail=detail_tail)
     else:
-        msg = truncate_line(cleaned, 500) if cleaned else "执行失败，请稍后重试或查看 /tasks。"
+        msg = truncate_line(cleaned, 500) if cleaned else t("error.generic")
 
     return active_sanitizer.sanitize(msg)
 
@@ -307,7 +305,7 @@ def humanize_error(
 def mask_secret(secret: str | None) -> str:
     """Return a masked representation that never leaks the full secret."""
     if not secret:
-        return "未配置"
+        return t("common.unconfigured")
     cleaned = str(secret)
     if len(cleaned) <= 4:
         return "****"
@@ -320,15 +318,15 @@ def is_probable_secret(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
-    if _PEM_HEADER_RE.search(stripped):
-        return True
-    return bool(_PROBABLE_SECRET_RE.fullmatch(stripped))
+    return any(pattern.search(stripped) for pattern in (
+        _PEM_HEADER_RE, _BOT_TOKEN_RE, _PROBABLE_SECRET_RE, _API_KEY_RE, _AUTH_HEADER_RE, _GITHUB_AWS_KEY_RE,
+    ))
 
 
 def format_token_usage(usage: TokenUsage | None) -> str:
     """Format normalized Codex/Claude TokenUsage including context ratio, cache breakdown, and cost."""
     if usage is None:
-        return "暂无上下文用量统计"
+        return t("usage.empty")
 
     total = usage.effective_total_tokens
     ratio = usage.context_utilization_ratio
@@ -338,19 +336,19 @@ def format_token_usage(usage: TokenUsage | None) -> str:
         headline = f"{total:,} tokens"
 
     details: list[str] = [
-        f"输入 {usage.input_tokens:,}",
-        f"输出 {usage.output_tokens:,}",
+        t("usage.input", tokens=usage.input_tokens),
+        t("usage.output", tokens=usage.output_tokens),
     ]
     if usage.cached_input_tokens > 0:
-        details.append(f"缓存读取 {usage.cached_input_tokens:,}")
+        details.append(t("usage.cache_read", tokens=usage.cached_input_tokens))
     if usage.cache_creation_input_tokens > 0:
-        details.append(f"缓存写入 {usage.cache_creation_input_tokens:,}")
+        details.append(t("usage.cache_write", tokens=usage.cache_creation_input_tokens))
     if usage.reasoning_output_tokens > 0:
-        details.append(f"推理 {usage.reasoning_output_tokens:,}")
+        details.append(t("usage.reasoning", tokens=usage.reasoning_output_tokens))
     if usage.total_cost_usd is not None:
-        details.append(f"费用 ${usage.total_cost_usd:.4f}")
+        details.append(t("usage.cost", cost=usage.total_cost_usd))
 
-    return f"{headline}（{' · '.join(details)}）"
+    return t("usage.summary", headline=headline, details=" · ".join(details))
 
 
 def format_goal_summary(
@@ -395,28 +393,31 @@ def format_goal_summary(
         )
         detail = str(goal["detail"]) if goal.get("detail") else None
 
-    label = _GOAL_STATUS_LABELS.get(status_val, status_val)
-    parts: list[str] = [f"目标状态：{label}"]
+    if sanitizer is not None:
+        objective = sanitizer.sanitize(objective)
+        detail = sanitizer.sanitize(detail) if detail else None
+    label = t(_GOAL_STATUS_LABELS[status_val]) if status_val in _GOAL_STATUS_LABELS else status_val
+    parts: list[str] = [t("goal.state", state=label)]
     if objective:
-        parts.append(f"目标：{truncate_line(objective, 160)}")
+        parts.append(t("goal.objective", objective=truncate_line(objective, 160)))
 
     metrics: list[str] = []
     if turns_completed is not None:
         if max_turns is not None:
-            metrics.append(f"轮次 {turns_completed}/{max_turns}")
+            metrics.append(t("goal.turn_limit", done=turns_completed, limit=max_turns))
         else:
-            metrics.append(f"轮次 {turns_completed}")
+            metrics.append(t("goal.turns", done=turns_completed))
     if tokens_used is not None:
         if token_budget is not None:
             metrics.append(f"Token {tokens_used:,}/{token_budget:,}")
         else:
             metrics.append(f"Token {tokens_used:,}")
     if time_used is not None and time_used > 0:
-        metrics.append(f"耗时 {format_duration(time_used)}")
+        metrics.append(t("goal.elapsed", elapsed=format_duration(time_used)))
     if metrics:
-        parts.append("进度：" + " · ".join(metrics))
+        parts.append(t("goal.progress") + " · ".join(metrics))
     if detail:
-        parts.append(f"说明：{truncate_line(detail, 180)}")
+        parts.append(t("goal.detail", detail=truncate_line(localize_internal(detail), 180)))
 
     rendered = "\n".join(parts)
     return sanitizer.sanitize(rendered) if sanitizer is not None else rendered
@@ -425,10 +426,10 @@ def format_goal_summary(
 def format_short_id(value: str | None, length: int = 8) -> str:
     """Shorten a UUID or thread/session id for compact display."""
     if not value:
-        return "无"
+        return t("common.none")
     cleaned = value.strip()
     if not cleaned:
-        return "无"
+        return t("common.none")
     limit = max(4, int(length))
     return cleaned[:limit] if len(cleaned) > limit else cleaned
 
@@ -448,10 +449,13 @@ def format_duration(seconds: float | int | None) -> str:
 
 
 def format_timestamp_utc(ts: float | int | None) -> str:
-    """Format a POSIX timestamp in UTC (Python 3.10+ compatible)."""
+    """Display a POSIX timestamp in the workspace zone. Default to UTC outside a scope."""
     if not ts:
-        return "从未"
-    return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return t("common.never")
+    try:
+        return f"{local_datetime(float(ts)):%Y-%m-%d %H:%M} {current_timezone()}"
+    except (ValueError, OSError, OverflowError):
+        return t("common.unknown")
 
 
 def truncate_line(text: str, max_len: int = 120) -> str:

@@ -23,6 +23,14 @@ class BatchStore:
     async def arecover_submitting(self) -> int:
         return await self.db.run(self.recover_submitting)
 
+    def pending_batches(self) -> list[dict[str, Any]]:
+        """One read for all chats. The worker rechecks authorization before work."""
+        with self.db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM upload_batches WHERE state IN ('OPEN', 'ERROR', 'SUBMIT', 'SUBMITTING') ORDER BY id"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def open_batches(
         self,
         chat_id: int,

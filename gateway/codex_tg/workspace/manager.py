@@ -1,14 +1,18 @@
-"""Dual-mode DM & private-group Topics workspace isolation and strict auth manager."""
+"""Authorization and workspace isolation for DMs, groups and optional topics."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..artifacts import validate_directory
+from ..boundaries import scoped_directory, topic_root
 from ..config import Config
 from ..engine.protocol import SessionHandle
 from ..engine.registry import EngineRegistry
+from ..i18n import t
 from ..storage import (
     AuthorizedGroupRecord,
     UnifiedStorage,
@@ -42,13 +46,6 @@ class AuthDecision:
 
     def __bool__(self) -> bool:
         return self.allowed
-
-
-def _extract_leading_command(message: Mapping[str, Any]) -> str:
-    raw = str(message.get("text") or message.get("caption") or "").strip()
-    if not raw.startswith("/"):
-        return ""
-    return raw.split(maxsplit=1)[0].split("@", 1)[0].lower()
 
 
 def _safe_int(value: Any) -> int:
@@ -99,7 +96,7 @@ def _evaluate_auth(
 ) -> AuthDecision:
     if user_id != config.allowed_user_id:
         return AuthDecision(
-            allowed=False, reason="未授权发送者", chat_id=chat_id, user_id=user_id, chat_type=chat_type
+            allowed=False, reason=t("runtime.unauthorized_sender"), chat_id=chat_id, user_id=user_id, chat_type=chat_type
         )
     if chat_type == "private":
         if chat_id == config.allowed_chat_id:
@@ -107,10 +104,10 @@ def _evaluate_auth(
                 allowed=True, reason="authorized_dm", chat_id=chat_id, user_id=user_id, chat_type=chat_type
             )
         return AuthDecision(
-            allowed=False, reason="未授权私聊 Chat", chat_id=chat_id, user_id=user_id, chat_type=chat_type
+            allowed=False, reason=t("runtime.unauthorized_dm"), chat_id=chat_id, user_id=user_id, chat_type=chat_type
         )
     if chat_type in _GROUP_CHAT_TYPES:
-        if storage.sessions.is_group_authorized(chat_id):
+        if storage.sessions.is_group_authorized(chat_id, config.allowed_user_id):
             return AuthDecision(
                 allowed=True, reason="authorized_group", chat_id=chat_id, user_id=user_id, chat_type=chat_type
             )
@@ -124,11 +121,11 @@ def _evaluate_auth(
                 chat_type=chat_type,
             )
         return AuthDecision(
-            allowed=False, reason="未授权群组", chat_id=chat_id, user_id=user_id, chat_type=chat_type
+            allowed=False, reason=t("runtime.unauthorized_group"), chat_id=chat_id, user_id=user_id, chat_type=chat_type
         )
     return AuthDecision(
         allowed=False,
-        reason=f"不支持的会话类型：{chat_type or 'unknown'}",
+        reason=t("runtime.chat_type", kind=chat_type or "unknown"),
         chat_id=chat_id,
         user_id=user_id,
         chat_type=chat_type,
@@ -154,7 +151,7 @@ def _ensure_engine_settings_slot(
 
 
 class WorkspaceManager:
-    """Authorizes DM/private-group requests and isolates workspaces, directories, and sessions."""
+    """Authorizes DM and group requests and isolates workspaces, directories, and sessions."""
 
     def __init__(
         self,
@@ -164,9 +161,11 @@ class WorkspaceManager:
         default_engine: str = "codex",
         default_cwd: str = "/",
         engine_defaults: Mapping[str, EngineDefaults] | None = None,
+        bot_username: Callable[[], str | None] | None = None,
     ) -> None:
         self.config = config
         self.storage = storage
+        self._bot_username = bot_username
         self.default_engine = default_engine
         self.default_cwd = default_cwd or "/"
         self._engine_defaults: dict[str, EngineDefaults] = (
@@ -195,8 +194,29 @@ class WorkspaceManager:
             raise KeyError(f"Workspace not found: {workspace_key}")
         return ws
 
+    def command_for_bot(self, message: Mapping[str, Any]) -> tuple[str, str] | None:
+        """Return (command, argument), ('', '') for plain input, or None to ignore the update."""
+        raw = str(message.get("text") or message.get("caption") or "").strip()
+        if not raw.startswith("/"):
+            return "", ""
+        parts = raw.split(maxsplit=1)
+        command, addressed, recipient = parts[0].partition("@")
+        if addressed:
+            # Only getMe identifies this bot. The sender and chat can have unrelated usernames.
+            username = self._bot_username() if self._bot_username else None
+            if (
+                not isinstance(username, str)
+                or not re.fullmatch(r"[A-Za-z0-9_]+", recipient)
+                or recipient.lower() != username.lower()
+            ):
+                return None
+        return command.lower(), parts[1].strip() if len(parts) > 1 else ""
+
     def check_message_auth(self, message: Mapping[str, Any]) -> AuthDecision:
-        """Strictly authorize an inbound Telegram message for DM or bound private groups."""
+        """Check the recipient before inbox admission, pending input, batches or group binding."""
+        parsed = self.command_for_bot(message)
+        if parsed is None:
+            return AuthDecision(allowed=False, reason="command_recipient_mismatch")
         sender = message.get("from")
         chat = message.get("chat")
         return _evaluate_auth(
@@ -206,7 +226,7 @@ class WorkspaceManager:
             chat_id=_safe_int(chat.get("id") if isinstance(chat, Mapping) else 0),
             chat_type=str(chat.get("type") or "") if isinstance(chat, Mapping) else "",
             allow_bindgroup=True,
-            leading_command=_extract_leading_command(message),
+            leading_command=parsed[0],
         )
 
     def check_callback_auth(self, query: Mapping[str, Any]) -> AuthDecision:
@@ -226,9 +246,9 @@ class WorkspaceManager:
     def bind_group(
         self, chat_id: int, bound_by_user_id: int, title: str = ""
     ) -> AuthorizedGroupRecord:
-        """Bind a private Telegram group; restricted strictly to ``allowed_user_id``."""
+        """Authorize the entire group for the configured owner."""
         if int(bound_by_user_id) != self.config.allowed_user_id:
-            raise PermissionError("仅允许管理员绑定私密群组")
+            raise PermissionError(t("groups.owner"))
         cid = int(chat_id)
         self.storage.sessions.ensure_chat(int(bound_by_user_id), cid)
         return self.storage.sessions.bind_group(
@@ -243,7 +263,7 @@ class WorkspaceManager:
         return self.storage.sessions.list_authorized_groups(active_only=active_only)
 
     def is_group_authorized(self, chat_id: int) -> bool:
-        return self.storage.sessions.is_group_authorized(int(chat_id))
+        return self.storage.sessions.is_group_authorized(int(chat_id), self.config.allowed_user_id)
 
     def get_workspace(self, workspace_key: str) -> WorkspaceRecord | None:
         return self.storage.sessions.get_workspace(workspace_key)
@@ -268,6 +288,9 @@ class WorkspaceManager:
 
         existing = self.storage.sessions.get_workspace(ws_key)
         if existing is not None:
+            if mode == "topic" and self.config.workspace_root is not None:
+                # A migrated Topic can still point at an inaccessible legacy directory.
+                topic_root(self.config.workspace_root, cid, resolved_topic or 0, create=True)
             return existing
 
         self.storage.sessions.ensure_chat(self.config.allowed_user_id, cid)
@@ -275,6 +298,8 @@ class WorkspaceManager:
         engine = self.default_engine
         defaults = self._defaults_for(engine)
         cwd = self.default_cwd
+        if mode == "topic" and self.config.workspace_root is not None:
+            cwd = str(topic_root(self.config.workspace_root, cid, resolved_topic or 0, create=True))
         session_id: str | None = None
         if mode == "dm":
             saved = self.storage.sessions.get_dm_cwd_session(cid, engine, cwd)
@@ -322,10 +347,19 @@ class WorkspaceManager:
             "metadata": dict(ws.metadata),
         }
 
+    def checked_directory(self, value: str, current: str = "/", *, workspace: WorkspaceRecord | None = None) -> str:
+        directory = validate_directory(value, current)
+        root = self.config.workspace_root
+        if root is not None and (root.is_symlink() or not Path(directory).is_relative_to(root)):
+            raise ValueError(t("runtime.outside_workspace"))
+        if workspace is not None and root is not None:
+            return str(scoped_directory(root, Path(directory), workspace.chat_id, workspace.topic_id, workspace.workspace_key))
+        return directory
+
     def change_directory(self, workspace_key: str, target_dir: str) -> WorkspaceRecord:
         """Switch workspace cwd with strict session isolation in DM and Topics modes."""
         ws = self._require_workspace(workspace_key)
-        new_cwd = validate_directory(target_dir, ws.cwd)
+        new_cwd = self.checked_directory(target_dir, ws.cwd, workspace=ws)
         if new_cwd == ws.cwd:
             return ws
 
@@ -375,7 +409,7 @@ class WorkspaceManager:
             target_engine = str(registry.require(normalized).engine_id)
         else:
             if normalized not in self._engine_defaults:
-                raise ValueError(f"不支持的引擎：{engine_id!r}")
+                raise ValueError(t("runtime.engine", name=repr(engine_id)))
             target_engine = normalized
 
         if target_engine == ws.engine:
@@ -433,7 +467,7 @@ class WorkspaceManager:
         """Update model for the workspace's active or specified engine."""
         cleaned = model.strip()
         if not cleaned:
-            raise ValueError("模型名称不能为空")
+            raise ValueError(t("runtime.model_empty"))
         ws = self._require_workspace(workspace_key)
         target_engine = (engine or ws.engine).strip().lower()
         meta = _copy_meta_dict(ws.metadata)
@@ -465,7 +499,7 @@ class WorkspaceManager:
         """Update reasoning effort (and optional plan effort) for a workspace."""
         cleaned = effort.strip().lower()
         if not cleaned:
-            raise ValueError("思考强度不能为空")
+            raise ValueError(t("runtime.effort_empty"))
         ws = self._require_workspace(workspace_key)
         target_engine = (engine or ws.engine).strip().lower()
         cleaned_plan = plan_effort.strip().lower() if plan_effort is not None else None
@@ -473,11 +507,11 @@ class WorkspaceManager:
             caps = registry.require(target_engine).capabilities
             if caps.supported_efforts and cleaned not in caps.supported_efforts:
                 raise ValueError(
-                    f"{caps.display_name} 不支持思考强度 {cleaned!r}（可选：{'/'.join(caps.supported_efforts)}）"
+                    t("runtime.effort", display=caps.display_name, value=repr(cleaned), options="/".join(caps.supported_efforts))
                 )
             if cleaned_plan is not None and caps.supported_efforts and cleaned_plan not in caps.supported_efforts:
                 raise ValueError(
-                    f"{caps.display_name} 不支持 Plan 思考强度 {cleaned_plan!r}（可选：{'/'.join(caps.supported_efforts)}）"
+                    t("runtime.plan_effort", display=caps.display_name, value=repr(cleaned_plan), options="/".join(caps.supported_efforts))
                 )
 
         meta = _copy_meta_dict(ws.metadata)
@@ -588,6 +622,8 @@ class WorkspaceManager:
         developer_instructions: str | None = None,
     ) -> tuple[WorkspaceRecord, SessionHandle]:
         """Resume the workspace's active session or create a fresh one via ``EngineRegistry``."""
+        if self.config.workspace_root is not None:
+            self.checked_directory(workspace.cwd, workspace=workspace)
         engine = registry.require(workspace.engine)
         if workspace.session_id:
             handle = await engine.resume_session(
@@ -616,6 +652,8 @@ class WorkspaceManager:
         developer_instructions: str | None = None,
     ) -> tuple[WorkspaceRecord, SessionHandle]:
         """Create and bind a brand-new session for ``workspace``."""
+        if self.config.workspace_root is not None:
+            self.checked_directory(workspace.cwd, workspace=workspace)
         engine = registry.require(workspace.engine)
         handle = await engine.create_session(
             cwd=workspace.cwd,
@@ -637,7 +675,17 @@ class WorkspaceManager:
         """Attach an existing engine session id to ``workspace``."""
         cleaned_id = session_id.strip()
         if not cleaned_id:
-            raise ValueError("session_id 不能为空")
+            raise ValueError(t("runtime.session_empty"))
+        if self.config.workspace_root is not None and workspace.mode == "topic" and cleaned_id != workspace.session_id:
+            with self.storage.db.connect() as conn:
+                owned = conn.execute(
+                    "SELECT 1 FROM tasks WHERE workspace_key=? AND engine=? AND cwd=? AND session_id=? LIMIT 1",
+                    (workspace.workspace_key, workspace.engine, workspace.cwd, cleaned_id),
+                ).fetchone()
+            if not owned:
+                raise ValueError(t("runtime.wrong_topic"))
+        if self.config.workspace_root is not None:
+            self.checked_directory(workspace.cwd, workspace=workspace)
         engine = registry.require(workspace.engine)
         handle = await engine.resume_session(
             cleaned_id,

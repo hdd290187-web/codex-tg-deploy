@@ -12,6 +12,7 @@ from .config_defaults import (
     DEFAULT_CODEX_MODEL,
     DEFAULT_CODEX_PLAN_EFFORT,
 )
+from .credentials import execution_mode, workspace_root
 
 
 def required(name: str) -> str:
@@ -56,6 +57,14 @@ class Config:
     codex_prompt_enabled: bool = False
     config_public_key_path: Path = Path("/etc/codex-tg-config.pub")
 
+    # Embedded adapters can supply an explicit workspace. Production always derives
+    # its boundary from the administrator's process environment.
+    workspace_root: Path | None = None
+    codex_auth: str = "api_key"
+    enable_claude: bool = True
+    initial_locale: str = ""
+    initial_timezone: str = ""
+
     @classmethod
     def from_env(cls) -> Config:
         raw_effort = os.getenv("CODEX_TG_REASONING_EFFORT", "").strip()
@@ -64,14 +73,29 @@ class Config:
         plan_reasoning_effort = (
             raw_plan_effort or (raw_effort if raw_effort else DEFAULT_CODEX_PLAN_EFFORT)
         )
+        auth = os.getenv("CODEX_TG_AUTH", "api_key").strip() or "api_key"
+        if auth not in {"login", "api_key"}:
+            raise RuntimeError("Invalid CODEX_TG_AUTH. Choose login or api_key.")
+        if auth == "login" and any(os.getenv(k, "").strip() for k in ("CODEX_TG_BASE_URL", "CODEX_TG_API_KEY")):
+            raise RuntimeError("CLI login and API credentials cannot be combined")
+        if os.getenv("ANTHROPIC_AUTH_TOKEN", "").strip() and os.getenv("ANTHROPIC_API_KEY", "").strip():
+            raise RuntimeError("Select one Claude credential type")
+        user_id, chat_id = int(required("ALLOWED_USER_ID")), int(required("ALLOWED_CHAT_ID"))
+        if user_id <= 0 or chat_id <= 0:
+            raise RuntimeError("Owner and private chat IDs must be positive")
         return cls(
+            workspace_root=None if execution_mode() == "full" else workspace_root(),
+            codex_auth=auth,
+            enable_claude=os.getenv("CODEX_TG_ENABLE_CLAUDE", "1").lower() not in {"0", "false", "off", "no"},
+            initial_locale=os.getenv("CODEX_TG_BOT_LANGUAGE", "").strip(),
+            initial_timezone=os.getenv("CODEX_TG_TIMEZONE", "").strip(),
             telegram_token=required("TELEGRAM_BOT_TOKEN"),
-            allowed_user_id=int(required("ALLOWED_USER_ID")),
-            allowed_chat_id=int(required("ALLOWED_CHAT_ID")),
+            allowed_user_id=user_id,
+            allowed_chat_id=chat_id,
             model=os.getenv("CODEX_TG_MODEL", "").strip() or DEFAULT_CODEX_MODEL,
             reasoning_effort=reasoning_effort,
             plan_reasoning_effort=plan_reasoning_effort,
-            release_base_url=required("CODEX_TG_RELEASE_BASE_URL").rstrip("/"),
+            release_base_url=os.getenv("CODEX_TG_RELEASE_BASE_URL", "").strip().rstrip("/"),
             release_public_key_path=Path(
                 os.getenv("CODEX_TG_RELEASE_PUBLIC_KEY", "").strip()
                 or "/etc/codex-tg-release.pub"

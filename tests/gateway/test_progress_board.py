@@ -1408,4 +1408,142 @@ async def test_nb2_nb3_direct_event_flush_respects_board_interval_and_restart_no
     assert board._flush_task is None
 
 
+async def test_progress_cards_keep_task_locale_when_callbacks_arrive_in_another_context() -> None:
+    """The same edit gate may service two concurrent topics with different languages."""
+    from codex_tg.i18n import current_locale, locale_scope
 
+    tg = _FakeBoardTelegram()
+    clock = _Clock()
+    gate = ChatEditGate(-49, clock=clock, multi_board_min_interval=0, jitter_fn=lambda: 0.0)
+    alerts: list[str] = []
+
+    async def alert(text: str) -> None:
+        alerts.append(text)
+
+    def board(task_id: int, language: str) -> ProgressBoard:
+        with locale_scope(language):
+            return ProgressBoard(
+                tg,
+                chat_id=-49,
+                topic_id=task_id,
+                task_id=task_id,
+                engine_name="Codex",
+                clock=clock,
+                sleeper=clock.sleep,
+                min_edit_interval=0,
+                heartbeat_interval=0,
+                alert_callback=alert,
+                edit_gate=gate,
+            )
+
+    en, zh = board(10, "en"), board(20, "zh-CN")
+    await asyncio.gather(en.start(), zh.start())
+    assert "Preparing the workspace" in en.render_card()[0] and "正在准备运行环境" in zh.render_card()[0]
+    assert _callback_text(en)["task:stop:10"] == "Stop"
+    assert _callback_text(zh)["task:stop:20"] == "停止"
+    model_text = "模型原文 <tag> *_` {id}"
+    plan = PlanStepEvent("session", steps=(PlanStep(model_text, PlanStepStatus.IN_PROGRESS),))
+    await asyncio.gather(en.handle_event(plan), zh.handle_event(plan))
+    with locale_scope("en"):
+        await asyncio.gather(
+            en.handle_event(ErrorEvent("session", "HTTP 429")), zh.handle_event(ErrorEvent("session", "HTTP 429"))
+        )
+        assert "Details" in en.render_detail() and model_text in en.render_detail()
+    assert current_locale() == "zh-CN"
+    assert any("rate limit" in text and "#10" in text for text in alerts)
+    assert any("限流" in text and "#20" in text for text in alerts)
+    assert all(model_text in b.render_card()[0] for b in (en, zh))
+    await asyncio.gather(en.finish(), zh.finish(status=TurnStatus.INTERRUPTED))
+    assert "Completed" in en.render_card()[0] and "已中断" in zh.render_card()[0]
+    assert _callback_text(en) == {"task:detail:10": "Details"}
+    assert _callback_text(zh) == {"task:detail:20": "查看详情"}
+    assert gate.active_boards == 0
+
+
+def _callback_text(board: ProgressBoard) -> dict[str, str]:
+    return {b["callback_data"]: b["text"] for row in board.render_card()[1] for b in row}
+
+
+@pytest.mark.parametrize("fallback_fails", [False, True])
+async def test_terminal_card_fallback_keeps_original_topic_and_language(
+    fallback_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from codex_tg.i18n import locale_scope
+    from codex_tg.telegram import TelegramError
+
+    tg = _FakeBoardTelegram()
+    logged: list[tuple[str, str]] = []
+    with locale_scope("en"):
+        board = ProgressBoard(
+            tg,
+            chat_id=-49,
+            topic_id=7,
+            task_id=12,
+            engine_name="Codex",
+            heartbeat_interval=0,
+            on_event_logged=lambda kind, detail: logged.append((kind, detail)),
+        )
+    await board.start()
+
+    async def missing(*args, **kwargs):
+        raise TelegramError("sensitive detail from synthetic error")
+
+    monkeypatch.setattr(tg, "edit_keyboard", missing)
+    if fallback_fails:
+        monkeypatch.setattr(tg, "send_keyboard", missing)
+    await board.finish()
+    assert board.edit_gate.active_boards == 0
+    assert "sensitive detail" not in caplog.text
+    if fallback_fails:
+        assert logged == [("CARD_DELIVERY_FAILED", "TelegramError")]
+        assert len(tg.sent_cards) == 1
+    else:
+        assert not logged and len(tg.sent_cards) == 2
+        chat, text, keyboard, topic = tg.sent_cards[-1]
+        assert (chat, topic) == (-49, 7) and "Completed" in text
+        assert keyboard == [[{"text": "Details", "callback_data": "task:detail:12"}]]
+        assert board.message_id == 502
+
+
+async def test_board_stops_delivering_when_a_group_is_revoked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from codex_tg.telegram import TelegramError
+
+    tg = _FakeBoardTelegram()
+    allowed = False
+    alerts = []
+
+    async def alert(text):
+        alerts.append(text)
+
+    board = ProgressBoard(
+        tg,
+        chat_id=-49,
+        task_id=2,
+        topic_id=3,
+        engine_name="Codex",
+        heartbeat_interval=0,
+        min_edit_interval=0,
+        can_deliver=lambda: allowed,
+        alert_callback=alert,
+    )
+    with pytest.raises(TelegramError):
+        await board.start()
+    assert not tg.sent_cards
+    allowed = True
+    await board.start()
+    allowed = False
+    await board.handle_event(ErrorEvent("s", "HTTP 429"))
+    assert not tg.edits and not alerts
+
+    async def revoke_while_editing(*args, **kwargs):
+        nonlocal allowed
+        allowed = False
+        raise TelegramError("message disappeared")
+
+    allowed = True
+    monkeypatch.setattr(tg, "edit_keyboard", revoke_while_editing)
+    await board.finish()
+    assert not allowed and len(tg.sent_cards) == 1 and not tg.edits
+    assert board.edit_gate.active_boards == 0

@@ -16,6 +16,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 compatibility
     import tomli as tomllib
 
 from codex_deploy.app import ConfigTemplateBody, default_config_template
+from codex_deploy.services.template_service import template_issues
 from codex_tg.config_audit import (
     _classify_codex_stderr,
     audit_claude,
@@ -57,13 +58,13 @@ from codex_tg.config_defaults import (
 
 
 def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path) -> None:
-    assert CODEX_BASELINE_VERSION == "0.174.0"
-    assert DEFAULT_CODEX_MODEL == "gpt-6.3-astra"
-    assert DEFAULT_CODEX_EFFORT == "xhigh"
-    assert DEFAULT_CODEX_PLAN_EFFORT == "xhigh"
+    assert CODEX_BASELINE_VERSION == "0.173.0"
+    assert DEFAULT_CODEX_MODEL == "default"
+    assert DEFAULT_CODEX_EFFORT == "medium"
+    assert DEFAULT_CODEX_PLAN_EFFORT == "medium"
     assert DEFAULT_CODEX_REASONING_SUMMARY == "detailed"
     assert DEFAULT_CODEX_VERBOSITY == "medium"
-    assert CODEX_MODEL_PRESETS == ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra")
+    assert CODEX_MODEL_PRESETS == ("default",)
     assert CLAUDE_MODEL_PRESETS == ("sonnet", "opus", "opus[1m]", "sonnet[1m]", "haiku")
     assert set(CODEX_STABLE_FEATURES) == {
         "api_key_model_discovery", "image_generation", "goals", "memories", "multi_agent_v2",
@@ -74,27 +75,27 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     rendered = render_default_template("codex")
     report = validate_template_text("codex", rendered)
     assert report.valid, report.errors
-    assert report.baseline_version == "0.174.0"
+    assert report.baseline_version == "0.173.0"
 
     # Ensure zero stale hardcoded context limits or placeholder base_url remain in rendered template.
     assert "1050000" not in rendered
     assert "850000" not in rendered
-    assert "https://api.openai.com/v1" not in rendered
+    assert "https://api.openai.com/v1" in rendered
     assert "websocket_connect_timeout_ms" not in rendered
 
     doc = tomllib.loads(rendered)
     assert doc["model_provider"] == "codex_tg"
-    assert doc["model"] == "gpt-6.3-astra"
-    assert doc["review_model"] == "gpt-6.2-sol"
-    assert doc["model_reasoning_effort"] == "xhigh"
-    assert doc["plan_mode_reasoning_effort"] == "xhigh"
+    assert "model" not in doc
+    assert "review_model" not in doc
+    assert doc["model_reasoning_effort"] == "medium"
+    assert doc["plan_mode_reasoning_effort"] == "medium"
     assert doc["model_reasoning_summary"] == "detailed"
     assert doc["model_verbosity"] == "medium"
-    assert doc["model_context_window"] == 872_000
-    assert doc["model_auto_compact_token_limit"] == 740_000
+    assert "model_context_window" not in doc
+    assert "model_auto_compact_token_limit" not in doc
     assert doc["approval_policy"] == "never"
-    assert doc["sandbox_mode"] == "danger-full-access"
-    assert doc["web_search"] == "live"
+    assert doc["sandbox_mode"] == "workspace-write"
+    assert doc["web_search"] == "disabled"
 
     features = doc["features"]
     assert set(features) == set(CODEX_STABLE_FEATURES)
@@ -110,9 +111,9 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     assert "max_concurrent_threads_per_session" not in agents
 
     provider = doc["model_providers"]["codex_tg"]
-    assert provider["name"] == "Codex TG Relay"
-    assert provider["base_url"] == "https://api.openzzai.com/v1"
-    assert provider["model_catalog_url"] == provider["base_url"] + "/models"
+    assert provider["name"] == "Codex TG"
+    assert provider["base_url"] == "https://api.openai.com/v1"
+    assert "model_catalog_url" not in provider
     assert "experimental_bearer_token" not in provider
     assert provider["env_key"] == "CODEX_TG_API_KEY"
     assert provider["wire_api"] == "responses"
@@ -135,7 +136,8 @@ def test_codex_default_template_structure_and_real_runtime_audit(tmp_path: Path)
     result = audit_codex(config_path, str(bundled_codex_path()))
     assert result.state == "正常", result.detail
     assert "Responses" in result.detail
-    assert "context=872000, auto_compact=740000" in result.detail
+    assert "未在文件中固定上下文窗口" in result.detail
+    assert "sandbox=workspace-write" in result.detail
     assert "WebSocket=default(HTTP SSE)" in result.detail
 
     # Explicit supports_websockets = true and false are both valid and audited accurately.
@@ -285,6 +287,7 @@ def test_codex_agents_v0174_fields_and_model_name_validation(tmp_path: Path) -> 
     bad_doc["agents"]["interrupt_message"] = "yes"
     errs = validate_codex_config(bad_doc)
     assert any("model=" in e and "格式无效" in e for e in errs)
+    assert "../etc/passwd" not in str(errs)
     assert any("[agents].default_subagent_model 无效" in e for e in errs)
     assert any("[agents].default_subagent_reasoning_effort=" in e for e in errs)
     assert any("[agents].interrupt_message 必须是布尔值" in e for e in errs)
@@ -475,12 +478,12 @@ def test_claude_default_template_and_all_five_effort_levels(tmp_path: Path) -> N
     doc = json.loads(rendered)
     assert doc["model"] == "sonnet"
     assert doc["effortLevel"] == "high"
-    assert doc["language"] == "chinese"
+    assert "language" not in doc
     assert doc["autoCompactEnabled"] is True
     assert doc["autoMemoryEnabled"] is True
     assert doc["fileCheckpointingEnabled"] is True
     assert doc["showThinkingSummaries"] is True
-    assert doc["permissions"] == {"defaultMode": "bypassPermissions"}
+    assert doc["permissions"] == {"defaultMode": "dontAsk"}
     assert "modelSettings" not in doc
     assert "mcpServers" not in doc
 
@@ -497,7 +500,8 @@ def test_claude_default_template_and_all_five_effort_levels(tmp_path: Path) -> N
     settings_path.write_text(rendered, encoding="utf-8")
     result = audit_claude(settings_path)
     assert result.state == "正常", result.detail
-    assert "bypassPermissions" in result.detail
+    assert "dontAsk --restricted" in result.detail
+    assert "bypassPermissions" not in result.detail
     assert "--autocompact" in result.detail
     assert "--forward-subagent-text" in result.detail
 
@@ -553,7 +557,7 @@ def test_claude_negative_cases_and_help_probe(tmp_path: Path, monkeypatch: pytes
             stdout=(
                 "Usage: claude [options]\n"
                 "  --permission-mode <mode>\n"
-                "  --dangerously-skip-permissions\n"
+                "  --permission-prompts --restricted --strict-mcp-config --tools dontAsk\n"
                 "  --effort <level>\n"
                 "  --autocompact\n"
                 "  --forward-subagent-text\n"
@@ -691,26 +695,16 @@ def test_deployment_center_uses_single_authoritative_template_source() -> None:
         == "codex"
     )
 
-    # Reject non-boolean supports_websockets with explicit readable Chinese message
-    with pytest.raises(ValueError, match="supports_websockets 必须是布尔值"):
-        ConfigTemplateBody(
-            engine="codex",
-            content=render_codex_config() + "supports_websockets = 1\n",
-        )
-
-    # Reject deprecated [features].multi_agent = true
-    with pytest.raises(ValueError, match="multi_agent"):
-        ConfigTemplateBody(
-            engine="codex",
-            content=render_codex_config().replace("multi_agent_v2 = true", "multi_agent = true"),
-        )
-
-    # Reject removed approval_policy = "untrusted"
-    with pytest.raises(ValueError, match="approval_policy"):
-        ConfigTemplateBody(
-            engine="codex",
-            content=render_codex_config().replace('approval_policy = "never"', 'approval_policy = "untrusted"'),
-        )
+    # Validation occurs in the service so HTTP errors can be localized without
+    # exposing submitted credentials or other invalid raw values.
+    assert not template_issues("codex", codex_valid.content)
+    assert not template_issues("claude", claude_max_body.content)
+    for content, field in (
+        (render_codex_config() + "supports_websockets = 1\n", "supports_websockets"),
+        (render_codex_config().replace("multi_agent_v2 = true", "multi_agent = true"), "multi_agent"),
+        (render_codex_config().replace('approval_policy = "never"', 'approval_policy = "untrusted"'), "approval_policy"),
+    ):
+        assert {"code": "config.invalidValue", "params": {"field": field}} in template_issues("codex", content)
 
 
 def test_discovery_flag_does_not_allow_credentials_in_templates() -> None:
@@ -720,8 +714,7 @@ def test_discovery_flag_does_not_allow_credentials_in_templates() -> None:
         default + 'experimental_bearer_token = "opaque"\n',
         default + 'api_key_model_discovery = true\n',
     ):
-        with pytest.raises(ValueError, match="模板不能包含"):
-            ConfigTemplateBody(engine="codex", content=content)
+        assert template_issues("codex", content) == [{"code": "config.invalidSecret", "params": {}}]
 
 
 def test_utf8_bom_handled_by_validator_and_cli(tmp_path: Path) -> None:

@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, BinaryIO
 
 from .config_files import atomic_write
+from .i18n import t
 from .storage import ArtifactStore, StorageDB, TaskStore, UnifiedStorage
 
 CHUNK_SIZE = 48_000_000  # Below both decimal and binary interpretations of 50 MB.
@@ -55,7 +56,7 @@ PRIVATE_SUFFIXES: tuple[str, ...] = (".key", ".pem", ".p12", ".pfx", ".ctgbackup
 
 SECRET_RE = re.compile(
     rb"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"
-    rb"|\b\d{6,15}:[A-Za-z0-9_-]{20,}\b"
+    rb"|(?<![0-9])[0-9]{6,15}:[A-Za-z0-9_-]{20,}"
     rb"|\b(?:sk-ant-|sk-proj-|sk-|tvly-)[A-Za-z0-9_-]{20,}"
     rb"|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b"
     rb"|\bAKIA[A-Z0-9]{16}\b"
@@ -124,24 +125,37 @@ def _safe_open_readonly(path: Path) -> int:
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    return os.open(path, flags)
+    if os.name != "posix" or os.open not in os.supports_dir_fd:
+        return os.open(path, flags)
+    # Resolve each directory through a pinned descriptor, never follow a parent
+    # that is swapped for a symlink between the validation and copy steps.
+    dirs = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path.anchor, dirs)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, dirs, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return os.open(path.name, flags, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def _atomic_write_artifact_file(path: Path, data: bytes) -> None:
     if _is_link(path):
-        raise ArtifactError("分片清单路径异常")
+        raise ArtifactError(t("runtime.manifest_invalid"))
     atomic_write(path, data)
 
 
 def validate_directory(value: str, current: str = "/") -> str:
     if not value or any(ord(c) < 32 for c in value):
-        raise ValueError("请输入有效目录路径")
+        raise ValueError(t("runtime.dir_input"))
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = Path(current) / path
     path = path.resolve(strict=True)
     if not path.is_dir() or not os.access(path, os.R_OK | os.X_OK):
-        raise ValueError("目录不存在或无法进入")
+        raise ValueError(t("runtime.dir_missing"))
     return str(path)
 
 
@@ -273,52 +287,52 @@ class Artifacts:
             or any(ord(c) < 32 or ord(c) == 127 for c in raw_str)
             or ".." in path.parts
         ):
-            raise ArtifactError("文件路径必须是有效绝对路径")
+            raise ArtifactError(t("runtime.file_absolute"))
         if any(_is_link(p) for p in (path, *path.parents)):
-            raise ArtifactError("不交付符号链接；请使用真实成品文件")
+            raise ArtifactError(t("runtime.symlink"))
         if self.private_name(path.name):
-            raise ArtifactError("不交付凭据或私有配置文件")
+            raise ArtifactError(t("runtime.private_file"))
         denied = self._denied_dirs()
         if self._is_denied_path(path, denied):
-            raise ArtifactError("该路径属于系统或凭据目录，禁止交付")
+            raise ArtifactError(t("runtime.private_folder"))
 
         try:
             resolved = path.resolve(strict=True)
         except OSError as exc:
-            raise ArtifactError("文件不存在或无法访问") from exc
+            raise ArtifactError(t("runtime.file_missing")) from exc
 
         if _is_link(resolved):
-            raise ArtifactError("不交付符号链接；请使用真实成品文件")
+            raise ArtifactError(t("runtime.symlink"))
         if outbox is not None and not resolved.is_relative_to(outbox.resolve()):
-            raise ArtifactError("文件不在本任务交付目录")
+            raise ArtifactError(t("runtime.outbox"))
         if self.private_name(resolved.name):
-            raise ArtifactError("不交付凭据或私有配置文件")
+            raise ArtifactError(t("runtime.private_file"))
         if self._is_denied_path(resolved, denied):
-            raise ArtifactError("该路径属于系统或凭据目录，禁止交付")
+            raise ArtifactError(t("runtime.private_folder"))
         if (
             resolved.is_relative_to(self.data.resolve())
             and outbox is None
             and not any(resolved.is_relative_to(folder.resolve()) for folder in (self.outboxes, self.vault))
         ):
-            raise ArtifactError("Gateway 内部数据不可直接发送，请从 /files 选择成品")
+            raise ArtifactError(t("runtime.internal_file"))
         if (
             path.suffix.lower().lstrip(".") not in EXTENSIONS
             or resolved.suffix.lower().lstrip(".") not in EXTENSIONS
         ):
-            raise ArtifactError("该文件类型不能直接交付，请将成品打包为 ZIP")
+            raise ArtifactError(t("runtime.file_type"))
         info = resolved.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ArtifactError("只允许普通文件，不允许设备、管道或硬链接")
+            raise ArtifactError(t("runtime.regular_file"))
         if info.st_size > MAX_FILE:
-            raise ArtifactError("单个成品超过 2 GiB，请拆分后交付；原文件仍保留在 VPS")
+            raise ArtifactError(t("runtime.file_large"))
         return resolved
 
     def _check_bytes(self, data: bytes) -> None:
         if SECRET_RE.search(data):
-            raise ArtifactError("文件疑似包含密钥或凭据，已阻止自动交付")
+            raise ArtifactError(t("runtime.file_secrets"))
         for value in self.secrets():
             if isinstance(value, str) and len(value) >= 6 and value.encode("utf-8") in data:
-                raise ArtifactError("文件疑似包含密钥或凭据，已阻止自动交付")
+                raise ArtifactError(t("runtime.file_secrets"))
 
     @staticmethod
     def _zip_entry_parts(filename: str) -> tuple[str, ...]:
@@ -331,7 +345,7 @@ class Artifacts:
         with zipfile.ZipFile(path) as archive:
             entries = archive.infolist()
             if len(entries) > MAX_ZIP_ENTRIES or sum(i.file_size for i in entries) > MAX_FILE:
-                raise ArtifactError("压缩包过大，无法安全检查，请拆分成品")
+                raise ArtifactError(t("runtime.zip_size"))
             total_extracted = 0
             for item in entries:
                 raw_name = item.filename
@@ -347,9 +361,9 @@ class Artifacts:
                     or ".." in parts
                     or any(self.private_name(n) and n != ".rels" for n in parts)
                 ):
-                    raise ArtifactError("压缩包含私有配置或异常路径")
+                    raise ArtifactError(t("runtime.zip_paths"))
                 if stat.S_ISLNK(item.external_attr >> 16) or bool(item.flag_bits & 0x1):
-                    raise ArtifactError("压缩包包含链接或加密内容，无法检查")
+                    raise ArtifactError(t("runtime.zip_links"))
                 if item.is_dir():
                     continue
                 with archive.open(item) as source:
@@ -357,7 +371,7 @@ class Artifacts:
                     while chunk := source.read(READ_BLOCK_SIZE):
                         total_extracted += len(chunk)
                         if total_extracted > MAX_FILE:
-                            raise ArtifactError("压缩包解压内容超过安全限制，请拆分成品")
+                            raise ArtifactError(t("runtime.zip_expanded"))
                         window = tail + chunk
                         self._check_bytes(window)
                         tail = window[-SLIDING_WINDOW_BYTES:]
@@ -386,12 +400,12 @@ class Artifacts:
             with incoming, target.open("xb") as outgoing:
                 before = os.fstat(incoming.fileno())
                 if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                    raise ArtifactError("文件类型已改变，停止交付")
+                    raise ArtifactError(t("runtime.file_changed"))
                 digest, total, tail = hashlib.sha256(), 0, b""
                 while chunk := incoming.read(READ_BLOCK_SIZE):
                     total += len(chunk)
                     if total > MAX_FILE:
-                        raise ArtifactError("文件超过交付限制")
+                        raise ArtifactError(t("runtime.file_limit"))
                     window = tail + chunk
                     self._check_bytes(window)
                     tail = window[-SLIDING_WINDOW_BYTES:]
@@ -403,7 +417,7 @@ class Artifacts:
                     after.st_mtime_ns,
                     after.st_ctime_ns,
                 ):
-                    raise ArtifactError("文件仍在写入，请完成后使用 /sendfile")
+                    raise ArtifactError(t("runtime.file_busy"))
                 outgoing.flush()
                 os.fsync(outgoing.fileno())
             target.chmod(0o600)
@@ -440,7 +454,7 @@ class Artifacts:
                 dirs.clear()
             candidates.extend(Path(root) / n for n in files)
             if len(candidates) > MAX_FILES:
-                errors.append(f"成品超过 {MAX_FILES} 个，请将剩余文件打包后 /sendfile")
+                errors.append(t("runtime.max_outputs", limit=MAX_FILES))
                 candidates = candidates[:MAX_FILES]
                 break
         for path in sorted(candidates):
@@ -453,11 +467,11 @@ class Artifacts:
     def parts(self, artifact: Mapping[str, Any]) -> list[dict[str, Any]]:
         source = Path(artifact["stored_path"])
         if _is_link(source) or not source.resolve().is_relative_to(self.vault.resolve()):
-            raise ArtifactError("成品副本路径异常")
+            raise ArtifactError(t("runtime.vault_path"))
         with source.open("rb") as incoming:
             digest = self._digest(incoming)
         if source.stat().st_size != artifact["size"] or digest != artifact["sha256"]:
-            raise ArtifactError("成品副本校验失败，停止发送")
+            raise ArtifactError(t("runtime.vault_checksum"))
 
         existing = self._list_parts(int(artifact["id"]))
         if existing:
@@ -479,7 +493,7 @@ class Artifacts:
                     if not first_block:
                         break
                     if _is_link(part_path):
-                        raise ArtifactError("分片副本路径异常")
+                        raise ArtifactError(t("runtime.part_path"))
                     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
                     fd = os.open(part_path, flags, 0o600)
                     try:

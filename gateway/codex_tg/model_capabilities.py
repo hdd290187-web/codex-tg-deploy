@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .i18n import t
+
 
 def _flag(value: object) -> bool | None:
     if isinstance(value, dict):
@@ -56,7 +58,10 @@ class ModelCapabilities:
                     if "image" in _labels(entries):
                         return True
                     # Only a complete modality list can establish a negative.
-                    if isinstance(entries, list) and entries and all(isinstance(t, str) and t.strip() for t in entries):
+                    if isinstance(entries, list) and entries and all(
+                        isinstance(modality, str) and modality.strip().lower() in {"text", "audio", "file", "video"}
+                        for modality in entries
+                    ):
                         return False
             return None
 
@@ -82,16 +87,18 @@ class ModelCapabilities:
         )
 
     def summary(self) -> str:
-        def state(flag: bool | None) -> str:
-            return "未知" if flag is None else ("支持" if flag else "不支持")
+        def feature(flag: bool | None) -> str:
+            if flag is None:
+                return t("common.unknown")
+            return t("models.supported") if flag else t("models.unsupported")
 
-        context = f"{self.context_window:,}" if self.context_window else "未知"
+        context = f"{self.context_window:,}" if self.context_window else t("common.unknown")
         if self.max_context_window and self.max_context_window != self.context_window:
-            maximum = f"上限 {self.max_context_window:,}"
-            context = f"{context}（{maximum}）" if self.context_window else maximum
+            maximum = t("models.limit", limit=self.max_context_window)
+            context = t("models.context_limit", context=context, maximum=maximum) if self.context_window else maximum
         if self.max_input_tokens:
-            context += f" · 最大输入 {self.max_input_tokens:,}"
-        return (
-            f"上下文 {context} · 识图 {state(self.image_input)} · "
-            f"生图 {state(self.image_generation)} · 工具 {state(self.tools)}"
+            context = t("models.max_input", context=context, limit=self.max_input_tokens)
+        return t(
+            "models.capabilities", context=context, vision=feature(self.image_input),
+            generation=feature(self.image_generation), tools=feature(self.tools),
         )

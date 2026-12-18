@@ -8,16 +8,22 @@ from pathlib import Path
 import httpx
 
 from ..config import Config
+from ..i18n import t
 from ..updater._workflow_helpers import fetch_signed_components_manifest, fetch_signed_gateway_manifest
 from ..updater.io_ops import download_file
 from ..updater.models import parse_semver
 from .context import RouterContext
 
 
+def manual_update_text(cfg: Config) -> str:
+    """The standalone installer only accepts a locally verified signed release."""
+    return t("update.manual", version=cfg.version)
+
+
 def _read_release(cfg: Config) -> tuple[dict[str, str], str]:
     versions: dict[str, str] = {}
     notes = ""
-    base = cfg.release_base_url.rstrip("/")
+    base = cfg.release_base_url.strip().rstrip("/")
     key = cfg.release_public_key_path
     if not base or not key.is_file():
         return versions, notes
@@ -43,6 +49,9 @@ def _read_release(cfg: Config) -> tuple[dict[str, str], str]:
 
 
 async def update_preview(ctx: RouterContext) -> str:
+    if not ctx.config.release_base_url.strip().rstrip("/"):
+        return manual_update_text(ctx.config)
+
     async def local_versions() -> dict[str, str]:
         installed = {"gateway": ctx.config.version}
         try:
@@ -64,18 +73,18 @@ async def update_preview(ctx: RouterContext) -> str:
             return {}, ""
 
     local, (available, notes) = await asyncio.gather(local_versions(), remote_versions())
-    lines = ["组件升级中心", "组件 · 当前版本 → 已验签版本"]
+    lines = [t("update.title"), t("update.columns")]
     for key, label in (("gateway", "Gateway"), ("codex", "Codex"), ("claude", "Claude")):
-        current = local.get(key, "未知")
-        latest = available.get(key, "未验证")
+        current = local.get(key, t("common.unknown"))
+        latest = available.get(key, t("common.unverified"))
         old, new = parse_semver(current), parse_semver(latest)
         suffix = ""
         if old and new:
-            suffix = " · 可更新" if new > old else (" · 已是最新" if new == old else " · 本机较新")
+            suffix = t("update.available") if new > old else (t("update.current") if new == old else t("update.ahead"))
         lines.append(f"{label} · {current} → {latest}{suffix}")
     if len(available) < 3:
-        lines.append("部分清单不可用，请检查网络与发布公钥，或运行 /diagnose。")
+        lines.append(t("update.unavailable"))
     if notes:
-        lines.extend(["", "Gateway 更新说明", notes])
-    lines.extend(["", "一键升级依次更新三个组件，各自备份和回滚。配置模板另用 /syncconfig。"])
+        lines.extend(["", t("update.notes"), notes])
+    lines.extend(["", t("update.help")])
     return ctx.sanitizer.sanitize("\n".join(lines))

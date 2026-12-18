@@ -135,10 +135,12 @@ class ArtifactStore:
                 ).fetchone()
             if row is None:
                 return None
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE artifacts SET status='SENDING', error=NULL WHERE id=?",
                 (int(row["id"]),),
             )
+            if cursor.rowcount != 1:
+                return None
             result: dict[str, Any] = dict(row)
             result["status"] = "SENDING"
             result["error"] = None
@@ -155,10 +157,28 @@ class ArtifactStore:
     ) -> None:
         delivered_at = int(time.time()) if status == "DELIVERED" else None
         with self.db.transaction() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 "UPDATE artifacts SET status=?, error=?, delivered_at=? WHERE id=?",
                 (status, error, delivered_at, artifact_id),
             )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Artifact state was not recorded")
+
+    def record_delivery_issue(self, artifact_id: int, error: str, *, uncertain: bool) -> bool:
+        """Do not downgrade a committed delivery if the caller saw a late write error."""
+        with self.db.transaction() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE artifacts SET status=?, error=?, delivered_at=NULL
+                WHERE id=? AND status='SENDING'
+                """,
+                ("UNKNOWN" if uncertain else "FAILED", error, artifact_id),
+            )
+            if cursor.rowcount == 1:
+                return True
+            if conn.execute("SELECT 1 FROM artifacts WHERE id=? AND status='SENDING'", (artifact_id,)).fetchone():
+                raise RuntimeError("Artifact state was not recorded")
+            return False
 
     async def aset_state(
         self,
@@ -275,10 +295,15 @@ class ArtifactStore:
 
     def begin_part_attempt(self, artifact_id: int, number: int) -> None:
         with self.db.transaction() as conn:
-            conn.execute(
-                "UPDATE artifact_parts SET attempts=attempts+1 WHERE artifact_id=? AND number=?",
+            cursor = conn.execute(
+                """
+                UPDATE artifact_parts SET attempts=attempts+1
+                WHERE artifact_id=? AND number=? AND message_id IS NULL AND file_id IS NULL
+                """,
                 (artifact_id, number),
             )
+            if cursor.rowcount != 1:
+                raise RuntimeError(t("runtime.part_integrity"))
 
     async def abegin_part_attempt(self, artifact_id: int, number: int) -> None:
         await self.db.run(self.begin_part_attempt, artifact_id, number)
@@ -291,7 +316,7 @@ class ArtifactStore:
         file_id: str,
     ) -> None:
         with self.db.transaction() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 """
                 UPDATE artifact_parts
                 SET message_id=?, file_id=?
@@ -299,6 +324,8 @@ class ArtifactStore:
                 """,
                 (message_id, file_id, artifact_id, number),
             )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Artifact receipt was not recorded")
 
     async def aacknowledge_part(
         self,

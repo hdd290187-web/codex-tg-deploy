@@ -6,6 +6,7 @@ import contextlib
 import errno
 import inspect
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -145,6 +146,16 @@ def _thread_kwargs(fn: Any, topic_id: int | None) -> dict[str, Any]:
         if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "message_thread_id":
             return {"message_thread_id": int(topic_id)}
     return {}
+
+
+@contextlib.contextmanager
+def _persist_receipt() -> Iterator[None]:
+    """A local write failure after Telegram accepted a file cannot justify a blind resend."""
+    try:
+        yield
+    except Exception:
+        # Do not expose database details or Telegram responses in the failure notice.
+        raise TelegramDeliveryUncertain(t("runtime.uncertain")) from None
 
 
 class DeliveryService:
@@ -392,12 +403,18 @@ class DeliveryService:
             doc = result.get("document") if isinstance(result, dict) else None
             msg_id = result.get("message_id") if isinstance(result, dict) else None
             file_id = doc.get("file_id") if isinstance(doc, dict) else None
-            if not msg_id or not file_id:
+            if (
+                not isinstance(msg_id, int)
+                or isinstance(msg_id, bool)
+                or msg_id <= 0
+                or not isinstance(file_id, str)
+                or not file_id.strip()
+            ):
                 raise TelegramDeliveryUncertain(t("runtime.no_receipt"))
-            self.storage.artifacts.acknowledge_part(
-                int(item["id"]), int(part["number"]), int(msg_id), str(file_id)
-            )
-        self.storage.artifacts.set_state(int(item["id"]), "DELIVERED")
+            with _persist_receipt():
+                self.storage.artifacts.acknowledge_part(int(item["id"]), int(part["number"]), msg_id, file_id)
+        with _persist_receipt():
+            self.storage.artifacts.set_state(int(item["id"]), "DELIVERED")
 
     async def delivery_worker(self) -> None:
         """Continuously claim and deliver queued artifacts across all authorized chats/topics."""
@@ -424,14 +441,20 @@ class DeliveryService:
                 with lock, workspace_scope(self.storage, key):
                     await self.deliver_artifact(item)
             except asyncio.CancelledError:
-                self.storage.artifacts.set_state(
-                    int(item["id"]), "UNKNOWN", t("runtime.uncertain")
-                )
+                # Preserve cancellation even if SQLite is unavailable. Restart recovers SENDING.
+                with contextlib.suppress(Exception):
+                    self.storage.artifacts.record_delivery_issue(int(item["id"]), t("runtime.uncertain"), uncertain=True)
                 raise
             except Exception as exc:
-                state = "UNKNOWN" if isinstance(exc, TelegramDeliveryUncertain) else "FAILED"
-                detail = self.sanitizer.sanitize(str(exc))[:400]
-                self.storage.artifacts.set_state(int(item["id"]), state, detail)
+                uncertain = isinstance(exc, TelegramDeliveryUncertain)
+                detail = type(exc).__name__ if isinstance(exc, sqlite3.Error) else self.sanitizer.sanitize(str(exc))[:400]
+                try:
+                    recorded = self.storage.artifacts.record_delivery_issue(int(item["id"]), detail, uncertain=uncertain)
+                except Exception:
+                    # Let the supervisor restart and recover the claim without logging raw database errors.
+                    raise RuntimeError("Could not persist the file delivery outcome") from None
+                if not recorded:
+                    continue
                 target_chat = int(item["chat_id"])
                 if self.is_authorized_delivery_chat(target_chat) and self._destination_matches(item):
                     raw_topic = item.get("topic_id")
@@ -440,7 +463,12 @@ class DeliveryService:
                     with workspace_scope(self.storage, key), contextlib.suppress(Exception):
                         await self.telegram.send(
                             target_chat,
-                            t("runtime.delivery_issue", number=item["id"], state=t("runtime.file_unknown" if state == "UNKNOWN" else "runtime.file_failed"), detail=detail),
+                            t(
+                                "runtime.delivery_issue",
+                                number=item["id"],
+                                state=t("runtime.file_unknown" if uncertain else "runtime.file_failed"),
+                                detail=detail,
+                            ),
                             **send_kwargs,
                         )
 

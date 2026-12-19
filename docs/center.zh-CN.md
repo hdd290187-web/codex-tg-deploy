@@ -119,45 +119,117 @@ curl -sS -o /dev/null -w '%{http_code}\n' "$BASE/releases/release-private.pem"  
 
 ## 4. 升级与恢复
 
-整个维护窗口内关闭公开访问，等现有安装与组件任务结束。操作前备份密钥、环境、签名制品和数据。在已审阅的新源码目录运行命令。源码摘要变化时，脚本会建立新版本目录，暂停当前正在运行的触发器。队列、定时检查或初始化服务仍在工作时会拒绝切换。随后停止 Web，将离线快照存入 `backups/`，安装单元，切换 `current` 并等待本地健康检查。新服务启动失败时会尝试恢复原代码、数据库和生效的组件清单及签名。切换或恢复成功后仅重启先前运行的触发器，开机启用状态不变。已启用但已停止的定时器仍保持停止。恢复失败时保持全部写入进程离线。
+### 切换前核对新旧网关版本
+
+以下流程适用于已有签名下载通道的受管 4.x 部署中心。整个维护窗口内关闭公开访问，**包括静态下载**。等待安装和组件任务结束，记录两个触发器的状态后暂停它们，同时暂停其他发布和清理任务。备份密钥、环境、数据库及完整的 `releases/` 目录。在已审阅的目标源码根目录用同一个 Bash 会话逐步执行。任何命令失败或摘要不符都要停止。首次发布按第 2 节操作。
+
+中心快照关联保留的代码、数据库和生效的组件清单及签名。**升级和回滚都不会替你切换网关下载版本。** `center_host.py check` 使用当前安装的中心工具检查 `latest.json`。例如白名单增加 `LICENSE` 和 `THIRD_PARTY_NOTICES.md` 后，两代签名均有效的包也可能无法通过对方的严格检查。
 
 ```bash
-sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight
+D=/opt/codex-deploy
+sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight &&
+PREVIOUS=$(readlink -e "$D/current") &&
+"$PREVIOUS/.venv/bin/python" -I -B "$PREVIOUS/release-tools/release.py" verify --require-runtime \
+  --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+记录 `PREVIOUS` 解析出的实际目录并保留其中的虚拟环境，保存验签输出中的归档名、大小和 SHA-256。把 `OLD_GW` 设为已核验归档名中的网关版本 `X.Y.Z`，它可能与中心的 `VERSION` 不同。保留对应版本的压缩包、清单和签名供回退使用。
+
+把 `TARGET_ROOT` 设为已审阅的目标中心源码目录，把 `NEXT_GW` 设为计划提供的网关版本，把 `TARGET_PY` 设为已安装目标中心锁定依赖的可信 Python，把 `TARGET_KEYS` 设为 root 控制的现有签名密钥目录，把 `STAGE_RELEASES` 设为新的非公开目录。必须调用**目标源码自带的** `release-tools/release.py`。给另一份工具传 `--project-root` 仍会使用那份工具自己的白名单。
+
+- **已有版本。** 对照已批准的发布记录核实签名包的大小和 SHA-256。仅凭版本相同或格式检查通过，无法确认是同一份制品。同名不同内容时立即停止。`release` 拒绝覆盖版本化文件。请在已审阅的源码中分配未占用的更高版本号并重新构建，切勿改名、删除或替换已有三件套。
+- **新版本。** 授权签名人员用目标工具在新的非公开目录生成三份带版本的文件。`release` 会立即切换该目录的 `latest`。先在该目录严格核验清单和签名，再只把三份带版本的文件作为普通文件复制到 `$D/releases`。目标已存在时立即停止，保留当前两份 `latest` 文件不动。
+
+```bash
+TARGET_ROOT=/srv/reviewed/codex-tg-target
+TARGET_PY=/srv/reviewed/codex-tg-target/.venv/bin/python
+TARGET_KEYS="$D/keys"
+STAGE_RELEASES="$D/.staged-releases-${NEXT_GW:?}"
+test ! -e "$STAGE_RELEASES"
+sudo -u codex-deploy-sync mkdir -m 0700 "$STAGE_RELEASES"
+sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" release --version "$NEXT_GW"   --project-root "$TARGET_ROOT" --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
+sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" verify --require-runtime --version "$NEXT_GW"   --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
+for name in "codex-tg-${NEXT_GW}.tar.gz" "codex-tg-${NEXT_GW}.json" "codex-tg-${NEXT_GW}.json.sig"; do
+  test ! -e "$D/releases/$name"
+  sudo -u codex-deploy-sync install -m 0644 "$STAGE_RELEASES/$name" "$D/releases/$name"
+done
+```
+
+
+即使打算沿用当前网关，也要在最终目录按**指定版本**预检。将输出的归档名、大小、摘要与已批准的签名制品记录比对。若失败，保留当前配套版本，先解决不一致再升级。
+
+```bash
+"${TARGET_PY:?}" -I -B release-tools/release.py verify --require-runtime --version "${NEXT_GW:?}" \
+  --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+### 先升级中心，再切换下载通道
+
+`preflight` 和 `upgrade` 会按 `X.Y.Z` 的三个数字逐项比较已安装版本和候选源码的 `VERSION`。若版本较旧或无法识别，脚本会在创建新环境或停服前拒绝操作。同版本的源码摘要有变化时可以更新。恢复较早版本必须用 `rollback` 指定匹配的代码和数据库快照，并显式传入 `--accept-data-loss`。
+
+```bash
 sudo /usr/bin/python3 -I -B release-tools/center_host.py upgrade
-sudo nginx -t && sudo systemctl reload nginx
+```
+
+队列、定时检查或初始化服务仍在工作时，维护工具会拒绝切换。它会停止 Web，在 `backups/` 下保存数据库快照，安装服务单元，切换 `current` 并等待本机健康检查。将输出的 `SNAPSHOT_ID` 与 `PREVIOUS`、`OLD_GW` 一起记录。启动失败时，工具会尝试恢复原代码、数据库和生效的组件清单及签名。先核实实际运行的中心，再决定如何处理通道。恢复失败时保持所有写入进程离线。
+
+确认 `current` 指向目标中心。需要更换网关下载版本时，用刚安装的中心工具执行下列命令。已核验的通道与目标一致时跳过激活。
+
+```bash
+sudo -u codex-deploy-sync "$D/current/.venv/bin/python" -I -B "$D/current/release-tools/release.py" \
+  activate --require-runtime --version "${NEXT_GW:?}" --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+### 开放前复核当前配套版本
+
+切换或回退后都要执行以下检查。这里省略 `--version`，让工具将当前清单和独立签名与对应的版本化文件逐一核对。
+
+```bash
+D=/opt/codex-deploy
+PY="$D/current/.venv/bin/python"
+TOOLS="$D/current/release-tools"
+"$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases" &&
+"$PY" -I -B "$TOOLS/component_sync_cli.py" verify --json &&
 sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 ```
 
-`preflight` 和 `upgrade` 会按 `X.Y.Z` 的三个数字逐项比较已安装版本和候选源码的 `VERSION`。若版本较旧或无法识别，脚本会在创建新环境或停服前拒绝操作。同版本的源码摘要有变化时可以更新。恢复较早版本必须用 `rollback` 指定匹配的代码和数据库快照，并显式传入 `--accept-data-loss`。
+核实网关版本及摘要符合预期，组件返回 `present=true`、`signature_valid=true` 和预期的版本 ID。保持访问受限，重复第 3 节的 Nginx 和 HTTPS 检查。全部通过后再开放流量，并按原记录恢复触发器。维护工具只重启切换时仍处于活动状态的触发器，不改变开机启用状态。手动停止的触发器需手动恢复。
+
+### 恢复原配套版本
 
 完整的 `backups/SNAPSHOT_ID/` 包含 `snapshot.json`、`version`、`deploy.db`，以及捕获时存在的 `deploy.db-wal` 和 `deploy.db-journal`。数据库有 `ACTIVE` 组件记录时，快照顶层还必须有 `components.json` 和 `components.json.sig`。没有 `ACTIVE` 记录时，两份文件都应缺省。格式版本 1 的清单将快照 ID 与保留的代码目录、已验证的源码摘要绑定，记录各文件的大小和 SHA-256，用 `null` 明确标注缺失项。临时索引 `deploy.db-shm` 不封存，由 SQLite 重建。请保留原目录名及全部文件，由 root 私有保管。校验和可以发现文件变化，清单可信度取决于目录保护措施。
 
 `rollback` 会在**停服前**核对清单、保留的代码和 SQLite 数据。替换现有数据前再次检查，自动恢复也走相同的校验流程。SQLite 只打开带有原日志的临时副本，校验完整性、核心表和迁移版本。请为暂存和检查副本预留空间。即使主库完整性检查通过，部分已提交记录仍可能只在 WAL 中。旧快照没有清单、文件缺失或多出、摘要不符时，工具会拒绝恢复。请找回完整原件或使用另行验证的备份。切勿补造清单、丢弃日志或混用不同快照的文件。
 
-升级部署中心不会改变已发布的网关制品。需要分发新网关时单独执行第 2 步。如需在**重新开放流量前**撤销部署中心升级，使用 `upgrade` 输出的快照 ID。
+还原数据库会丢失其后的写入，可能恢复已领取的令牌或旧会话。保持站点离线。如果已经接收过新请求，必须先核对这些记录。密钥、环境、Nginx 和完整的 `releases/` 目录应另做加密备份。升级快照从该目录中仅复制生效的组件清单和签名。不要让旧代码直接打开已迁移的新数据库。
+
+重新开放流量前，如需回退，取出原先记录的 `$D/versions` 下的 `PREVIOUS` 目录、`OLD_GW` 和配套的 `SNAPSHOT_ID`。先用**保留的旧中心**工具严格核验旧网关，并与原摘要比对。无法确认配套时立即停止。
+
+```bash
+D=/opt/codex-deploy
+"${PREVIOUS:?}/.venv/bin/python" -I -B "$PREVIOUS/release-tools/release.py" \
+  verify --require-runtime --version "${OLD_GW:?}" --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+用已审阅的新版维护工具恢复中心与数据库。只有恢复出的目录与记录一致，才调用恢复后的中心工具回切下载通道。随后按“开放前复核当前配套版本”重新检查，并核对原摘要。仅数据库恢复成功还不能开放访问。任一步骤失败时保持入口关闭，分别核实 `current` 和签名通道。
 
 ```bash
 sudo /usr/bin/python3 -I -B release-tools/center_host.py rollback \
-  --snapshot SNAPSHOT_ID --accept-data-loss
-sudo nginx -t && sudo systemctl reload nginx
-sudo /usr/bin/python3 -I -B release-tools/center_host.py check
+  --snapshot "${SNAPSHOT_ID:?}" --accept-data-loss &&
+test "$(readlink -e "$D/current")" = "${PREVIOUS:?}" &&
+sudo -u codex-deploy-sync "$D/current/.venv/bin/python" -I -B "$D/current/release-tools/release.py" \
+  activate --require-runtime --version "${OLD_GW:?}" --keys-dir "$D/keys" --release-dir "$D/releases"
 ```
 
 若恢复到由路径和定时器共用一个 `sync` 服务的旧版本，本版维护工具会继续分离两个入口。安装的队列服务带 `sync --no-empty-check`，只有受定时器状态约束的服务使用旧版的裸 `sync`。保留的旧源码不变。后续维护仍使用已审阅的新版 `center_host.py`，手动消费时启动队列服务。旧版 CLI 直接运行 `sync` 仍可能检查上游。
 
-还原数据库会丢失其后的写入，可能恢复已领取的令牌或旧会话。保持站点离线。如果已经接收过新请求，必须先核对这些记录。密钥、环境、Nginx 和完整的 `releases/` 目录应另做加密备份。升级快照从该目录中仅复制生效的组件清单和签名。不要让旧代码直接打开已迁移的新数据库。
+### 仅切换网关下载通道
 
-`verify --require-runtime` 和 `activate --require-runtime` 会检查当前白名单、文件权限、Python 语法、双语资源、依赖版本和模板公钥。历史版本的白名单如有差异，可用普通 `verify` 核对签名和哈希。请为回退保留与之匹配的部署中心代码。
+`verify --require-runtime` 和 `activate --require-runtime` 会检查所选工具的白名单、文件权限、Python 语法、双语资源、依赖版本和模板公钥。普通 `verify` 可核对历史签名与哈希，无法确认运行时兼容性。切勿去掉 `--require-runtime` 强行切换。
 
-如需切换网关下载版本，选择兼容且已签名的旧 **4.x** 版本。该操作只改变部署中心提供的版本，不会自动降级现有网关。组件版本可在启用 `.path` 后从 Web 历史记录单独回退。
+若只切换到兼容的已签名 4.x 版本，保持中心不变，关闭下载，用当前中心的工具按上述步骤核验指定版本、激活并复核当前通道。这只改变后续下载版本，不会自动降级现有网关。组件版本可在启用 `.path` 后从 Web 历史记录单独回退。
 
-```bash
-sudo -u codex-deploy-sync "$PY" -I -B "$TOOLS/release.py" activate --require-runtime --version X.Y.Z \
-  --keys-dir "$D/keys" --release-dir "$D/releases"
-"$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases"
-```
-
-`latest.json` 与独立签名分别原子替换。切换时跨越两个版本的请求可能拿到不匹配的文件。应拒绝验签失败的结果，切换完成后重新获取整对文件。突然断电时，先保持站点离线，确认有无发布进程，再检查 `.gateway-release.lock` 和 `.gateway-*`。保留恢复文件，用 `verify --version X.Y.Z` 验证完整版本。只有确认发布进程已退出，才能清理遗留的空锁目录。用 `activate` 重建当前指针。先执行 `prune_releases.py --release-dir "$D/releases"` 预览清理范围，确认没有正在发布的制品，暂停触发器、定时器并等签名任务结束，再考虑 `--apply`。另行保留需要回退的历史版本。
+`latest.json` 与独立签名分别原子替换。切换时跨越两个版本的请求可能拿到不匹配的文件。应拒绝验签失败的结果，切换完成后重新获取整对文件。突然断电时，先保持站点离线，确认有无发布进程，再检查 `.gateway-release.lock` 和 `.gateway-*`。保留恢复文件，用 `verify --require-runtime --version X.Y.Z` 验证完整版本。只有确认发布进程已退出，才能清理遗留的空锁目录。用配套工具的 `activate --require-runtime --version X.Y.Z` 重建当前指针。先执行 `prune_releases.py --release-dir "$D/releases"` 预览清理范围，确认没有正在发布的制品，暂停触发器、定时器并等签名任务结束，再考虑 `--apply`。另行保留需要回退的历史版本。
 
 ## 迁移 v3 部署中心
 

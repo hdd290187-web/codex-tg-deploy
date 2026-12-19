@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import html
 import json
 import os
@@ -128,8 +129,14 @@ class Project:
             self.errors.append(f"pyproject.toml: expected [project] version {version}")
         # The Gateway also ships alone. Its copy must track the top-level terms.
         license_text = self.read("LICENSE")
-        if not license_text.startswith("MIT License\n\nCopyright (c) ") or self.read("gateway/LICENSE") != license_text:
-            self.errors.append("LICENSE: expected the same MIT license in gateway/LICENSE")
+        try:
+            approved = literal(ast.parse(self.read(f"{RELEASE}/release_fs.py")), "MIT_SHA256")
+        except SyntaxError:
+            approved = None
+        if (not license_text.startswith("MIT License\n\nCopyright (c) ")
+                or self.read("gateway/LICENSE") != license_text
+                or hashlib.sha256(license_text.encode("utf-8")).hexdigest() != approved):
+            self.errors.append("LICENSE: expected the complete reviewed MIT license in LICENSE and gateway/LICENSE")
         for notice in ("THIRD_PARTY_NOTICES.md", "gateway/THIRD_PARTY_NOTICES.md"):
             if not self.read(notice).strip():
                 self.errors.append(f"{notice}: missing distribution notices")

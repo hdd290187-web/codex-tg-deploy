@@ -119,45 +119,116 @@ With the official provider selected, leaving its key blank preserves the current
 
 ## 4. Upgrade and recover
 
-Close public access for the entire maintenance window. Drain installs and component jobs. Back up keys, environment, signed artifacts and data before changing anything. Run from the new reviewed checkout. A new source digest creates a new version directory. The helper stops active triggers and refuses to switch while a queue, scheduled or bootstrap worker is busy. It stops Web, takes an offline snapshot under `backups/`, installs the units, switches `current` and waits for local health. On startup failure it attempts to restore the prior code, database and active component pair. Only previously active triggers resume after a successful switch or recovery. Enablement is unchanged. An enabled timer that was stopped stays stopped. Keep all writers offline if recovery fails.
+### Check both Gateway versions before switching
+
+For a managed 4.x center with a signed download channel, close public access **including static downloads** for the whole window. Drain installs and component jobs. Pause other publishers, pruning and both triggers after recording their states. Back up the keys, environment, database and entire `releases/` tree. Work from the reviewed target checkout in one Bash session. Stop on any failed command or unexpected digest. A first publication follows section 2.
+
+The center snapshot covers code, the database and the active component pair. **Neither upgrade nor rollback selects a Gateway archive.** `center_host.py check` uses the running installation’s release tools against `latest.json`. Adding required files such as `LICENSE` and `THIRD_PARTY_NOTICES.md` can make two correctly signed packages incompatible in both directions.
 
 ```bash
-sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight
+D=/opt/codex-deploy
+sudo /usr/bin/python3 -I -B release-tools/center_host.py preflight &&
+PREVIOUS=$(readlink -e "$D/current") &&
+"$PREVIOUS/.venv/bin/python" -I -B "$PREVIOUS/release-tools/release.py" verify --require-runtime \
+  --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+Save the resolved `PREVIOUS` directory, its venv and the verified archive name, size and SHA-256. Set `OLD_GW` to that Gateway’s `X.Y.Z` from the verified name, which can differ from the center’s `VERSION`. Keep the matching versioned archive, manifest and signature for recovery.
+
+Set `TARGET_ROOT` to the reviewed target center checkout, `NEXT_GW` to the intended Gateway version, `TARGET_PY` to a trusted Python with that checkout’s locked center dependencies, `TARGET_KEYS` to the existing root-controlled signing-key directory, and `STAGE_RELEASES` to a new non-served directory. Use the target checkout’s **own** `release-tools/release.py`. Passing `--project-root` to another copy still uses that copy’s allowlist.
+
+- **Existing version.** Compare the signed archive’s size and SHA-256 with the approved release record. A matching version or a successful format check alone cannot identify a build. If content differs, stop. `release` refuses to overwrite versioned files. Assign an unused higher version in the reviewed source and rebuild. Never rename, delete or replace an existing triplet.
+- **New version.** Have the authorized signer use the target tools and create the three versioned files in a fresh, non-served directory. `release` immediately updates `latest` in that directory. Strictly verify the staged pair there, then copy only the three versioned files into `$D/releases` as new regular files. Refuse any existing destination and leave both live `latest` files alone.
+
+```bash
+TARGET_ROOT=/srv/reviewed/codex-tg-target
+TARGET_PY=/srv/reviewed/codex-tg-target/.venv/bin/python
+TARGET_KEYS="$D/keys"
+STAGE_RELEASES="$D/.staged-releases-${NEXT_GW:?}"
+test ! -e "$STAGE_RELEASES"
+sudo -u codex-deploy-sync mkdir -m 0700 "$STAGE_RELEASES"
+sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" release --version "$NEXT_GW"   --project-root "$TARGET_ROOT" --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
+sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" verify --require-runtime --version "$NEXT_GW"   --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
+for name in "codex-tg-${NEXT_GW}.tar.gz" "codex-tg-${NEXT_GW}.json" "codex-tg-${NEXT_GW}.json.sig"; do
+  test ! -e "$D/releases/$name"
+  sudo -u codex-deploy-sync install -m 0644 "$STAGE_RELEASES/$name" "$D/releases/$name"
+done
+
+
+Verify the **named** release in its final directory, even if you intend to keep the current Gateway. Compare the printed archive, size and digest with the approved signed build. On failure leave the active pair unchanged and resolve the mismatch before upgrading.
+
+```bash
+"${TARGET_PY:?}" -I -B release-tools/release.py verify --require-runtime --version "${NEXT_GW:?}" \
+  --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+### Switch the center, then the download channel
+
+`preflight` and `upgrade` compare the installed and candidate `VERSION` numerically as `X.Y.Z`. They reject older or unrecognized versions before staging or stopping services. A changed source digest may refresh the same version. To go back to an older version, use `rollback` with the matching code and database snapshot and `--accept-data-loss`.
+
+```bash
 sudo /usr/bin/python3 -I -B release-tools/center_host.py upgrade
-sudo nginx -t && sudo systemctl reload nginx
+```
+
+The helper refuses to switch while a queue, scheduled or bootstrap worker is busy. It stops Web, snapshots the database under `backups/`, installs units, switches `current` and waits for local health. Record the printed `SNAPSHOT_ID` alongside `PREVIOUS` and `OLD_GW`. If startup fails, it attempts to restore the previous code, database and component pair. Check which center actually runs before doing anything to the channel. If recovery fails, keep all writers offline.
+
+Confirm `current` points to the intended center. If the selected Gateway differs, use its newly installed tools now. Skip activation when the verified channel already matches.
+
+```bash
+sudo -u codex-deploy-sync "$D/current/.venv/bin/python" -I -B "$D/current/release-tools/release.py" \
+  activate --require-runtime --version "${NEXT_GW:?}" --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+### Check the active pair before reopening
+
+Run these checks after a switch **or a rollback**. Omit `--version` here so verification checks the live manifest and detached signature against the versioned files.
+
+```bash
+D=/opt/codex-deploy
+PY="$D/current/.venv/bin/python"
+TOOLS="$D/current/release-tools"
+"$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases" &&
+"$PY" -I -B "$TOOLS/component_sync_cli.py" verify --json &&
 sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 ```
 
-`preflight` and `upgrade` compare the installed and candidate `VERSION` numerically as `X.Y.Z`. They reject older or unrecognized versions before staging or stopping services. A changed source digest may refresh the same version. To go back to an older version, use `rollback` with the matching code and database snapshot and `--accept-data-loss`.
+Confirm the expected Gateway version and digest, `present=true`, `signature_valid=true` and the expected component release ID. Repeat the Nginx and HTTPS checks in section 3 with access still restricted. Only then reopen traffic and restore the recorded trigger states. The helper resumes triggers active at switch time and leaves enablement unchanged. A manually stopped trigger stays stopped until restarted.
+
+### Restore the previous pair
 
 Each completed `backups/SNAPSHOT_ID/` contains `snapshot.json`, `version`, `deploy.db` and any captured `deploy.db-wal` or `deploy.db-journal`. If the database has an `ACTIVE` component release, the snapshot also contains `components.json` and `components.json.sig` at its top level. Without an `ACTIVE` row both files must be absent. The format 1 manifest binds the ID to the retained code directory and its verified source digest. It records each file’s size and SHA-256, with `null` for absent files. The temporary `deploy.db-shm` index is always excluded and rebuilt by SQLite. Keep the original directory name and the entire set together, root-owned and private. The checksums detect changes. Trust in the manifest depends on protecting the directory.
 
 `rollback` verifies the manifest, retained code and SQLite contents **before stopping services**. The restore path rechecks the files before replacing live data, including during automatic recovery. SQLite opens only disposable copies, with the captured journals, and checks integrity, core tables and the migration version. Allow space for staging and temporary copies. A main database can pass an integrity check and still lack committed rows held in the WAL. An unsealed legacy snapshot, a missing or extra file, or a digest mismatch blocks recovery. Retrieve the intact original or a separately verified backup. Never manufacture a manifest, drop a journal or mix files from different snapshots.
 
-Center upgrades preserve published releases. Sign a new Gateway separately in step 2. If you need to undo the center upgrade **before reopening traffic**, use the snapshot ID printed by `upgrade`.
+Restoring an old database discards subsequent writes and may revive spent installer tokens or sessions. Keep traffic closed and never roll back across accepted requests without reconciling those records. Back up keys, the environment, Nginx and the complete `releases/` tree separately with encryption. Only the active component pair is copied from that tree into the upgrade snapshot. Never point old code at a migrated database without the matching snapshot.
+
+Before reopening traffic, use the recorded `PREVIOUS` directory under `$D/versions`, `OLD_GW` and matching `SNAPSHOT_ID`. First use the **retained** center’s verifier to check the old Gateway against its recorded digest. Stop if the old pair cannot be verified.
+
+```bash
+D=/opt/codex-deploy
+"${PREVIOUS:?}/.venv/bin/python" -I -B "$PREVIOUS/release-tools/release.py" \
+  verify --require-runtime --version "${OLD_GW:?}" --keys-dir "$D/keys" --release-dir "$D/releases"
+```
+
+Use the new reviewed maintenance helper to restore the center and database. Only after the restored directory matches the record, use the restored center’s release tool to repoint the channel. Repeat **Check the active pair before reopening** with the old digest. A successful database restore alone is insufficient. If any step fails, keep access closed and inspect `current` and the signed channel separately.
 
 ```bash
 sudo /usr/bin/python3 -I -B release-tools/center_host.py rollback \
-  --snapshot SNAPSHOT_ID --accept-data-loss
-sudo nginx -t && sudo systemctl reload nginx
-sudo /usr/bin/python3 -I -B release-tools/center_host.py check
+  --snapshot "${SNAPSHOT_ID:?}" --accept-data-loss &&
+test "$(readlink -e "$D/current")" = "${PREVIOUS:?}" &&
+sudo -u codex-deploy-sync "$D/current/.venv/bin/python" -I -B "$D/current/release-tools/release.py" \
+  activate --require-runtime --version "${OLD_GW:?}" --keys-dir "$D/keys" --release-dir "$D/releases"
 ```
 
 When restoring an older version that shared a single `sync` worker, this helper keeps the two triggers separate. It installs the queue worker with `sync --no-empty-check` and reserves that version’s bare `sync` for the guarded timer service. The retained source stays unchanged. Use the new reviewed `center_host.py` for subsequent maintenance and start the queue service for manual consumption. An old CLI may still check upstream on bare `sync`.
 
-Restoring an old database discards subsequent writes and may revive spent installer tokens or sessions. Keep traffic closed and never roll back across accepted requests without reconciling those records. Back up keys, the environment, Nginx and the complete `releases/` tree separately with encryption. Only the active component pair is copied from that tree into the upgrade snapshot. Never point old code at a migrated database without the matching snapshot.
+### Change only the Gateway download channel
 
-`verify --require-runtime` and `activate --require-runtime` enforce the current file list, modes, Python syntax, catalog pairs, dependency pins and template public key. Use plain `verify` for a historical signature and hash check when the file list has changed. Keep the matching center code available for rollback.
+`verify --require-runtime` and `activate --require-runtime` enforce the selected tool’s file list, modes, Python syntax, catalog pairs, dependency pins and template public key. Plain `verify` can authenticate historical bytes but cannot establish runtime compatibility. Never drop `--require-runtime` to force a switch.
 
-To repoint the Gateway download channel, use a compatible previous signed **4.x** archive. This changes what the center serves. It does not downgrade running Gateways. Roll back component versions independently via the Web history after enabling the path unit.
+For a compatible signed 4.x release, keep the center in place. Use its tools for the named precheck, activation and active checks above, with downloads closed. This changes future downloads without downgrading installed Gateways. Roll back component versions independently via the Web history after enabling the path unit.
 
-```bash
-sudo -u codex-deploy-sync "$PY" -I -B "$TOOLS/release.py" activate --require-runtime --version X.Y.Z \
-  --keys-dir "$D/keys" --release-dir "$D/releases"
-"$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases"
-```
-
-`latest.json` and its detached signature are individually replaced. Two requests spanning a switch can observe different versions. Retry both files together after the switch and always reject an invalid pair. On a power loss keep the site offline. Check for an active writer before inspecting `.gateway-release.lock` and `.gateway-*`. Preserve recovery files, verify a complete version with `verify --version X.Y.Z`, and only clear a stale empty lock after confirming no writer is running. Use `activate` to repair the pointers. Preview retention with `prune_releases.py --release-dir "$D/releases"`. Stop publishing, the path, the timer and any running worker before `--apply`. Preserve rollback versions separately.
+`latest.json` and its detached signature are individually replaced. Two requests spanning a switch can observe different versions. Retry both files together after the switch and always reject an invalid pair. On a power loss keep the site offline. Check for an active writer before inspecting `.gateway-release.lock` and `.gateway-*`. Preserve recovery files, verify a complete version with `verify --require-runtime --version X.Y.Z`, and only clear a stale empty lock after confirming no writer is running. Use `activate --require-runtime --version X.Y.Z` with the matching tools to repair the pointers. Preview retention with `prune_releases.py --release-dir "$D/releases"`. Stop publishing, the path, the timer and any running worker before `--apply`. Preserve rollback versions separately.
 
 ## Migrate a v3 center
 

@@ -36,9 +36,9 @@ SOFTWARE.
 
 ## Dependencies · 依赖
 
-The [Gateway](gateway/requirements.lock), [Deployment Center](requirements-center.lock), [alternate center requirements](deployment-center/requirements.txt) and [development tools](requirements-dev.lock) declare versions separately. The table groups the package licenses checked on 2026-12-18. It covers explicit requirements. Different target systems, optional tools and transitive dependencies can add components and notices.
+The [Gateway](gateway/requirements.lock), [Deployment Center](requirements-center.lock), [alternate center requirements](deployment-center/requirements.txt) and development tools (`requirements-dev.lock` in the source tree only) declare versions separately. The table groups the package licenses checked on 2026-12-18. It covers explicit requirements. Different target systems, optional tools and transitive dependencies can add components and notices.
 
-网关、部署中心、另一份部署中心依赖文件及开发工具分别声明版本。下表按 2026-12-18 核对的显式依赖划分许可。不同平台、可选工具和间接依赖可能带来额外组件及声明。
+网关、部署中心、另一份部署中心依赖文件及开发工具分别声明版本。开发依赖锁 `requirements-dev.lock` 仅随完整源码提供。下表按 2026-12-18 核对的显式依赖划分许可。不同平台、可选工具和间接依赖可能带来额外组件及声明。
 
 | License / 许可 | Packages / 包名 |
 | --- | --- |

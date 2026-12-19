@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from release_fs import check_path, linked, read_file
+from release_fs import check_license, check_path, linked, read_file
 from release_i18n import ToolError
 
 FILES = frozenset(read_file(Path(__file__).with_name("gateway-files.txt")).decode("ascii").splitlines())
@@ -150,6 +150,8 @@ def gateway_files(root: Path, version: str) -> dict[str, bytes]:
 
 
 def _validate_sources(files: dict[str, bytes]) -> None:
+    if "LICENSE" in files:
+        check_license(files["LICENSE"], "LICENSE")
     validate_locales(files)
     sdk_pin(files["requirements.lock"])
     for name, data in files.items():

@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import tempfile
 from pathlib import Path
 
 from release_i18n import ToolError
+
+# Pin the reviewed MIT text, including the copyright line. Sources use LF in archives.
+MIT_SHA256 = "4acc6670ba8cc8e409f48edc2b837cc85fc8e4709abb90c2388000a94304c5bc"
+
+
+def check_license(content: bytes, path: Path | str) -> None:
+    if hashlib.sha256(content).hexdigest() != MIT_SHA256:
+        raise ToolError("file.invalid", path=path)
 
 
 def linked(info: os.stat_result) -> bool:

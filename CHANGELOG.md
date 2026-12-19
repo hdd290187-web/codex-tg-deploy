@@ -23,7 +23,7 @@ All notable changes to this project are documented in this file.
 - Check recovery files and database integrity before rolling back. Separate a signed release publisher from the Web service and from unprivileged upstream compatibility probes.
 - Preserve existing engine bindings on reinstall when credentials are omitted. Explicit deactivation requires a separate choice. Keep upload limits and existing group batches. Managed configuration backups now include template merge bases. During the first migration, old root-owned template caches stay in the protected snapshot.
 - Require confirmation when a file might already have been delivered. Reconcile interrupted component switches and validate the active signed pair and SQLite WAL before restoring the center.
-- Check the local queue before a full-access grant. Review [workspace sandbox prerequisites](docs/offline-flow.md) on Ubuntu 24.04 before relying on command execution.
+- Check the local queue before a full-access grant. On Ubuntu 24.04, check the workspace sandbox prerequisites in `docs/offline-flow.md` in the source tree before relying on command execution.
 - Defer Telegram polling, task dispatch and file delivery until the host commits a Gateway switch. An automatic rollback can then start the restored service without first confirming new messages.
 
 ### 中文摘要
@@ -32,9 +32,12 @@ All notable changes to this project are documented in this file.
 
 **从 2.4.x 或 3.2.0 迁移。** 旧版 `/update` 无法完成首次 4.0 非 root 迁移。请先在主机已信任的部署中心沿用原签名密钥，发布 4.0 网关和配套组件。核对原发布源和主机上固定的发布公钥。机主需下载并审阅中心渲染的 `migrate-v3.sh`，将同一份文件保存到原主机，在维护窗口内执行 `sudo bash /root/migrate-v3.sh`。自定义数据库路径和上传目录需要手动迁移。脚本成功后即切换到目标版本，请用 `/status` 核对。受管 4.x 生效后才可用 `/update` 进行后续升级。
 
-覆盖安装时，留空凭据会保留现有引擎绑定，停用需单独选择。迁移时保留上传限制和旧群组批次。受管配置备份会保存模板合并基线。首次迁移时，原 root 账户的模板缓存留在受保护的快照中。文件回执不确定时须确认后再发。部署中心恢复前会核对 SQLite 预写日志和已签名的组件清单，重启后会检查未完成的切换。开启全权前增加本地队列检查。Ubuntu 24.04 请先核对[工作区沙箱前提](docs/offline-flow.zh-CN.md)。
+覆盖安装时，留空凭据会保留现有引擎绑定，停用需单独选择。迁移时保留上传限制和旧群组批次。受管配置备份会保存模板合并基线。首次迁移时，原 root 账户的模板缓存留在受保护的快照中。文件回执不确定时须确认后再发。部署中心恢复前会核对 SQLite 预写日志和已签名的组件清单，重启后会检查未完成的切换。开启全权前增加本地队列检查。Ubuntu 24.04 请先核对源码中 `docs/offline-flow.zh-CN.md` 列出的工作区沙箱前提。
 
-[English migration and recovery](docs/operations.md) · [中文迁移与恢复](docs/operations.zh-CN.md) · [Installation test matrix](tests/installer_matrix/README.md)
+In the full source tree · 完整源码中的参考文件
+
+- Migration and recovery · 迁移与恢复 — `docs/operations.md`, `docs/operations.zh-CN.md`
+- Installation test matrix · 安装测试矩阵 — `tests/installer_matrix/README.md`
 
 ## [3.2.0] - 2026-12-12
 
@@ -81,7 +84,7 @@ All notable changes to this project are documented in this file.
 
 ### In-Place `v2.4.1` → `v3.1.1` Credential-Preserving Migration (`migrate-v3.sh`)
 - **Zero-Reentry In-Place Migration Script (`installer/migrate-v3.sh`) & Config Upgrade Engine (`gateway/codex_tg/updater/migrate_helper.py`)**:
-  - Added a standalone in-place migration script hosted publicly by Deployment Center (historical download-and-execute instructions retired, see the [reviewed migration procedure](installer/README.md)) so existing overseas direct-connect `v2.4.x` VPS installations can upgrade directly to `v3.x` without rebinding the Telegram Bot or re-entering relay API keys.
+  - Added a standalone in-place migration script hosted publicly by Deployment Center (historical download-and-execute instructions retired, see the reviewed migration procedure in the source file `installer/README.md`) so existing overseas direct-connect `v2.4.x` VPS installations can upgrade directly to `v3.x` without rebinding the Telegram Bot or re-entering relay API keys.
   - Added read-only pre-flight guards (root/arch/Python 3.10+, existing install verification, `v3.x` idempotency guard advising `/update` unless `--force`, and proxy-stripped direct reachability probes to Telegram API & `latest.json` that abort with zero disk mutations on unreachable networks).
   - Implemented `0700` pre-mutation cold backup (managed files, legacy proxy units/directories, SQLite online `.backup()` + post-stop byte-level snapshot), Ed25519 signature verification against the host's `/etc/codex-tg-release.pub`, SHA-256 verified Codex SDK/CLI & Claude Code CLI installation prior to selftest, `/etc/codex-tg-config.pub` provisioning, lossless config upgrades (`migrate_helper.py` preserving credentials while stripping proxy/Mihomo/Tavily/Adapter vars, recovering real upstream `base_url` from `credentials.json` when `config.toml` pointed at `127.0.0.1`, removing deprecated `multi_agent` / `1050000` / `850000` / `supports_websockets = false`, migrating `modelSettings.effortLevel`), and full byte-for-byte atomic rollback on any failure.
 - **Idempotent SQLite Schema Migration `v5` (`v5_backfill_legacy_chat_workspaces`)**:

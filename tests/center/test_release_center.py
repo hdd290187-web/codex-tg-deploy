@@ -228,6 +228,88 @@ def test_staged_center_imports_from_an_isolated_checkout(tmp_path: Path, monkeyp
         assert "显示帮助并退出" in help_text
 
 
+def test_signed_gateway_channel_must_match_the_center_across_rollback(tmp_path: Path, key_material: KeyMaterial) -> None:
+    """Two center CLIs, one signer and one retained history. No historical checkout is needed."""
+    previous, target = tmp_path / "previous", tmp_path / "target"
+    live, staged = tmp_path / "releases", tmp_path / "offline"
+    keys = key_material.release_public.parent
+    _, material = center_source.source_files(ROOT)
+    # Reproduce the earlier file set without patching the verifier or the signing code.
+    notices = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
+    for center, version in ((previous, "4.0.0"), (target, "4.0.1")):
+        for name, payload in material.items():
+            if not name.startswith(("release-tools/", "gateway/")):
+                continue
+            if center == previous:
+                if name.removeprefix("gateway/") in notices:
+                    continue
+                if name == "release-tools/gateway-files.txt":
+                    payload = ("\n".join(sorted(gateway_archive.FILES - notices)) + "\n").encode("ascii")
+            path = center / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        (center / "VERSION").write_bytes((version + "\n").encode("ascii"))
+
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "PATH", "WINDIR") if k in os.environ}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path), TMPDIR=str(tmp_path))
+
+    def cli(center: Path, *args: str, directory: Path = live, error: str = "") -> None:
+        result = subprocess.run(
+            [
+                sys.executable, "-IB", str(center / "release-tools/release.py"), *args, "--locale", "en",
+                "--keys-dir", str(keys), "--release-dir", str(directory),
+            ],
+            cwd=tmp_path, env=env, capture_output=True, encoding="utf-8", timeout=30,
+        )
+        assert result.returncode == (1 if error else 0), result.stderr or result.stdout
+        if error:
+            assert error in result.stderr
+
+    def channel() -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in live.iterdir()}
+
+    cli(previous, "release", "--version", "4.0.0", "--skip-tests")
+    cli(previous, "verify", "--require-runtime")
+    original = channel()
+    conflict = i18n.text("file.exists", "en", path=live / "codex-tg-4.0.0.tar.gz")
+    cli(target, "release", "--version", "4.0.0", "--skip-tests", error=conflict)
+    assert channel() == original
+
+    # Publishing changes latest in the specified directory. Stage away from live downloads.
+    cli(target, "release", "--version", "4.0.1", "--skip-tests", directory=staged)
+    key_material.release_private.unlink()
+    key_material.config_private.unlink()
+    cli(target, "verify", "--require-runtime", directory=staged)
+    assert channel() == original
+    for suffix in ("tar.gz", "json", "json.sig"):
+        name = f"codex-tg-4.0.1.{suffix}"
+        with (live / name).open("xb") as handle:
+            handle.write((staged / name).read_bytes())
+    retained = channel()
+
+    for current, destination, active, wanted in (
+        (previous, target, "4.0.0", "4.0.1"),
+        (target, previous, "4.0.1", "4.0.0"),
+    ):
+        before = channel()
+        # Both signatures are valid. Strict preflight must distinguish the two layouts.
+        cli(destination, "verify")
+        mismatch = i18n.text("release.invalid", "en", path=f"codex-tg-{active}.tar.gz")
+        cli(destination, "verify", "--require-runtime", error=mismatch)
+        wrong = i18n.text("release.invalid", "en", path=f"codex-tg-{wanted}.tar.gz")
+        cli(current, "activate", "--require-runtime", "--version", wanted, error=wrong)
+        cli(destination, "verify", "--require-runtime", "--version", wanted)
+        assert channel() == before
+        cli(destination, "activate", "--require-runtime", "--version", wanted)
+        cli(destination, "verify", "--require-runtime")
+        assert channel() == {
+            **retained,
+            "latest.json": retained[f"codex-tg-{wanted}.json"],
+            "latest.json.sig": retained[f"codex-tg-{wanted}.json.sig"],
+        }
+    assert original.items() <= channel().items()
+
+
 def test_synthetic_center_signing_and_health_chain(
     tmp_path: Path, key_material: KeyMaterial, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -176,6 +176,22 @@ def test_catalog_fields_checked_before_signing_and_during_runtime_verification(
     assert error.value.key == "file.invalid"
 
 
+def test_incomplete_license_is_rejected_before_signing_and_by_strict_verification(
+    checkout: Path, key_material: KeyMaterial,
+) -> None:
+    files = gateway_archive.gateway_files(checkout, "4.0.0")
+    files["LICENSE"] = files["LICENSE"].split(b"Permission is hereby", 1)[0]
+    (checkout / "gateway/LICENSE").write_bytes(files["LICENSE"])
+    with pytest.raises(ToolError, match="LICENSE"):
+        release.publish("4.0.0", project_root=checkout, keys_dir=key_material.release_private.parent)
+    assert not (checkout / "releases").exists()
+    template = gateway_archive.public_key(key_material.config_public)
+    files.update({"VERSION": b"4.0.0\n", "config-template-public.pem": gateway_archive.pem(template)})
+    raw = gateway_archive.pack(files, release.MAX_ARCHIVE_BYTES)
+    with pytest.raises(ToolError, match="LICENSE"):
+        gateway_archive.verify_runtime(raw, "4.0.0", template)
+
+
 def test_catalog_fields_allow_reordering_repetition_and_escaped_braces() -> None:
     gateway_archive.validate_locales({
         "locales/en.json": b'{"label":"{{example}} {n:,.2f} {name!s} {n:,.2f}"}',

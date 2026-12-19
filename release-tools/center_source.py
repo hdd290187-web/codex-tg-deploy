@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from release_fs import check_path, read_file, write_exclusive
+from release_fs import check_license, check_path, read_file, write_exclusive
 from release_i18n import ToolError
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -86,6 +86,8 @@ def source_files(source: Path, *, historical: bool = False) -> tuple[str, dict[s
             content = read_file(path).replace(b"\r\n", b"\n")
             if b"\x00" in content or re.search(rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----", content):
                 raise ToolError("file.secret", path=path)
+            if name == "LICENSE" and not historical:
+                check_license(content, path)
             if name.endswith(".py"):
                 try:
                     compile(content, name, "exec", dont_inherit=True)

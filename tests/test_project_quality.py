@@ -11,10 +11,12 @@ import tarfile
 import zlib
 from pathlib import Path
 
+import center_source
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-check_project = runpy.run_path(str(SCRIPTS / "check_project.py"))["main"]
+quality = runpy.run_path(str(SCRIPTS / "check_project.py"))
+check_project = quality["main"]
 secret_scan = runpy.run_path(str(SCRIPTS / "secret_scan.py"))
 inspect_bytes = secret_scan["inspect_bytes"]
 Capture = pytest.CaptureFixture[str]
@@ -47,8 +49,10 @@ def project(tmp_path: Path) -> Path:
         '[project]\nversion = "4.0.0"\nlicense = "MIT"\nlicense-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]\n'
         '[tool.example]\nversion = "old"\n',
     )
+    terms = (SCRIPTS.parent / "LICENSE").read_text(encoding="utf-8")
+    write(root, "release-tools/release_fs.py", 'MIT_SHA256 = "4acc6670ba8cc8e409f48edc2b837cc85fc8e4709abb90c2388000a94304c5bc"\n')
     for prefix in ("", "gateway/"):
-        write(root, prefix + "LICENSE", "MIT License\n\nCopyright (c) 2026 Example\n")
+        write(root, prefix + "LICENSE", terms)
         write(root, prefix + "THIRD_PARTY_NOTICES.md", "Notices for this distribution.\n")
     for package in (GATEWAY, WEB):
         write(root, f"{package}/__init__.py", '__version__ = "4.0.0"\nraise RuntimeError("never import me")')
@@ -75,6 +79,7 @@ def check(root: Path, capsys: Capture, *, valid: bool = False) -> str:
     [
         ("gateway/LICENSE", "MIT License\n\nCopyright (c) 2026 Someone Else\n"),
         ("LICENSE", ""),
+        ("release-tools/release_fs.py", "MIT_SHA256 ="),
         ("THIRD_PARTY_NOTICES.md", "  \n"),
         ("gateway/THIRD_PARTY_NOTICES.md", ""),
         ("pyproject.toml", '[project]\nversion = "4.0.0"\nlicense = "MIT"\n'),
@@ -85,7 +90,29 @@ def test_license_metadata_and_distributed_notices_stay_in_sync(
     project: Path, capsys: Capture, path: str, wrong: str,
 ) -> None:
     write(project, path, wrong)
-    assert path in check(project, capsys)
+    assert ("LICENSE" if path == "release-tools/release_fs.py" else path) in check(project, capsys)
+
+
+@pytest.mark.parametrize("remove", ["Copyright", "Permission is hereby", "The above copyright", "THE SOFTWARE IS"])
+def test_matching_damaged_licenses_fail_even_if_both_copies_agree(project: Path, capsys: Capture, remove: str) -> None:
+    terms = (project / "LICENSE").read_text(encoding="utf-8")
+    damaged = "\n\n".join(part for part in terms.split("\n\n") if not part.startswith(remove))
+    assert damaged != terms
+    for file in ("LICENSE", "gateway/LICENSE"):
+        write(project, file, damaged)
+    assert "LICENSE" in check(project, capsys)
+
+
+def test_center_documents_link_only_to_files_shipped_with_the_center(tmp_path: Path) -> None:
+    _, material = center_source.source_files(SCRIPTS.parent)
+    for name, content in material.items():
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    staged = quality["Project"](tmp_path)
+    assert {"CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "gateway/THIRD_PARTY_NOTICES.md"} <= staged.files
+    staged.documents()
+    assert not staged.errors
 
 
 def test_valid_project_and_static_references(project: Path, capsys: Capture) -> None:

@@ -2,7 +2,7 @@
 
 **Manage coding agents on your own server from Telegram.** Send a maintenance task, follow one live progress card and get a test report back in the same chat.
 
-[简体中文](README.zh-CN.md) · [Install on Linux](installer/README.md) · [Telegram commands](docs/telegram.md) · [Upgrade from v3](docs/operations.md) · [Contribute](CONTRIBUTING.md)
+[简体中文](README.zh-CN.md) · [Install on Linux](installer/README.md) · [Telegram commands](docs/telegram.md) · [Upgrade from v3](docs/operations.md) · [Contribute](CONTRIBUTING.md) · [MIT License](LICENSE)
 
 ## Try it locally
 
@@ -55,6 +55,6 @@ The optional Center distributes signed artifacts and templates. Tasks and live a
 
 ## Project status
 
-Codex TG is an independent community project. It is not affiliated with or endorsed by OpenAI, Anthropic or Telegram. This checkout has no project-wide license grant. Review ownership and [third-party notices](THIRD_PARTY_NOTICES.md) before redistribution. External CLIs and services have their own terms.
+Codex TG is an independent community project. It is not affiliated with or endorsed by OpenAI, Anthropic or Telegram. The project’s own code, documentation and artwork are covered by the [MIT License](LICENSE). Keep its copyright and permission notice when redistributing the software. [Third-party materials](THIRD_PARTY_NOTICES.md), external CLIs and services retain their own terms.
 
 [Changelog](CHANGELOG.md) · [Contribution guide](CONTRIBUTING.md) · [Security reporting](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Historical Chinese documentation](docs/history.zh-CN.md)

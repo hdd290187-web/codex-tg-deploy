@@ -10,7 +10,7 @@ English and Chinese are both welcome. A small, reproducible bug report, a tested
 
 - For a public [bug report](.github/ISSUE_TEMPLATE/01-bug.yml), give the component, OS and architecture, Python and relevant engine or browser versions, language, installation or upgrade path, minimal steps, expected result and actual result. For a [feature request](.github/ISSUE_TEMPLATE/02-feature.yml), describe the blocked task and one observable acceptance check. Search existing reports first.
 - For a suspected vulnerability, follow [SECURITY.md](SECURITY.md). Keep details offline until a private channel is verified. Never put sensitive details in a public issue, pull request, commit or screenshot. Remove tokens, one-time commands, private URLs, cookies, user and chat IDs, prompts, personal paths and secrets. Share only short, redacted excerpts. Keep databases, uploads, backups, signing keys and release packages out of Git.
-- This checkout has **no project-wide `LICENSE`**. Public visibility and a proposed contribution do not establish terms for reuse, incorporation or redistribution. Clarify the applicable rights before submitting or merging material. Identify its origin, applicable terms and any required notices. Flag uncertain rights for review. Preserve upstream notices and distinguish calling a separately installed tool from distributing it.
+- The project uses the [MIT License](LICENSE) for its own work. Only submit material you have the right to contribute under those terms. Identify any [third-party material](THIRD_PARTY_NOTICES.md), its origin, terms and required notices. Flag uncertain rights for review before merging. Calling a separately installed tool and redistributing it have different requirements.
 
 ## Run a first check
 

@@ -42,7 +42,14 @@ def write(root: Path, name: str, data: str) -> None:
 def project(tmp_path: Path) -> Path:
     root = tmp_path / "project"
     write(root, "VERSION", "4.0.0\n")
-    write(root, "pyproject.toml", '[project]\nversion = "4.0.0"\n[tool.example]\nversion = "old"\n')
+    write(
+        root, "pyproject.toml",
+        '[project]\nversion = "4.0.0"\nlicense = "MIT"\nlicense-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]\n'
+        '[tool.example]\nversion = "old"\n',
+    )
+    for prefix in ("", "gateway/"):
+        write(root, prefix + "LICENSE", "MIT License\n\nCopyright (c) 2026 Example\n")
+        write(root, prefix + "THIRD_PARTY_NOTICES.md", "Notices for this distribution.\n")
     for package in (GATEWAY, WEB):
         write(root, f"{package}/__init__.py", '__version__ = "4.0.0"\nraise RuntimeError("never import me")')
     write(root, "CHANGELOG.md", "# Changes\n## [Unreleased] — 4.0.0 candidate\nDetails.\n## [3.0.0]\nHistory.")
@@ -61,6 +68,24 @@ def check(root: Path, capsys: Capture, *, valid: bool = False) -> str:
     output = capsys.readouterr().out
     assert status == (0 if valid else 1), output
     return output
+
+
+@pytest.mark.parametrize(
+    ("path", "wrong"),
+    [
+        ("gateway/LICENSE", "MIT License\n\nCopyright (c) 2026 Someone Else\n"),
+        ("LICENSE", ""),
+        ("THIRD_PARTY_NOTICES.md", "  \n"),
+        ("gateway/THIRD_PARTY_NOTICES.md", ""),
+        ("pyproject.toml", '[project]\nversion = "4.0.0"\nlicense = "MIT"\n'),
+        ("pyproject.toml", '[project]\nversion = "4.0.0"\nlicense = "Apache-2.0"\nlicense-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]\n'),
+    ],
+)
+def test_license_metadata_and_distributed_notices_stay_in_sync(
+    project: Path, capsys: Capture, path: str, wrong: str,
+) -> None:
+    write(project, path, wrong)
+    assert path in check(project, capsys)
 
 
 def test_valid_project_and_static_references(project: Path, capsys: Capture) -> None:

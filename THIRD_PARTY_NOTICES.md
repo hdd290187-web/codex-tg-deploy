@@ -1,8 +1,8 @@
 # Third-party notices · 第三方声明
 
-These notices identify upstream material and separately installed software. Each notice applies only to its own component. No project-wide license or endorsement by a vendor is implied.
+The [MIT License](LICENSE) covers this project’s own work. The notices below apply to the respective upstream materials and separately installed software. Vendor names identify sources and do not imply endorsement.
 
-以下声明分别适用于对应的上游素材或独立安装的软件。各项许可仅覆盖各自组件，不代表整个项目的许可或厂商背书。
+本项目自有内容采用 [MIT 许可证](LICENSE)。以下声明分别适用于对应的上游素材或独立安装的软件。厂商名称仅用于说明来源，不代表厂商背书。
 
 ## Inline icons · 内嵌图标
 
@@ -58,11 +58,11 @@ The `exceptiongroup` license file includes the MIT license and a Python Software
 
 ## Distribution boundaries · 分发边界
 
-- The [Gateway archive builder](release-tools/release.py) copies project files and a requirements list. The [installer](installer/install.sh) and [component resolver](deployment-center/codex_deploy/services/component_sync/upstream.py) obtain software separately. A manifest records versions and hashes. Verifying a download does not confer redistribution rights.
+- The [Gateway archive builder](release-tools/release.py) copies project files, the MIT license, [Gateway notices](gateway/THIRD_PARTY_NOTICES.md) and a requirements list. The [installer](installer/install.sh) and [component resolver](deployment-center/codex_deploy/services/component_sync/upstream.py) obtain software separately. A manifest records versions and hashes. Verifying a download does not confer redistribution rights.
 - The [Codex SDK](https://pypi.org/pypi/openai-codex/0.173.0/json) and [CLI package](https://pypi.org/pypi/openai-codex-cli-bin/0.173.0/json) declare Apache-2.0 for the referenced versions. For redistribution, review the matching upstream [license](https://github.com/openai/codex/blob/rust-v0.173.0/LICENSE), [NOTICE](https://github.com/openai/codex/blob/rust-v0.173.0/NOTICE) and all bundled components. The installed version may differ from the lock when a separate component manifest selects it.
 - Claude Code is obtained separately. See [Anthropic’s license statement](https://github.com/anthropics/claude-code/blob/main/LICENSE.md) and [applicable terms](https://code.claude.com/docs/en/legal-and-compliance). The Gateway communicates with the [Telegram Bot API](https://core.telegram.org/bots/api). Service access, account rights and trademarks remain subject to their respective providers’ terms.
 - Before distributing an image, wheel cache, binary or modified bundle, inventory its actual contents, check redistribution rights, retain required license texts, notices and modification records, and meet applicable source obligations. Check tools and embedded libraries as well as top-level packages.
 
-网关打包脚本复制项目文件和依赖清单，安装器和组件解析器另行获取所需软件。清单中的版本和哈希用于核验下载，不能据此推定有权再分发。上表所列 Codex 包的对应版本声明 Apache-2.0，独立组件清单可能选择其他版本。再分发时须逐版本核对许可、NOTICE 和内含组件。Claude Code 单独获取，适用 Anthropic 的相应条款。网关调用 Telegram Bot API，服务访问、账号权利和商标仍受各提供方条款约束。
+网关打包脚本复制项目文件、MIT 许可证、[网关分发说明](gateway/THIRD_PARTY_NOTICES.md)和依赖清单，安装器和组件解析器另行获取所需软件。清单中的版本和哈希用于核验下载，不能据此推定有权再分发。上表所列 Codex 包的对应版本声明 Apache-2.0，独立组件清单可能选择其他版本。再分发时须逐版本核对许可、NOTICE 和内含组件。Claude Code 单独获取，适用 Anthropic 的相应条款。网关调用 Telegram Bot API，服务访问、账号权利和商标仍受各提供方条款约束。
 
 分发镜像、wheel 缓存、二进制或修改后的软件包前，请按实际内容清点工具、依赖和内嵌库，确认分发权限，保留要求的许可、声明及修改记录，并履行适用的源码提供义务。

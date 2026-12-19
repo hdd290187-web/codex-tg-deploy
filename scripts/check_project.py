@@ -117,10 +117,22 @@ class Project:
         if not re.fullmatch(VERSION, version):
             self.errors.append("VERSION: expected major.minor.patch")
         try:
-            if tomllib.loads(self.read("pyproject.toml"))["project"]["version"] != version:
+            project = tomllib.loads(self.read("pyproject.toml"))["project"]
+            if project["version"] != version:
                 raise ValueError
+            declared = project.get("license-files")
+            if (project.get("license") != "MIT" or not isinstance(declared, list)
+                    or len(declared) != 2 or "LICENSE" not in declared or "THIRD_PARTY_NOTICES.md" not in declared):
+                self.errors.append("pyproject.toml: expected MIT and both distribution notices")
         except (ValueError, KeyError, TypeError):
             self.errors.append(f"pyproject.toml: expected [project] version {version}")
+        # The Gateway also ships alone. Its copy must track the top-level terms.
+        license_text = self.read("LICENSE")
+        if not license_text.startswith("MIT License\n\nCopyright (c) ") or self.read("gateway/LICENSE") != license_text:
+            self.errors.append("LICENSE: expected the same MIT license in gateway/LICENSE")
+        for notice in ("THIRD_PARTY_NOTICES.md", "gateway/THIRD_PARTY_NOTICES.md"):
+            if not self.read(notice).strip():
+                self.errors.append(f"{notice}: missing distribution notices")
         for package in (GATEWAY, WEB):
             self.constant(f"{package}/__init__.py", "__version__", version)
 

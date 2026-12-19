@@ -13,6 +13,7 @@ All notable changes to this project are documented in this file.
 
 **Migrating from 2.4.x or 3.2.0.** The old `/update` cannot perform the first migration to the non-root 4.0 service. Use the deployment center already trusted by the host. Publish Gateway 4.0 and matching components signed with the original key. Verify the original release source and the release public key pinned on the host. The owner must download and review the center-rendered `migrate-v3.sh`, save that same file on the original host and run `sudo bash /root/migrate-v3.sh` during a maintenance window. Custom database and upload paths need manual migration. The script activates the target release. Check `/status` and use `/update` only for later upgrades once managed 4.x is running.
 
+- License the project’s own code, documentation and artwork under [MIT](LICENSE). Include the license and the appropriate third-party notices in the source, Gateway and Deployment Center distributions.
 - Try a local Telegram maintenance task without a bot or model account. A simulated engine runs real Python tests before and after a sample fix and generates a downloadable report.
 - Install from reviewed source on one Linux host. Codex can use its own CLI login, an official API key or a custom endpoint. Claude Code is optional. Existing webhooks require separate confirmation.
 - Switch English and Simplified Chinese in Telegram and the deployment center. Each chat or topic keeps its own preference.
@@ -27,7 +28,7 @@ All notable changes to this project are documented in this file.
 
 ### 中文摘要
 
-4.0.0 为未发布候选。Gateway 改用独立服务账号，默认限制工作区。新服务在主机确认版本切换后才开始轮询、分发任务和投递文件。升级前请停止任务，备份配置、数据库与旧版本，复核历史路径、凭据、权限和自定义模板。原有高权限不再默认为已授权。增加本地演示、单机源码安装、中英文切换与独立的 webhook 接管确认。Codex 可单独使用，Claude Code 可选。
+4.0.0 为未发布候选。项目自有代码、文档和图形采用 [MIT 许可证](LICENSE)，源码、网关与部署中心均随附许可和相应的第三方声明。Gateway 改用独立服务账号，默认限制工作区。新服务在主机确认版本切换后才开始轮询、分发任务和投递文件。升级前请停止任务，备份配置、数据库与旧版本，复核历史路径、凭据、权限和自定义模板。原有高权限不再默认为已授权。增加本地演示、单机源码安装、中英文切换与独立的 webhook 接管确认。Codex 可单独使用，Claude Code 可选。
 
 **从 2.4.x 或 3.2.0 迁移。** 旧版 `/update` 无法完成首次 4.0 非 root 迁移。请先在主机已信任的部署中心沿用原签名密钥，发布 4.0 网关和配套组件。核对原发布源和主机上固定的发布公钥。机主需下载并审阅中心渲染的 `migrate-v3.sh`，将同一份文件保存到原主机，在维护窗口内执行 `sudo bash /root/migrate-v3.sh`。自定义数据库路径和上传目录需要手动迁移。脚本成功后即切换到目标版本，请用 `/status` 核对。受管 4.x 生效后才可用 `/update` 进行后续升级。
 

@@ -92,6 +92,8 @@ def test_rejects_linked_sources_and_reparse_points(checkout: Path, monkeypatch: 
         "systemd/codex-tg-update-request@.service",
         "codex_tg/updater/update_request.py",
         "requirements.lock",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
     ],
 )
 def test_incomplete_runtime_cannot_be_signed(checkout: Path, key_material: KeyMaterial, name: str) -> None:

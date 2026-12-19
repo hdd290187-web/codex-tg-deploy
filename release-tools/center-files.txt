@@ -1,4 +1,6 @@
 CHANGELOG.md
+LICENSE
+THIRD_PARTY_NOTICES.md
 VERSION
 deployment-center/codex_deploy/__init__.py
 deployment-center/codex_deploy/app.py

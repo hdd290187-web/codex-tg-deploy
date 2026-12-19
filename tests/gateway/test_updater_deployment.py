@@ -214,6 +214,10 @@ def test_source_staging_includes_runtime_catalogs_and_only_pinned_dependencies(s
         for directory in ("codex_tg/locales", "codex_tg/locales/runtime", "codex_tg/updater/locales"):
             assert json.loads((stage / directory / f"{locale}.json").read_bytes())
     assert (stage / "bin/codex-tg-gateway").is_file()
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+        assert (stage / name).read_bytes() == (source.SOURCE / "gateway" / name).read_bytes()
+        if os.name != "nt":
+            assert (stage / name).stat().st_mode & 0o777 == 0o644
     assert (stage / "VERSION").read_text("ascii").strip() == version
     assert not any(item.suffix in {".pyc", ".env", ".pem"} for item in stage.rglob("*"))
     lock = stage / "requirements.lock"

@@ -167,6 +167,10 @@ def test_staged_center_imports_from_an_isolated_checkout(tmp_path: Path, monkeyp
         "__pycache__" in name or "/demo/" in name or name.endswith((".env", ".pem", ".db")) for name in material
     )
     assert {name[8:] for name in material if name.startswith("gateway/")} == gateway_archive.FILES
+    terms = (ROOT / "LICENSE").read_bytes().replace(b"\r\n", b"\n")
+    assert material["LICENSE"] == material["gateway/LICENSE"] == terms
+    assert b"Cole Bemis" in material["THIRD_PARTY_NOTICES.md"]
+    assert b"requirements.lock" in material["gateway/THIRD_PARTY_NOTICES.md"]
     assert {
         "codex_tg/boundaries.py",
         "codex_tg/updater/legacy_preferences.py",

@@ -2,7 +2,7 @@
 
 **在 Telegram 管理自己服务器上的编程代理。** 发出维护任务，在同一张进度卡上跟踪执行，再从原聊天收取测试报告。
 
-[English](README.md) · [单机安装](installer/README.zh-CN.md) · [Telegram 命令速查](docs/telegram.zh-CN.md) · [从 v3 升级](docs/operations.zh-CN.md) · [参与贡献](CONTRIBUTING.zh-CN.md)
+[English](README.md) · [单机安装](installer/README.zh-CN.md) · [Telegram 命令速查](docs/telegram.zh-CN.md) · [从 v3 升级](docs/operations.zh-CN.md) · [参与贡献](CONTRIBUTING.zh-CN.md) · [MIT 许可证](LICENSE)
 
 ## 先在本机试用
 
@@ -55,6 +55,6 @@ uv run --no-project --python 3.12 --with-requirements requirements-center.lock p
 
 ## 项目状态
 
-Codex TG 是独立社区项目，与 OpenAI、Anthropic 和 Telegram 无隶属关系，也未获其官方背书。当前源码没有项目级许可授权。再分发前请核实权属并阅读[第三方声明](THIRD_PARTY_NOTICES.md)。外部 CLI 和服务适用各自条款。
+Codex TG 是独立社区项目，与 OpenAI、Anthropic 和 Telegram 无隶属关系，也未获其官方背书。本项目自有代码、文档和图形采用 [MIT 许可证](LICENSE)。再分发时请保留版权和许可声明。[第三方素材](THIRD_PARTY_NOTICES.md)、外部 CLI 及服务适用各自条款。
 
 [版本记录](CHANGELOG.md) · [贡献指南](CONTRIBUTING.zh-CN.md) · [安全报告](SECURITY.md) · [行为准则](CODE_OF_CONDUCT.md) · [历史中文资料](docs/history.zh-CN.md)

@@ -84,6 +84,10 @@ def test_published_release_has_unique_safe_entries(tmp_path: Path) -> None:
             assert stream is not None
             raw = stream.read()
             assert b"\r\n" not in raw and not gateway_archive.PRIVATE.search(raw)
+        for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+            stream = bundle.extractfile(notice)
+            expected = (ROOT / "gateway" / notice).read_bytes().replace(b"\r\n", b"\n")
+            assert stream is not None and stream.read() == expected
         template = bundle.extractfile("config-template-public.pem")
         assert template is not None and template.read() == (keys / "config-template-public.pem").read_bytes()
         assert not any(Path(name).is_absolute() or ".." in Path(name).parts for name in names)

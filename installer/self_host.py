@@ -218,7 +218,8 @@ def source_version() -> str:
     version = (SOURCE / "VERSION").read_text("ascii").strip()
     if not host.VERSION_RE.fullmatch(version):
         raise RuntimeError("INVALID_SOURCE_VERSION")
-    for item in ("codex_tg/__init__.py", "requirements.lock", "bin/codex-tg-manage", "systemd/codex-tg.service",
+    for item in ("LICENSE", "THIRD_PARTY_NOTICES.md", "codex_tg/__init__.py", "requirements.lock",
+                 "bin/codex-tg-manage", "systemd/codex-tg.service",
                  "bin/codex-tg-gateway", "bin/codex-tg-updater", "bin/codex-tg-selftest", "systemd/codex-tg-update@.service",
                  "systemd/" + host.REQUEST_SOCKET, "systemd/" + host.REQUEST_HANDLER, "codex_tg/updater/update_request.py",
                  "codex_tg/locales/en.json", "codex_tg/locales/zh-CN.json"):
@@ -271,7 +272,9 @@ def copy_source(stage: Path, version: str) -> None:
             output.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, output)
             output.chmod(0o755 if name == "bin" else 0o644)
-    shutil.copyfile(SOURCE / "gateway/requirements.lock", stage / "requirements.lock")
+    for filename in ("LICENSE", "THIRD_PARTY_NOTICES.md", "requirements.lock"):
+        shutil.copyfile(SOURCE / "gateway" / filename, stage / filename)
+        (stage / filename).chmod(0o644)
     (stage / "VERSION").write_text(version + "\n", encoding="ascii")
 
 

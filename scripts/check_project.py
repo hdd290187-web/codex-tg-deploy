@@ -154,6 +154,11 @@ class Project:
                 f"CHANGELOG.md: expected a current release or Unreleased heading and notes for {version}"
             )
 
+        # The dependency graph can process deployment-center without its parent directory.
+        mirror = "deployment-center/requirements.txt"
+        if self.read(mirror) != self.read("requirements-center.lock"):
+            self.errors.append(f"{mirror}: copy requirements-center.lock here to keep standalone pins in sync")
+
         versions: dict[str, tuple[str, str]] = {}
         for file in ("gateway/requirements.lock", "requirements-center.lock", "requirements-dev.lock"):
             pins: dict[str, str] = {}

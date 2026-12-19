@@ -60,6 +60,7 @@ def project(tmp_path: Path) -> Path:
     write(root, f"{GATEWAY}/config_defaults.py", 'CODEX_BASELINE_VERSION: Final[str] = "1.2.3"')
     write(root, "gateway/requirements.lock", "openai-codex==1.2.3\nopenai-codex-cli-bin==1.2.3\nshared==1.0")
     write(root, "requirements-center.lock", "shared==1.0\nJinja2==3.1.6")
+    write(root, "deployment-center/requirements.txt", "shared==1.0\nJinja2==3.1.6")
     write(root, "requirements-dev.lock", "pytest==9.2.0")
     for directory, key in PAIRS.items():
         for locale in ("en", "zh-CN"):
@@ -173,6 +174,9 @@ label.textContent = t("home.title"); t("state." + value);""",
         ("gateway/requirements.lock", "openai-codex==1.2.3\nopenai-codex==1.2.3\nopenai-codex-cli-bin==1.2.3"),
         (f"{GATEWAY}/config_defaults.py", 'CODEX_BASELINE_VERSION = "0.1.0"'),
         ("requirements-center.lock", "shared==2.0"),
+        ("deployment-center/requirements.txt", "-r ../requirements-center.lock"),
+        ("deployment-center/requirements.txt", "shared==1.0"),
+        ("deployment-center/requirements.txt", "shared==1.0\nJinja2==3.1.5"),
         ("requirements-dev.lock", "pytest>=9.0"),
     ],
 )

@@ -182,7 +182,7 @@ def test_staged_center_imports_from_an_isolated_checkout(tmp_path: Path, monkeyp
         "codex_tg/locales/runtime/zh-CN.json",
     } <= gateway_archive.FILES
     assert b"tomli==" in material["requirements-center.lock"]
-    assert b"-r ../requirements-center.lock" in material["deployment-center/requirements.txt"]
+    assert material["deployment-center/requirements.txt"] == material["requirements-center.lock"]
     for directory in ("deployment-center/codex_deploy", "deployment-center/systemd", "release-tools"):
         required = {
             p.relative_to(ROOT).as_posix()

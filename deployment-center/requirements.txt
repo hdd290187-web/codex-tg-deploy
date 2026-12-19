@@ -1,2 +1,11 @@
-# Single dependency list for the deployment center and the local demo.
--r ../requirements-center.lock
+argon2-cffi==25.1.0
+cryptography==51.0.0
+fastapi==0.162.5
+httpx==0.29.0
+Jinja2==3.1.6
+opentelemetry-api==1.45.3
+pydantic==2.14.4
+python-multipart==0.0.32
+tomli==2.5.0
+tomlkit==0.15.3
+uvicorn==0.54.0

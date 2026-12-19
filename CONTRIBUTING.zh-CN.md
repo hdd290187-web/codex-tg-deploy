@@ -57,7 +57,7 @@ python3.12 -m venv .venv
 
 保持 Python 3.10 兼容。按 [pyproject.toml](pyproject.toml) 中的 `py310` 目标运行 Ruff，遵守指定模块的严格 mypy 检查。使用 `from __future__ import annotations` 和 `timezone.utc`，定义字符串枚举时继承 `str` 和 `Enum`。Python 3.10 缺少 `tomllib` 时回退到 `tomli`。服务单元统一放在 `gateway/systemd/` 和 `deployment-center/systemd/`。Web 进程不得读取发布私钥或写入发布目录。模板签名与版本签名分开管理。用模拟的 Telegram 响应分别测试 Bot 验证和 webhook 接管两个操作。
 
-按需调整[网关](gateway/requirements.lock)、[部署中心](requirements-center.lock)和[开发工具](requirements-dev.lock)中的版本锁定。`deployment-center/requirements.txt` 引用部署中心锁文件。`openai-codex` 和 `openai-codex-cli-bin` 必须锁定到相同版本，同时核对基线和兼容测试。说明依赖变更的原因，审查间接依赖和第三方声明，再分别在两套 Python 的干净环境中一起安装三份锁文件。不要用整台开发机的 `pip freeze` 结果覆盖锁文件。
+按需调整[网关](gateway/requirements.lock)、[部署中心](requirements-center.lock)和[开发工具](requirements-dev.lock)中的版本锁定。修改部署中心锁文件后，将它复制到 `deployment-center/requirements.txt`，以便 GitHub 单独读取该目录。运行 `scripts/check_project.py` 可检查两个文件是否一致。`openai-codex` 和 `openai-codex-cli-bin` 必须锁定到相同版本，同时核对基线和兼容测试。说明依赖变更的原因，审查间接依赖和第三方声明，再分别在两套 Python 的干净环境中一起安装三份锁文件。不要用整台开发机的 `pip freeze` 结果覆盖锁文件。
 
 ## 在本地复现质量检查
 

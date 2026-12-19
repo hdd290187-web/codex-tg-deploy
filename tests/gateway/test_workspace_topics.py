@@ -741,6 +741,8 @@ async def test_task_scheduler_parallel_topics_steer_fallback_and_compact(tmp_pat
                     scheduler.active_count() == 0
                     and storage.tasks.active() is None
                     and storage.tasks.queue_count() == 0
+                    # A claim can commit between active() and queue_count().
+                    and (storage.tasks.task(rerun_res.task_id, group_id) or {}).get("status") == "DONE"
                 ):
                     break
                 await asyncio.sleep(0.05)

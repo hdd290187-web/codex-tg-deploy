@@ -4,7 +4,7 @@
 
 **Keep details out of public issues, pull requests, commits and screenshots.** A bug that lets someone run a task as another user, cross a workspace boundary, read a token or bypass an update check belongs here. Only reproduce it on systems you control with synthetic data.
 
-1. Check the [repository Security page](https://github.com/hdd290187-web/codex-tg-deploy/security). On 2026-12-18 GitHub private vulnerability reporting was disabled for this repository. No alternative private project address has been verified.
+1. Check the [repository Security page](https://github.com/hdd290187-web/codex-tg-deploy/security). On 2026-12-19 GitHub private vulnerability reporting was disabled for this repository. No alternative private project address has been verified.
 2. If [Advisories](https://github.com/hdd290187-web/codex-tg-deploy/security/advisories) now offers **Report a vulnerability**, use that private form. Check the repository name and visibility before submitting. See [GitHub’s reporting instructions](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately).
 3. If the button is absent, keep the report offline. If you are comfortable making your GitHub identity public, you may open [Issues](https://github.com/hdd290187-web/codex-tg-deploy/issues), select **New issue** and choose **Request a private contact**, if available. Otherwise, ask only “Please provide a private reporting channel.” Do not name the affected component, people or symptoms. Wait for a maintainer to document a verifiable channel here. Ignore unsolicited requests for credentials or files.
 
@@ -18,7 +18,7 @@ Report the exact version even if it is old. No fixed support window, backport sc
 
 **请勿在公开 Issue、拉取请求、提交或截图中披露漏洞细节。** 例如，能冒用他人身份执行任务、跨工作区读取文件、取得令牌或绕过更新校验，都属于安全问题。只在自己有权测试的隔离环境里用合成数据复现。
 
-1. 查看[仓库安全页](https://github.com/hdd290187-web/codex-tg-deploy/security)。截至 2026-12-18，本仓库尚未启用 GitHub 私密漏洞报告，也没有经核实的其他项目私密联系方式。
+1. 查看[仓库安全页](https://github.com/hdd290187-web/codex-tg-deploy/security)。截至 2026-12-19，本仓库尚未启用 GitHub 私密漏洞报告，也没有经核实的其他项目私密联系方式。
 2. 如果[安全公告页](https://github.com/hdd290187-web/codex-tg-deploy/security/advisories)已出现 **Report a vulnerability** 按钮，请确认仓库名称和可见性，再通过该私密表单报告。参见 [GitHub 报告说明](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately)。
 3. 没有按钮时，请将报告留在本地。如果愿意公开自己的 GitHub 身份，可在 [Issues](https://github.com/hdd290187-web/codex-tg-deploy/issues) 选择 **New issue**，再选「请求私密联系方式」。没有该选项时，只写「请提供私密报告渠道」。不要提及组件、当事人或现象。等待维护者在此公布可核验的渠道。请勿应陌生人要求提供凭据或文件。
 

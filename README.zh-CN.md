@@ -26,7 +26,7 @@ uv run --no-project --python 3.12 --with-requirements requirements-center.lock p
 | 在自己的服务器上执行任务 | [安装单机网关](installer/README.zh-CN.md) | 独立的 systemd Linux 主机、专用 Telegram Bot、所有者账号和已配置的引擎 |
 | 给多台主机分发签名版本 | [可选部署中心](docs/center.zh-CN.md) | 自己管理的 HTTPS 地址、签名密钥和管理员 |
 
-**4.0.0 是尚未发布的候选版。** 旧版的服务账户和执行权限与当前版本不同。已有网关请先阅读[迁移和恢复指南](docs/operations.zh-CN.md)，再改动文件。请使用与本机源码匹配的操作说明，线上已发布版本可能不同。
+**[v4.0.0](https://github.com/hdd290187-web/codex-tg-deploy/releases/tag/v4.0.0) 已正式发布。** 旧版的服务账户和执行权限与当前版本不同。已有网关请先阅读[迁移和恢复指南](docs/operations.zh-CN.md)，再改动文件。本机源码可能与发布版不同，请使用与本机源码匹配的操作说明。
 
 ### 执行第一个真实任务
 

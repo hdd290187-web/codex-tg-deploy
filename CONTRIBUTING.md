@@ -2,7 +2,7 @@
 
 [简体中文](CONTRIBUTING.zh-CN.md) · [Code of conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
-English and Chinese are both welcome. A small, reproducible bug report, a tested correction to a command example or a clearer translation is a useful first contribution. **4.0.0 is an unreleased candidate.** Identify the revision you tested with `git rev-parse HEAD` and mention any local changes.
+English and Chinese are both welcome. A small, reproducible bug report, a tested correction to a command example or a clearer translation is a useful first contribution. For a stable starting point, check out [v4.0.0](https://github.com/hdd290187-web/codex-tg-deploy/releases/tag/v4.0.0). Identify the revision you tested with `git rev-parse HEAD` and mention any local changes.
 
 [Setup](#run-a-first-check) · [Tests by area](#match-the-change-to-the-tests) · [CI](#reproduce-the-quality-workflow) · [Review](#propose-and-review-a-change) · [Release rehearsal](#rehearse-a-gateway-release-locally)
 

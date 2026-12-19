@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md) · [Installation matrix](../tests/installer_matrix/README.md)
 
-Use a dedicated Linux machine with systemd and an administrator you trust. The 4.0.0 candidate runs Codex by default. A single machine needs no Deployment Center, release server or signing key to get started.
+Use a dedicated Linux machine with systemd and an administrator you trust. Gateway 4.0.0 runs only Codex by default. A single machine needs no Deployment Center, release server or signing key to get started.
 
 ## First installation
 

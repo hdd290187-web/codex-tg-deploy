@@ -4,7 +4,7 @@
 
 [Access](#access-and-preferences) · [Sessions](#projects-and-sessions) · [Tasks](#tasks-and-queues) · [Files](#uploads-and-results) · [Maintenance](#maintenance-in-private-chat) · [Troubleshooting](#troubleshooting) · [Old commands](#older-commands)
 
-**4.0.0 candidate · unreleased.** Already connected? Check `/status` and `/cd`, send a task in plain text, then open `/tasks` for the result and `/files` for attachments. Real tasks can send project content to the provider and incur charges.
+**Gateway 4.0.0** · Already connected? Check `/status` and `/cd`, send a task in plain text, then open `/tasks` for the result and `/files` for attachments. Real tasks can send project content to the provider and incur charges.
 
 For a local exercise without Telegram or a model account, run `python scripts/demo.py` from the repository root after installing `requirements-center.lock`. Open the loopback URL it prints. The demo simulates the Bot and engine, runs the sample tests locally and stops when you choose **Stop demo** or press Ctrl+C.
 

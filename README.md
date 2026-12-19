@@ -26,7 +26,7 @@ Open the printed `127.0.0.1` address and choose **Submit task**. Watch one of th
 | Run tasks on a server you control | [One Gateway](installer/README.md) | A dedicated systemd Linux host, a Telegram Bot, an owner account and a configured engine |
 | Manage signed releases on several machines | [Optional Deployment Center](docs/center.md) | Your own HTTPS endpoint, signing keys and an administrator |
 
-**4.0.0 is an unreleased candidate.** Older versions used a different service account and execution policy. If you already run a Gateway, read [migration and recovery](docs/operations.md) before changing any files. Use the instructions that match your checkout. The latest published version may differ.
+**[v4.0.0](https://github.com/hdd290187-web/codex-tg-deploy/releases/tag/v4.0.0) has been released.** Older versions used a different service account and execution policy. If you already run a Gateway, read [migration and recovery](docs/operations.md) before changing any files. Use the instructions that match your checkout, which may differ from the published release.
 
 ### Run your first real task
 

@@ -2,7 +2,7 @@
 
 [English](README.md) · [安装矩阵](../tests/installer_matrix/README.md)
 
-请使用由你管理、运行 systemd 的独立 Linux 机器。4.0.0 候选版默认只启用 Codex。单机首次安装无需部署中心、发布服务器或签名密钥。
+请使用由你管理、运行 systemd 的独立 Linux 机器。网关 4.0.0 默认只启用 Codex。单机首次安装无需部署中心、发布服务器或签名密钥。
 
 ## 首次安装
 

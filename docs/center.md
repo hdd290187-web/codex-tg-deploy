@@ -4,7 +4,7 @@
 
 Use this path to distribute signed Gateway releases and configuration templates to several Linux hosts you administer. For one Gateway use [the standalone installer](../installer/self_host.py). Each Gateway runs independently. The center has a privileged administrative Web interface, a one-time installer endpoint and a public download directory. The [local demo](../scripts/demo.py) runs separately and is excluded from this installation.
 
-**4.0.0 is an unreleased candidate.** Start on a disposable VM with a dedicated test domain, synthetic data and new test keys. Never promote rehearsal signatures or reuse an author's infrastructure. Keep an existing center offline and intact during a migration.
+Before deploying 4.0.0, rehearse on a disposable VM with a dedicated test domain, synthetic data and new test keys. Never promote rehearsal signatures or reuse an author's infrastructure. Keep an existing center offline and intact during a migration.
 
 ## 1. Prepare the host
 

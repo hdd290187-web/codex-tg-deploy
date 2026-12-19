@@ -135,26 +135,11 @@ PREVIOUS=$(readlink -e "$D/current") &&
 
 记录 `PREVIOUS` 解析出的实际目录并保留其中的虚拟环境，保存验签输出中的归档名、大小和 SHA-256。把 `OLD_GW` 设为已核验归档名中的网关版本 `X.Y.Z`，它可能与中心的 `VERSION` 不同。保留对应版本的压缩包、清单和签名供回退使用。
 
-把 `TARGET_ROOT` 设为已审阅的目标中心源码目录，把 `NEXT_GW` 设为计划提供的网关版本，把 `TARGET_PY` 设为已安装目标中心锁定依赖的可信 Python，把 `TARGET_KEYS` 设为 root 控制的现有签名密钥目录，把 `STAGE_RELEASES` 设为新的非公开目录。必须调用**目标源码自带的** `release-tools/release.py`。给另一份工具传 `--project-root` 仍会使用那份工具自己的白名单。
+把 `NEXT_GW` 设为计划提供的网关版本（`X.Y.Z`），把 `TARGET_PY` 设为已安装目标中心锁定依赖的可信 Python 的绝对路径。主机 `preflight` 不校验网关包。请在目标源码根目录调用**目标源码自带的** `release-tools/release.py`。给另一份工具传 `--project-root` 仍会使用那份工具自己的白名单。验签只需 `$D/keys` 下的公钥，签名和激活仍由 `codex-deploy-sync` 执行。
 
 - **已有版本。** 对照已批准的发布记录核实签名包的大小和 SHA-256。仅凭版本相同或格式检查通过，无法确认是同一份制品。同名不同内容时立即停止。`release` 拒绝覆盖版本化文件。请在已审阅的源码中分配未占用的更高版本号并重新构建，切勿改名、删除或替换已有三件套。
-- **新版本。** 授权签名人员用目标工具在新的非公开目录生成三份带版本的文件。`release` 会立即切换该目录的 `latest`。先在该目录严格核验清单和签名，再只把三份带版本的文件作为普通文件复制到 `$D/releases`。目标已存在时立即停止，保留当前两份 `latest` 文件不动。
-
-```bash
-TARGET_ROOT=/srv/reviewed/codex-tg-target
-TARGET_PY=/srv/reviewed/codex-tg-target/.venv/bin/python
-TARGET_KEYS="$D/keys"
-STAGE_RELEASES="$D/.staged-releases-${NEXT_GW:?}"
-test ! -e "$STAGE_RELEASES"
-sudo -u codex-deploy-sync mkdir -m 0700 "$STAGE_RELEASES"
-sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" release --version "$NEXT_GW"   --project-root "$TARGET_ROOT" --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
-sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" verify --require-runtime --version "$NEXT_GW"   --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
-for name in "codex-tg-${NEXT_GW}.tar.gz" "codex-tg-${NEXT_GW}.json" "codex-tg-${NEXT_GW}.json.sig"; do
-  test ! -e "$D/releases/$name"
-  sudo -u codex-deploy-sync install -m 0644 "$STAGE_RELEASES/$name" "$D/releases/$name"
-done
-```
-
+- **新版本。** 请管理员在源码目录、`$D` 和所有对外服务目录之外，准备归 `codex-deploy-sync` 所有的私有目录（0700）。用全新的子目录作为 `--release-dir`，因为 `release` 会将其权限设为 0755 并立即更新其中的 `latest` 文件。用目标工具对已测试的源码签名，指定 `--version "$NEXT_GW"` 和 `--keys-dir "$D/keys"`。版本与源码的 `VERSION` 不同时，将 `--version-file` 指向私有父目录内的独立文件，保持源码只读。
+  复制前，由签名账户对同一子目录使用相同的密钥目录执行不带 `--version` 的 `verify --require-runtime`，核对归档名、大小和 SHA-256。由 `codex-deploy-sync` 仅将带版本的压缩包、清单和签名复制到 `$D/releases`，以独占创建方式写入普通文件（0644）。任何目标已存在（包括悬空符号链接）都立即停止，保留当前两份 `latest` 文件不动。
 
 即使打算沿用当前网关，也要在最终目录按**指定版本**预检。将输出的归档名、大小、摘要与已批准的签名制品记录比对。若失败，保留当前配套版本，先解决不一致再升级。
 
@@ -171,7 +156,7 @@ done
 sudo /usr/bin/python3 -I -B release-tools/center_host.py upgrade
 ```
 
-队列、定时检查或初始化服务仍在工作时，维护工具会拒绝切换。它会停止 Web，在 `backups/` 下保存数据库快照，安装服务单元，切换 `current` 并等待本机健康检查。将输出的 `SNAPSHOT_ID` 与 `PREVIOUS`、`OLD_GW` 一起记录。启动失败时，工具会尝试恢复原代码、数据库和生效的组件清单及签名。先核实实际运行的中心，再决定如何处理通道。恢复失败时保持所有写入进程离线。
+队列、定时检查或初始化服务仍在工作时，维护工具会拒绝切换。它会停止 Web，在 `backups/` 下保存数据库快照，安装服务单元，切换 `current` 并等待本机健康检查。把输出的快照路径末级目录名设为 `SNAPSHOT_ID`，与 `PREVIOUS`、`OLD_GW` 一起记录。源码摘要未变时不会创建新快照。启动失败时，工具会尝试恢复原代码、数据库和生效的组件清单及签名。先核实实际运行的中心，再决定如何处理通道。恢复失败时保持所有写入进程离线。
 
 确认 `current` 指向目标中心。需要更换网关下载版本时，用刚安装的中心工具执行下列命令。已核验的通道与目标一致时跳过激活。
 
@@ -189,7 +174,7 @@ D=/opt/codex-deploy
 PY="$D/current/.venv/bin/python"
 TOOLS="$D/current/release-tools"
 "$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases" &&
-"$PY" -I -B "$TOOLS/component_sync_cli.py" verify --json &&
+"$PY" -I -B "$TOOLS/component_sync_cli.py" --release-dir "$D/releases" --public-key "$D/keys/release-public.pem" verify --json &&
 sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 ```
 

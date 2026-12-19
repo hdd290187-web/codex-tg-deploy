@@ -135,25 +135,11 @@ PREVIOUS=$(readlink -e "$D/current") &&
 
 Save the resolved `PREVIOUS` directory, its venv and the verified archive name, size and SHA-256. Set `OLD_GW` to that Gateway’s `X.Y.Z` from the verified name, which can differ from the center’s `VERSION`. Keep the matching versioned archive, manifest and signature for recovery.
 
-Set `TARGET_ROOT` to the reviewed target center checkout, `NEXT_GW` to the intended Gateway version, `TARGET_PY` to a trusted Python with that checkout’s locked center dependencies, `TARGET_KEYS` to the existing root-controlled signing-key directory, and `STAGE_RELEASES` to a new non-served directory. Use the target checkout’s **own** `release-tools/release.py`. Passing `--project-root` to another copy still uses that copy’s allowlist.
+Set `NEXT_GW` to the intended Gateway version (`X.Y.Z`) and `TARGET_PY` to the absolute path of a trusted Python with the target checkout’s locked center dependencies. Host `preflight` does not verify Gateway archives. Run the target checkout’s **own** `release-tools/release.py` from its root. Passing `--project-root` to another copy still uses that copy’s allowlist. Verification needs only the public keys in `$D/keys`. Keep signing and activation under `codex-deploy-sync`.
 
 - **Existing version.** Compare the signed archive’s size and SHA-256 with the approved release record. A matching version or a successful format check alone cannot identify a build. If content differs, stop. `release` refuses to overwrite versioned files. Assign an unused higher version in the reviewed source and rebuild. Never rename, delete or replace an existing triplet.
-- **New version.** Have the authorized signer use the target tools and create the three versioned files in a fresh, non-served directory. `release` immediately updates `latest` in that directory. Strictly verify the staged pair there, then copy only the three versioned files into `$D/releases` as new regular files. Refuse any existing destination and leave both live `latest` files alone.
-
-```bash
-TARGET_ROOT=/srv/reviewed/codex-tg-target
-TARGET_PY=/srv/reviewed/codex-tg-target/.venv/bin/python
-TARGET_KEYS="$D/keys"
-STAGE_RELEASES="$D/.staged-releases-${NEXT_GW:?}"
-test ! -e "$STAGE_RELEASES"
-sudo -u codex-deploy-sync mkdir -m 0700 "$STAGE_RELEASES"
-sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" release --version "$NEXT_GW"   --project-root "$TARGET_ROOT" --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
-sudo -u codex-deploy-sync "$TARGET_PY" -I -B "$TARGET_ROOT/release-tools/release.py" verify --require-runtime --version "$NEXT_GW"   --keys-dir "$TARGET_KEYS" --release-dir "$STAGE_RELEASES"
-for name in "codex-tg-${NEXT_GW}.tar.gz" "codex-tg-${NEXT_GW}.json" "codex-tg-${NEXT_GW}.json.sig"; do
-  test ! -e "$D/releases/$name"
-  sudo -u codex-deploy-sync install -m 0644 "$STAGE_RELEASES/$name" "$D/releases/$name"
-done
-
+- **New version.** Have an administrator provide a private directory owned by `codex-deploy-sync` (0700) outside the checkout, `$D` and all served paths. Use a fresh subdirectory as `--release-dir` because `release` sets it to 0755 and immediately updates its `latest` files. Use the target tools to sign the tested source with `--version "$NEXT_GW"` and `--keys-dir "$D/keys"`. If the version differs from the checkout’s `VERSION`, point `--version-file` to a separate file in the private parent to keep the checkout read-only.
+  Before copying, run `verify --require-runtime` without `--version` as the signer against the same subdirectory and keys. Check the archive name, size and SHA-256. As `codex-deploy-sync`, copy only the versioned archive, manifest and signature into `$D/releases` using exclusive creation of regular files (0644). Stop on any existing destination, including a dangling symlink. Leave both live `latest` files untouched.
 
 Verify the **named** release in its final directory, even if you intend to keep the current Gateway. Compare the printed archive, size and digest with the approved signed build. On failure leave the active pair unchanged and resolve the mismatch before upgrading.
 
@@ -170,7 +156,7 @@ Verify the **named** release in its final directory, even if you intend to keep 
 sudo /usr/bin/python3 -I -B release-tools/center_host.py upgrade
 ```
 
-The helper refuses to switch while a queue, scheduled or bootstrap worker is busy. It stops Web, snapshots the database under `backups/`, installs units, switches `current` and waits for local health. Record the printed `SNAPSHOT_ID` alongside `PREVIOUS` and `OLD_GW`. If startup fails, it attempts to restore the previous code, database and component pair. Check which center actually runs before doing anything to the channel. If recovery fails, keep all writers offline.
+The helper refuses to switch while a queue, scheduled or bootstrap worker is busy. It stops Web, snapshots the database under `backups/`, installs units, switches `current` and waits for local health. Set `SNAPSHOT_ID` to the final directory name in the printed snapshot path and record it alongside `PREVIOUS` and `OLD_GW`. An unchanged source digest creates no new snapshot. If startup fails, it attempts to restore the previous code, database and component pair. Check which center actually runs before doing anything to the channel. If recovery fails, keep all writers offline.
 
 Confirm `current` points to the intended center. If the selected Gateway differs, use its newly installed tools now. Skip activation when the verified channel already matches.
 
@@ -188,7 +174,7 @@ D=/opt/codex-deploy
 PY="$D/current/.venv/bin/python"
 TOOLS="$D/current/release-tools"
 "$PY" -I -B "$TOOLS/release.py" verify --require-runtime --keys-dir "$D/keys" --release-dir "$D/releases" &&
-"$PY" -I -B "$TOOLS/component_sync_cli.py" verify --json &&
+"$PY" -I -B "$TOOLS/component_sync_cli.py" --release-dir "$D/releases" --public-key "$D/keys/release-public.pem" verify --json &&
 sudo /usr/bin/python3 -I -B release-tools/center_host.py check
 ```
 
